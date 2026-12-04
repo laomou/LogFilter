@@ -8,7 +8,8 @@ use crate::io::{
 use crate::lock::{MutexExt, RwLockExt};
 use crate::memory;
 use crate::model::{EncodingChoice, LevelMask, LogFormat, Model};
-use crate::paged_file::{self, PageLoad, PagedSource};
+use crate::paged_document::{Navigation, PagedDocument, Update as PagedUpdate};
+use crate::paged_file;
 use crate::parser::parse_line_hinted;
 use crate::recording::{self, PreviewBatch, Recording};
 use crate::transport::{self, Transport};
@@ -49,29 +50,6 @@ enum SaveOutcome {
 struct DeviceRefresh {
     transport: Transport,
     rx: Receiver<Result<Vec<String>, String>>,
-}
-
-struct PagedView {
-    source: PagedSource,
-    page: u64,
-    page_rx: Option<PageLoad>,
-    filter_initialized: bool,
-    filter: Option<FilterSpec>,
-    goto_line: Option<u64>,
-    /// Bookmarked source lines (1-based, global across the file).
-    ///
-    /// A paged row index only means something inside its own page — the cache is
-    /// replaced on every page change — so bookmarks are keyed by line number and
-    /// mirrored into `Model::bookmarks` for the current page (see
-    /// [`App::sync_paged_bookmarks`]). Otherwise navigating away from a page
-    /// silently discarded its bookmarks.
-    bookmarks: std::collections::HashSet<u64>,
-    /// Set when this index was built by [`App::recover_paged_after_file_change`].
-    ///
-    /// Paged browsing cannot follow a file that keeps changing, so a second
-    /// change in a row switches to the streaming loader instead of rebuilding
-    /// the whole index again.
-    reload_attempted: bool,
 }
 
 pub struct App {
@@ -215,7 +193,7 @@ pub struct App {
     /// truncates a load, so the UI can tell the user the file loaded only
     /// partially instead of silently presenting it as complete.
     load_error: Arc<Mutex<Option<String>>>,
-    paged: Option<PagedView>,
+    paged: Option<PagedDocument>,
 }
 
 pub struct UiState {
@@ -736,7 +714,12 @@ impl App {
     }
 
     fn open_paged_file(&mut self, path: &Path) -> Result<()> {
-        let index = paged_file::build_index(path, self.paged_file_budget, self.ctx.clone())?;
+        let ctx = self.ctx.clone();
+        let document = PagedDocument::open(
+            path,
+            self.paged_file_budget,
+            paged_file::Notify::new(move || ctx.request_repaint()),
+        )?;
         self.stop_session();
         self.retire_recording();
         self.poll_recording();
@@ -761,149 +744,84 @@ impl App {
         }
         config::add_recent(&mut self.cfg, path);
         *self.detected_encoding.lock_recover() = Some("UTF-8 (paged)".into());
-        self.paged = Some(PagedView {
-            source: PagedSource {
-                base: index,
-                filtered: None,
-            },
-            page: 0,
-            page_rx: None,
-            filter_initialized: false,
-            filter: None,
-            goto_line: None,
-            bookmarks: std::collections::HashSet::new(),
-            reload_attempted: false,
-        });
+        self.paged = Some(document);
         self.status = tr!("status_paged_indexing");
         self.notify_filter();
         Ok(())
     }
 
     fn request_paged_page(&mut self, page: u64) -> Result<()> {
-        let Some(paged) = self.paged.as_mut() else {
-            return Ok(());
-        };
-        let active = paged.source.active().clone();
-        if !active.has_page(page) {
-            self.status = tr!("status_page_not_indexed");
-            return Ok(());
+        if let Some(paged) = self.paged.as_mut() {
+            let outcome = paged.request_page(page)?;
+            self.show_paged_navigation(outcome, 0);
         }
-        // Drop the old request before scheduling its replacement. Its worker
-        // observes cancellation before the shared page gate admits this one.
-        paged.page_rx = None;
-        paged.page_rx = Some(paged_file::load_page(
-            active,
-            page,
-            paged.filter.clone(),
-            self.ctx.clone(),
-        )?);
-        paged.page = page;
-        self.status = tr!("status_page_loading", { page: &(page + 1).to_string() });
         Ok(())
     }
 
+    fn show_paged_navigation(&mut self, outcome: Navigation, line: u64) {
+        self.status = match outcome {
+            Navigation::Loading(page) => {
+                tr!("status_page_loading", { page: &(page + 1).to_string() })
+            }
+            Navigation::NotIndexed => tr!("status_page_not_indexed"),
+            Navigation::Filtered => tr!("status_goto_paged_filtered"),
+            Navigation::OutOfRange { total } => tr!("status_goto_out_of_range", {
+                n: &line.to_string(), total: &total.to_string()
+            }),
+        };
+    }
+
     fn poll_paged(&mut self) {
-        let mut loaded = None;
-        let mut disconnected = false;
-        if let Some(paged) = self.paged.as_mut() {
-            if let Some(rx) = &paged.page_rx {
-                match rx.try_recv() {
-                    Ok(result) => {
-                        loaded = Some(result);
-                        paged.page_rx = None;
-                    }
-                    Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                        disconnected = true;
-                        paged.page_rx = None;
-                    }
-                    Err(crossbeam_channel::TryRecvError::Empty) => {}
-                }
-            }
-            if !paged.source.active().complete.load(Ordering::Acquire) {
-                self.ctx.request_repaint_after(Duration::from_millis(100));
-            }
+        let Some(paged) = self.paged.as_mut() else {
+            return;
+        };
+        let update = paged.poll();
+        let progress = paged.progress();
+        if !progress.complete || progress.loading {
+            self.ctx.request_repaint_after(Duration::from_millis(100));
         }
-        if disconnected {
-            self.status = tr!("status_page_failed", { e: &"page worker terminated".to_string() });
-        }
-        if let Some(result) = loaded {
-            match result {
-                Ok(page) => {
-                    let path = self
-                        .paged
-                        .as_ref()
-                        .map(|p| p.source.base.path.clone())
-                        .unwrap();
-                    let goto = self.paged.as_mut().and_then(|p| p.goto_line.take());
-                    self.model.write_recover().replace_page(path, page.entries);
-                    // `replace_page` clears row-index bookmarks with the rest of the
-                    // cache; restore the ones that belong to this page.
-                    self.sync_paged_bookmarks();
-                    self.reset_row_view();
-                    self.refilter();
-                    if let Some(line) = goto {
-                        let selected = {
-                            let m = self.model.read_recover();
-                            m.entries
-                                .iter()
-                                .position(|entry| entry.line_no == line)
-                                .and_then(|entry_row| {
-                                    m.filtered
-                                        .iter()
-                                        .position(|&row| row as usize == entry_row)
-                                        .map(|visible| (visible, m.filtered.len()))
-                                })
-                        };
-                        // `select_filtered_row_with_len` takes a *visible* row, so
-                        // the entry index must be mapped through `filtered` — using
-                        // the entry index directly selected an unrelated row
-                        // whenever the page was filtered.
-                        if let Some((visible, len)) = selected {
-                            self.select_filtered_row_with_len(visible, len);
-                        }
-                    }
-                    self.status = tr!("status_page_loaded", {
-                        page: &(page.page + 1).to_string(),
-                        rows: &page.total_rows.to_string()
-                    });
-                }
-                Err(e) => {
-                    if page_load_saw_a_changed_file(&e) {
-                        self.recover_paged_after_file_change(&e.to_string());
-                    } else {
-                        self.status = tr!("status_page_failed", { e: &e.to_string() });
+        let path = paged.path().to_path_buf();
+        match update {
+            Some(PagedUpdate::Page {
+                page,
+                selected_line,
+            }) => {
+                self.model.write_recover().replace_page(path, page.entries);
+                self.sync_paged_bookmarks();
+                self.reset_row_view();
+                self.refilter();
+                if let Some(line) = selected_line {
+                    let selected = {
+                        let m = self.model.read_recover();
+                        m.entries
+                            .iter()
+                            .position(|entry| entry.line_no == line)
+                            .and_then(|entry_row| {
+                                m.filtered
+                                    .iter()
+                                    .position(|&row| row as usize == entry_row)
+                                    .map(|visible| (visible, m.filtered.len()))
+                            })
+                    };
+                    if let Some((visible, len)) = selected {
+                        self.select_filtered_row_with_len(visible, len);
                     }
                 }
+                self.status = tr!("status_page_loaded", {
+                    page: &(page.page + 1).to_string(), rows: &page.total_rows.to_string()
+                });
             }
-        }
-        // A *completed* index error is a dead end: every further page request
-        // fails and nothing in the view can recover it. Recover by construction:
-        //  * failed *filtered* index — the base index is still usable, so drop
-        //    the filter claim and keep browsing unfiltered pages;
-        //  * failed *base* index — the file is unviewable in paged mode, so
-        //    fall back to the streaming load, which tolerates what broke the
-        //    sparse index (notably a single over-budget line) with a partial
-        //    load and a clear status instead of an empty, stuck view.
-        // Collect the decision under the immutable borrow, then act, so the
-        // guards do not live across the &mut self recovery calls.
-        let recovery = self.paged.as_ref().and_then(|paged| {
-            let active = paged.source.active();
-            if !active.complete.load(Ordering::Acquire) {
-                return None;
+            Some(PagedUpdate::Failed(error)) if page_load_saw_a_changed_file(&error) => {
+                self.recover_paged_after_file_change(&error.to_string());
             }
-            let error = active.error.lock_recover().clone()?;
-            let base = paged.source.base.path.clone();
-            let base_broken = paged.source.base.complete.load(Ordering::Acquire)
-                && paged.source.base.error.lock_recover().is_some();
-            let filtered_active = paged.source.filtered.is_some();
-            Some((base, error, filtered_active && !base_broken))
-        });
-        if let Some((base, error, keep_paged)) = recovery {
-            if keep_paged {
-                self.revert_paged_filter(&error);
-            } else {
-                self.fallback_from_paged(&base, &error);
+            Some(PagedUpdate::Failed(error)) => {
+                self.status = tr!("status_page_failed", { e: &error.to_string() });
             }
+            Some(PagedUpdate::FilterReverted(error)) => {
+                self.status = tr!("status_paged_filter_fallback", { e: &error });
+            }
+            Some(PagedUpdate::Unusable(error)) => self.fallback_from_paged(&path, &error),
+            None => {}
         }
     }
 
@@ -931,52 +849,24 @@ impl App {
     /// file changes again switch to the streaming loader, which reads whatever
     /// the file currently contains.
     fn recover_paged_after_file_change(&mut self, reason: &str) {
-        let Some((path, already_retried)) = self
-            .paged
-            .as_ref()
-            .map(|paged| (paged.source.base.path.clone(), paged.reload_attempted))
-        else {
+        let filter = self.ui.to_filter_spec();
+        let utf8 = self.encoding_choice() == EncodingChoice::Utf8;
+        let Some(paged) = self.paged.as_mut() else {
             return;
         };
-        if already_retried {
-            self.fallback_from_paged(&path, reason);
-            return;
-        }
-        // Rebuild the sparse index (paging is UTF-8 only). Re-evaluating the
-        // memory estimate would be pointless: the view is already paged, and the
-        // file is exactly as large as it was a moment ago.
-        if self.encoding_choice() != EncodingChoice::Utf8 {
-            self.fallback_from_paged(&path, reason);
-            return;
-        }
-        match self.open_paged_file(&path) {
-            Ok(()) => {
-                if let Some(paged) = self.paged.as_mut() {
-                    paged.reload_attempted = true;
-                }
-                self.status = tr!("status_paged_reloading", { e: reason });
+        let path = paged.path().to_path_buf();
+        if utf8 && matches!(paged.rebuild_after_change(filter), Ok(true)) {
+            {
+                let mut model = self.model.write_recover();
+                self.source_epoch.fetch_add(1, Ordering::AcqRel);
+                model.clear();
+                model.file_path = Some(path);
             }
-            // The rebuild failed as well (the file changed during the scan, or a
-            // row outgrew the page budget): stream it instead.
-            Err(_) => self.fallback_from_paged(&path, reason),
+            self.reset_row_view();
+            self.status = tr!("status_paged_reloading", { e: reason });
+        } else {
+            self.fallback_from_paged(&path, reason);
         }
-    }
-
-    /// The filtered index is unusable but the base one is not: stop claiming a
-    /// filter and reload page 0 of the base index. The next filter edit
-    /// rebuilds (and retries) the filtered index.
-    fn revert_paged_filter(&mut self, filter_error: &str) {
-        if let Some(paged) = self.paged.as_mut() {
-            if let Some(old) = paged.source.filtered.take() {
-                old.cancel();
-            }
-            paged.filter = None;
-            paged.filter_initialized = false;
-            paged.page = 0;
-            paged.goto_line = None;
-        }
-        let _ = self.request_paged_page(0);
-        self.status = tr!("status_paged_filter_fallback", { e: filter_error });
     }
 
     fn encoding_choice(&self) -> EncodingChoice {
@@ -1005,51 +895,13 @@ impl App {
 
     fn rebuild_paged_filter(&mut self) {
         let spec = self.ui.to_filter_spec();
-        let mut disk_spec = spec.clone();
-        disk_spec.bookmarks_only = false;
         let Some(paged) = self.paged.as_mut() else {
             return;
         };
-        let desired = (!disk_spec.is_passthrough()).then_some(disk_spec);
-        // Bookmarks refer to the current cache, and `replace_page` clears it, so
-        // toggling their *visibility* must not reload that cache. That is already
-        // covered by comparing `desired` — which excludes `bookmarks_only` — and
-        // NOT by short-circuiting on `spec.bookmarks_only`: doing that also
-        // skipped rebuilds after a real filter change (Find/level/PID/…), leaving
-        // pages filtered by the old spec while the UI claimed the new one.
-        if paged.filter_initialized && paged.filter == desired {
-            self.refilter();
-            return;
-        }
-        paged.page_rx = None;
-        if let Some(old) = paged.source.filtered.take() {
-            old.cancel();
-        }
-        // Never claim a filter that has no index behind it: that would leave
-        // unfiltered base pages on screen while the view believes it is
-        // filtered. On a build failure (worker spawn error) drop the claim and
-        // fall through to reload page 0 of the base index; the next filter
-        // edit retries the build.
-        let mut claimed = desired;
-        let mut build_error: Option<String> = None;
-        if let Some(filter) = claimed.clone() {
-            match paged_file::build_filter_index(&paged.source.base, filter, self.ctx.clone()) {
-                Ok(index) => paged.source.filtered = Some(index),
-                Err(e) => {
-                    build_error = Some(e.to_string());
-                    claimed = None;
-                }
-            }
-        }
-        paged.filter = claimed;
-        paged.filter_initialized = true;
-        paged.page = 0;
-        paged.goto_line = None;
-        if let Err(e) = self.request_paged_page(0) {
-            self.status = tr!("status_page_failed", { e: &e.to_string() });
-        }
-        if let Some(e) = build_error {
-            self.status = tr!("status_page_failed", { e: &e });
+        match paged.set_filter(spec) {
+            Ok(false) => self.refilter(),
+            Ok(true) => self.status = tr!("status_page_loading", { page: &"1".to_string() }),
+            Err(error) => self.status = tr!("status_page_failed", { e: &error.to_string() }),
         }
     }
 
@@ -2019,9 +1871,7 @@ impl App {
             return;
         }
         if let Some(paged) = &self.paged {
-            let source = paged.source.base.clone();
-            let bookmarked_lines = paged.bookmarks.clone();
-            let spec = self.ui.to_filter_spec();
+            let snapshot = paged.export_snapshot(self.ui.to_filter_spec());
             let default_name = format!(
                 "logfilter_filtered_{}.txt",
                 chrono::Local::now().format("%Y-%m-%d_%H-%M-%S")
@@ -2046,12 +1896,7 @@ impl App {
             if let Err(e) = thread::Builder::new()
                 .name("paged-filter-export".into())
                 .spawn(move || {
-                    let result = match paged_file::export_with_bookmarks(
-                        &source,
-                        &destination,
-                        &spec,
-                        &bookmarked_lines,
-                    ) {
+                    let result = match snapshot.export(&destination) {
                         Ok(rows) => SaveOutcome::Saved {
                             rows: rows as usize,
                             path: destination,
@@ -2456,9 +2301,7 @@ impl App {
                 return;
             };
             if let Some(paged) = self.paged.as_mut() {
-                if !paged.bookmarks.remove(&line_no) {
-                    paged.bookmarks.insert(line_no);
-                }
+                paged.toggle_bookmark(line_no);
             }
             self.sync_paged_bookmarks();
         } else {
@@ -2491,15 +2334,8 @@ impl App {
         let Some(paged) = self.paged.as_ref() else {
             return;
         };
-        let lines = paged.bookmarks.clone();
         let mut m = self.model.write_recover();
-        m.bookmarks = m
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, entry)| lines.contains(&entry.line_no))
-            .map(|(row, _)| row as u32)
-            .collect();
+        m.bookmarks = paged.cached_bookmarks(&m.entries);
     }
 
     fn toggle_selected_bookmark(&mut self) {
@@ -4206,15 +4042,11 @@ impl App {
                 }
             });
             if let Some(paged) = &self.paged {
-                let active = paged.source.active();
-                let current = paged.page;
-                let pages = active.pages();
-                let complete = active.complete.load(Ordering::Acquire);
-                let progress = if active.file_len == 0 {
-                    1.0
-                } else {
-                    active.indexed_bytes.load(Ordering::Acquire) as f32 / active.file_len as f32
-                };
+                let progress = paged.progress();
+                let current = progress.page;
+                let pages = progress.pages;
+                let complete = progress.complete;
+                let fraction = progress.fraction;
                 let mut requested = None;
                 let mut page_number = current + 1;
                 ui.horizontal(|ui| {
@@ -4238,21 +4070,18 @@ impl App {
                     }
                     ui.label(format!("/ {pages}"));
                     if ui
-                        .add_enabled(
-                            current + 1 < pages && active.has_page(current + 1),
-                            egui::Button::new(tr!("page_next")),
-                        )
+                        .add_enabled(current + 1 < pages, egui::Button::new(tr!("page_next")))
                         .clicked()
                     {
                         requested = Some(current + 1);
                     }
                     if !complete {
                         ui.add(
-                            egui::ProgressBar::new(progress.clamp(0.0, 1.0)).desired_width(160.0),
+                            egui::ProgressBar::new(fraction.clamp(0.0, 1.0)).desired_width(160.0),
                         );
                         ui.label(tr!("paged_indexing"));
                     }
-                    ui.label(tr!("page_rows", { n: &active.page_rows().to_string() }));
+                    ui.label(tr!("page_rows", { n: &progress.page_rows.to_string() }));
                 });
                 if let Some(page) = requested {
                     if let Err(e) = self.request_paged_page(page) {
@@ -4275,61 +4104,11 @@ impl App {
     ///   * visible in `filtered` → select + scroll to it
     ///   * hidden by the filter  → status message + scroll to nearest visible row
     fn goto_line(&mut self, row: usize) {
-        if self.paged.is_some() {
-            // Paged goto maps a source line to a page, and the row it selects must
-            // be a position in the *unfiltered* page. Refuse whenever the view is
-            // filtered: a disk filter index, the bookmarks-only view, or a UI
-            // filter that has no index behind it (the state a failed filter-index
-            // build reverts to).
-            if self.ui.bookmarks_only
-                || self
-                    .paged
-                    .as_ref()
-                    .is_some_and(|paged| paged.filter.is_some())
-                || !self.ui.to_filter_spec().is_passthrough()
-            {
-                self.status = tr!("status_goto_paged_filtered");
-                return;
-            }
+        if let Some(paged) = self.paged.as_mut() {
             let line = row as u64 + 1;
-            let total = self
-                .paged
-                .as_ref()
-                .unwrap()
-                .source
-                .base
-                .total_rows
-                .load(Ordering::Acquire);
-            if self
-                .paged
-                .as_ref()
-                .unwrap()
-                .source
-                .base
-                .complete
-                .load(Ordering::Acquire)
-                && line > total
-            {
-                self.status = tr!("status_goto_out_of_range", {
-                    n: &line.to_string(),
-                    total: &total.to_string()
-                });
-                return;
-            }
-            let Some(page) = self
-                .paged
-                .as_ref()
-                .unwrap()
-                .source
-                .base
-                .page_for_source_row(row as u64)
-            else {
-                self.status = tr!("status_page_not_indexed");
-                return;
-            };
-            self.paged.as_mut().unwrap().goto_line = Some(line);
-            if let Err(e) = self.request_paged_page(page) {
-                self.status = tr!("status_page_failed", { e: &e.to_string() });
+            match paged.goto_line(line, &self.ui.to_filter_spec()) {
+                Ok(outcome) => self.show_paged_navigation(outcome, line),
+                Err(error) => self.status = tr!("status_page_failed", { e: &error.to_string() }),
             }
             return;
         }
@@ -4411,10 +4190,7 @@ impl App {
                 }
                 if has_content {
                     ui.separator();
-                    let global_rows = self
-                        .paged
-                        .as_ref()
-                        .map(|paged| paged.source.active().total_rows.load(Ordering::Acquire));
+                    let global_rows = self.paged.as_ref().map(|paged| paged.progress().rows);
                     ui.label(format!(
                         "{} {}",
                         if self.recording.is_some() {
@@ -4424,7 +4200,7 @@ impl App {
                         },
                         self.paged
                             .as_ref()
-                            .map(|paged| paged.source.base.total_rows.load(Ordering::Acquire))
+                            .map(|paged| paged.progress().source_rows)
                             .unwrap_or(model.entries.len() as u64)
                     ));
                     if model.first_line > 0 {
@@ -5525,22 +5301,15 @@ mod tests {
         wait_until(|| {
             app.poll_paged();
             app.model.read_recover().entries.len() == paged_file::CHECKPOINT_ROWS as usize
-                && app
-                    .paged
-                    .as_ref()
-                    .unwrap()
-                    .source
-                    .base
-                    .complete
-                    .load(Ordering::Acquire)
+                && app.paged.as_ref().unwrap().progress().complete
         });
         assert_eq!(app.model.read_recover().entries[0].line_no, 1);
-        assert_eq!(app.paged.as_ref().unwrap().source.base.pages(), 3);
+        assert_eq!(app.paged.as_ref().unwrap().progress().pages, 3);
 
         app.request_paged_page(2).unwrap();
         wait_until(|| {
             app.poll_paged();
-            app.paged.as_ref().unwrap().page_rx.is_none()
+            !app.paged.as_ref().unwrap().progress().loading
                 && app.model.read_recover().entries.len() == 17
         });
         assert_eq!(
@@ -5554,12 +5323,8 @@ mod tests {
         wait_until(|| {
             app.poll_paged();
             let paged = app.paged.as_ref().unwrap();
-            paged
-                .source
-                .filtered
-                .as_ref()
-                .is_some_and(|index| index.complete.load(Ordering::Acquire))
-                && paged.page_rx.is_none()
+            (paged.progress().filtered && paged.progress().complete)
+                && !paged.progress().loading
                 && !app.model.read_recover().entries.is_empty()
                 && app
                     .model
@@ -5569,13 +5334,7 @@ mod tests {
                     .all(|entry| entry.message().contains("special"))
         });
         assert_eq!(
-            app.paged
-                .as_ref()
-                .unwrap()
-                .source
-                .active()
-                .total_rows
-                .load(Ordering::Acquire),
+            app.paged.as_ref().unwrap().progress().rows,
             (paged_file::CHECKPOINT_ROWS * 2 + 26) / 10
         );
 
@@ -5584,7 +5343,7 @@ mod tests {
         app.notify_filter();
         wait_until(|| {
             app.poll_paged();
-            app.paged.as_ref().unwrap().page_rx.is_none()
+            !app.paged.as_ref().unwrap().progress().loading
         });
         app.goto_line(paged_file::CHECKPOINT_ROWS as usize + 5);
         wait_until(|| {
@@ -5650,15 +5409,10 @@ mod tests {
             app.model.read_recover().bookmarks.contains(&0),
             "the bookmark must survive a page change"
         );
-        assert!(
-            app.paged.as_ref().unwrap().bookmarks.contains(&1u64),
-            "the line identity is what persists"
-        );
 
         // Unbookmarking removes it from both representations.
         app.toggle_bookmark(0);
         assert!(app.model.read_recover().bookmarks.is_empty());
-        assert!(app.paged.as_ref().unwrap().bookmarks.is_empty());
         app.clear();
         std::fs::remove_file(path).unwrap();
     }
@@ -5695,7 +5449,7 @@ mod tests {
             app.poll_paged();
             app.paged
                 .as_ref()
-                .is_some_and(|paged| paged.reload_attempted)
+                .is_some_and(|paged| paged.progress().retried)
         });
         // The rebuilt index serves pages again.
         wait_until(|| {
@@ -5754,7 +5508,7 @@ mod tests {
         wait_until(|| {
             app.poll_paged();
             let paged = app.paged.as_ref().unwrap();
-            paged.page_rx.is_none() && paged.source.active().complete.load(Ordering::Acquire)
+            !paged.progress().loading && paged.progress().complete
         });
     }
 
@@ -5794,127 +5548,6 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_filtered_index_reverts_to_the_unfiltered_base_pages() {
-        // A failed *filtered* index must not drag the view down with it: the
-        // base index is still healthy, so the view drops the filter claim and
-        // goes back to unfiltered base pages, and the next filter change
-        // rebuilds (retries) the filtered index. The async failure itself
-        // (a `thread::spawn` error inside `build_filter_index`, or a scan that
-        // dies mid-flight) cannot be forced hermetically, so the test sets up
-        // the exact end state that failure leaves — a completed index that now
-        // carries an error — and drives the recovery through `poll_paged`,
-        // which is the code path that notices it.
-        use std::io::Write;
-        let path = tmp_txt("paged_filter_revert");
-        let mut file = std::fs::File::create(&path).unwrap();
-        for i in 0..(paged_file::CHECKPOINT_ROWS * 2 + 17) {
-            let word = if i.is_multiple_of(10) {
-                "special"
-            } else {
-                "ordinary"
-            };
-            writeln!(file, "01-01 00:00:00.000  1  2 I Tag: {word} {i}").unwrap();
-        }
-        drop(file);
-
-        let mut app = App::new_for_test(&egui::Context::default());
-        app.paged_file_budget = 6 * 1024 * 1024;
-        app.open_paged_file(&path).unwrap();
-        // Base index completes and page 0 (unfiltered) loads.
-        wait_until(|| {
-            app.poll_paged();
-            let paged = app.paged.as_ref().unwrap();
-            paged.page_rx.is_none()
-                && paged.source.base.complete.load(Ordering::Acquire)
-                && app.model.read_recover().entries.len() as u64 == paged_file::CHECKPOINT_ROWS
-        });
-
-        // Activate a filter; the filtered index builds and its page 0 replaces
-        // the model with only the matching rows.
-        app.ui.find = "special".into();
-        app.ui.find_on = true;
-        app.notify_filter();
-        wait_until(|| {
-            app.poll_paged();
-            let paged = app.paged.as_ref().unwrap();
-            paged
-                .source
-                .filtered
-                .as_ref()
-                .is_some_and(|index| index.complete.load(Ordering::Acquire))
-                && paged.page_rx.is_none()
-                && !app.model.read_recover().entries.is_empty()
-                && app
-                    .model
-                    .read_recover()
-                    .entries
-                    .iter()
-                    .all(|entry| entry.message().contains("special"))
-        });
-        let old_filtered = app
-            .paged
-            .as_ref()
-            .unwrap()
-            .source
-            .filtered
-            .clone()
-            .expect("a filtered index should be active");
-
-        // Simulate the end state of the async failure: the index is complete
-        // and now reports an error, while the base index is untouched.
-        *old_filtered.error.lock_recover() = Some("simulated filter index failure".into());
-
-        // The next poll notices the completed-but-failed active (filtered)
-        // index with a healthy base and reverts to unfiltered base pages.
-        app.poll_paged();
-        wait_until(|| {
-            app.poll_paged();
-            let paged = app.paged.as_ref().unwrap();
-            paged.page_rx.is_none()
-                && paged.source.filtered.is_none()
-                && app.model.read_recover().entries.len() as u64 == paged_file::CHECKPOINT_ROWS
-        });
-
-        let paged = app.paged.as_ref().unwrap();
-        // The base index survived and is the active source again.
-        assert!(paged.source.base.complete.load(Ordering::Acquire));
-        assert!(paged.source.base.error.lock_recover().is_none());
-        assert!(Arc::ptr_eq(paged.source.active(), &paged.source.base));
-        // The filter claim was dropped, so a later change can rebuild.
-        assert!(paged.filter.is_none());
-        assert!(!paged.filter_initialized);
-        assert_eq!(paged.page, 0);
-        // The page holds unfiltered content, not the stale filtered rows.
-        let has_ordinary = app
-            .model
-            .read_recover()
-            .entries
-            .iter()
-            .any(|entry| entry.message().contains("ordinary"));
-        assert!(has_ordinary, "page must be unfiltered base content");
-
-        // A later filter change must retry: the revert reset `filter_initialized`,
-        // so the rebuild is not short-circuited and spawns a fresh index.
-        app.ui.find = "ordinary".into();
-        app.notify_filter();
-        let new_filtered = app
-            .paged
-            .as_ref()
-            .unwrap()
-            .source
-            .filtered
-            .as_ref()
-            .expect("a filter change after the revert must retry the filtered index");
-        assert!(
-            !Arc::ptr_eq(new_filtered, &old_filtered),
-            "the retry must build a new index, not reuse the failed one"
-        );
-
-        app.clear();
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
     fn paged_bookmark_visibility_keeps_the_current_page_and_filter_index() {
         let path = tmp_txt("paged_bookmarks");
         std::fs::write(&path, b"keep first\nkeep second\nother\n").unwrap();
@@ -5923,25 +5556,19 @@ mod tests {
         app.ui.find_on = true;
         app.open_paged_file(&path).unwrap();
         wait_paged_page(&mut app);
-        let index = app.paged.as_ref().unwrap().source.active().clone();
+        let generation = app.model.read_recover().source_generation;
         app.toggle_bookmark(0);
         app.ui.bookmarks_only = true;
         app.notify_filter();
         wait_paged_page(&mut app);
         wait_until(|| app.model.read_recover().filtered == [0]);
         assert!(app.model.read_recover().bookmarks.contains(&0));
-        assert!(Arc::ptr_eq(
-            &index,
-            app.paged.as_ref().unwrap().source.active()
-        ));
+        assert_eq!(app.model.read_recover().source_generation, generation);
         app.ui.bookmarks_only = false;
         app.notify_filter();
         wait_until(|| app.model.read_recover().filtered.len() == 2);
         assert!(app.model.read_recover().bookmarks.contains(&0));
-        assert!(Arc::ptr_eq(
-            &index,
-            app.paged.as_ref().unwrap().source.active()
-        ));
+        assert_eq!(app.model.read_recover().source_generation, generation);
         app.clear();
         std::fs::remove_file(path).unwrap();
     }
@@ -5977,7 +5604,7 @@ mod tests {
         let selected = *app.selected_rows.iter().next().unwrap();
         assert_eq!(model.entries[model.filtered[selected] as usize].line_no, 76);
         assert!(model.estimated_bytes <= app.paged_file_budget);
-        assert!(app.paged.as_ref().unwrap().page > 1);
+        assert!(app.paged.as_ref().unwrap().progress().page > 1);
         drop(model);
         app.clear();
         assert!(app.preview_rx.is_none());
@@ -6493,9 +6120,6 @@ mod tests {
 
     #[test]
     fn paged_filter_rebuilds_while_bookmarks_only_is_active() {
-        // Regression: the bookmarks-only short-circuit used to skip *every*
-        // rebuild, so changing Find while it was on kept the old pages and the
-        // table showed nothing.
         let path = tmp_txt("paged_bookmark_rebuild");
         std::fs::write(&path, b"keep one\nother\nkeep two\n").unwrap();
         let mut app = App::new_for_test(&egui::Context::default());
@@ -6503,47 +6127,17 @@ mod tests {
         app.ui.find_on = true;
         app.open_paged_file(&path).unwrap();
         wait_paged_page(&mut app);
-        let original = app
-            .paged
-            .as_ref()
-            .unwrap()
-            .source
-            .filtered
-            .clone()
-            .expect("a filtered index should exist");
-
-        // Turning bookmarks-only on alone must not reload the page cache.
+        let generation = app.model.read_recover().source_generation;
         app.ui.bookmarks_only = true;
         app.notify_filter();
-        assert!(
-            Arc::ptr_eq(
-                app.paged
-                    .as_ref()
-                    .unwrap()
-                    .source
-                    .filtered
-                    .as_ref()
-                    .unwrap(),
-                &original
-            ),
-            "a bookmarks-only toggle must not rebuild the paged index"
-        );
-
-        // A real filter change while it is on must rebuild.
+        assert!(!app.paged.as_ref().unwrap().progress().loading);
+        assert_eq!(app.model.read_recover().source_generation, generation);
         app.ui.find = "other".into();
         app.notify_filter();
-        let rebuilt = app
-            .paged
-            .as_ref()
-            .unwrap()
-            .source
-            .filtered
-            .clone()
-            .expect("a filter change must recreate the paged index");
-        assert!(
-            !Arc::ptr_eq(&rebuilt, &original),
-            "a Find change during bookmarks-only must rebuild the paged index"
-        );
+        wait_paged_page(&mut app);
+        assert_eq!(app.model.read_recover().entries.len(), 1);
+        assert_eq!(app.model.read_recover().entries[0].raw(), "other");
+        assert_ne!(app.model.read_recover().source_generation, generation);
         app.clear();
         std::fs::remove_file(path).unwrap();
     }

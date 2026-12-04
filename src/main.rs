@@ -12,6 +12,7 @@ mod io;
 mod lock;
 mod memory;
 mod model;
+mod paged_document;
 mod paged_file;
 mod parser;
 mod recording;
