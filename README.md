@@ -44,10 +44,14 @@ are retained in the raw file but omitted from the preview with a visible count.
 
 The File menu provides **Export filtered results**, which scans the full recorded
 snapshot using the current filter settings, including rows evicted from the preview.
-Output is normalized UTF-8 text. Individual decoded lines over 64 MiB cause a
-reported export error; the original `.log` remains intact. Bookmarks exist only
-in the current preview, so bookmarks-only mode exports the cached bookmarked rows.
-Ctrl/Cmd+S invokes the same export behavior.
+Matching rows are copied byte for byte, preserving their original line endings,
+invalid UTF-8 bytes and any BOM in the first row if it matches. Individual raw
+lines over 64 MiB cause a reported export error; the original `.log` remains intact.
+Bookmarks exist only in the current preview, so bookmarks-only mode exports the
+cached bookmarked rows as decoded UTF-8 text with LF line endings. Local-file
+exports likewise preserve original bytes in paged mode, but export decoded UTF-8
+text with LF line endings in in-memory mode. Ctrl/Cmd+S invokes the same export
+behavior.
 
 Exports run in the background with bounded buffers. A filter change or continued
 recording does not alter an export's snapshot. Write, flush and sync failures stop

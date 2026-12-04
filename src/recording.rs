@@ -573,9 +573,7 @@ pub fn export(
     }
     // A confirmed overwrite is published only after the snapshot is fully
     // written and synced; failures leave any existing export untouched.
-    let tmp = crate::config::temp_sibling(destination);
-    let output = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-    let mut writer = io::BufWriter::new(output);
+    let mut writer = crate::atomic_output::AtomicOutput::create(destination)?;
     let mut reader = io::BufReader::new(input.take(length));
     let bookmarks = std::collections::HashSet::new();
     let mut rows = 0u64;
@@ -584,55 +582,46 @@ pub fn export(
     // A BOM at byte 0 belongs to row 1's *text* (it would break the timestamp
     // parse) but the raw export bytes are copied verbatim, BOM included.
     let mut first_line = true;
-    let body: io::Result<()> = (|| {
-        loop {
-            let n = crate::io::read_line_bounded(
-                &mut reader,
-                &mut raw,
-                crate::io::MAX_INITIAL_LINE_BYTES,
-                &|| false,
-                "log line exceeds the 64 MiB export limit",
-            )?;
-            if n == 0 {
-                break;
-            }
-            // Match on the decoded text but write the *original bytes*: a raw
-            // recording deliberately keeps invalid UTF-8, CRLF line endings and
-            // any BOM, and a filtered export is a copy of the matching rows.
-            // Decoding the output would turn invalid bytes into U+FFFD and
-            // normalise line endings.
-            let text = String::from_utf8_lossy(&raw);
-            let text = if first_line {
-                text.trim_start_matches('\u{feff}')
-            } else {
-                text.as_ref()
-            };
-            first_line = false;
-            let (entry, format) =
-                parse_line_hinted(text.trim_end_matches(['\r', '\n']).to_string(), hint);
-            if hint == LogFormat::Unknown {
-                hint = format;
-            }
-            if filter.matches(&entry, 0, &bookmarks) {
-                writer.write_all(&raw)?;
-                rows += 1;
-            }
+    loop {
+        let n = crate::io::read_line_bounded(
+            &mut reader,
+            &mut raw,
+            crate::io::MAX_INITIAL_LINE_BYTES,
+            &|| false,
+            "log line exceeds the 64 MiB export limit",
+        )?;
+        if n == 0 {
+            break;
         }
-        if reader.get_ref().limit() != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "recording was truncated during export",
-            ));
+        // Match on the decoded text but write the *original bytes*: a raw
+        // recording deliberately keeps invalid UTF-8, CRLF line endings and
+        // any BOM, and a filtered export is a copy of the matching rows.
+        // Decoding the output would turn invalid bytes into U+FFFD and
+        // normalise line endings.
+        let text = String::from_utf8_lossy(&raw);
+        let text = if first_line {
+            text.trim_start_matches('\u{feff}')
+        } else {
+            text.as_ref()
+        };
+        first_line = false;
+        let (entry, format) =
+            parse_line_hinted(text.trim_end_matches(['\r', '\n']).to_string(), hint);
+        if hint == LogFormat::Unknown {
+            hint = format;
         }
-        writer.flush()?;
-        writer.get_ref().sync_all()
-    })();
-    drop(writer);
-    if let Err(e) = body.and_then(|()| std::fs::rename(&tmp, destination)) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+        if filter.matches(&entry, 0, &bookmarks) {
+            writer.write_all(&raw)?;
+            rows += 1;
+        }
     }
-    crate::config::sync_parent_dir(destination);
+    if reader.get_ref().limit() != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "recording was truncated during export",
+        ));
+    }
+    writer.commit()?;
     Ok(rows)
 }
 
@@ -1337,8 +1326,14 @@ mod tests {
         };
         assert_eq!(export(&state.path, 11, &output, &filter).unwrap(), 1);
         assert_eq!(std::fs::read(&output).unwrap(), b"keep\r\n");
-        let tmp = crate::config::temp_sibling(&output);
-        assert!(!tmp.exists());
+        let directory_entries = || {
+            std::fs::read_dir(state.path.parent().unwrap())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect::<std::collections::HashSet<_>>()
+        };
+        let expected = std::collections::HashSet::from([state.path.clone(), output.clone()]);
+        assert_eq!(directory_entries(), expected);
         // Fail after opening the output, while scanning an over-limit source row.
         File::create(&state.path)
             .unwrap()
@@ -1352,14 +1347,16 @@ mod tests {
         )
         .is_err());
         assert_eq!(std::fs::read(&output).unwrap(), b"keep\r\n");
-        assert!(!tmp.exists());
+        assert_eq!(directory_entries(), expected);
         // Publishing to a directory also cleans up the completed temporary file.
         let directory = state.path.with_extension("directory");
         std::fs::create_dir(&directory).unwrap();
         std::fs::write(&state.path, b"keep\n").unwrap();
         assert!(export(&state.path, 5, &directory, &filter).is_err());
         assert!(directory.is_dir());
-        assert!(!crate::config::temp_sibling(&directory).exists());
+        let mut expected = expected;
+        expected.insert(directory.clone());
+        assert_eq!(directory_entries(), expected);
         std::fs::remove_dir(directory).unwrap();
         std::fs::remove_file(output).unwrap();
         cleanup(&state);

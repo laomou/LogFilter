@@ -529,34 +529,6 @@ pub fn save(cfg: &Config) -> Result<()> {
     write_config(&path, cfg)
 }
 
-/// A per-process sibling path used to replace `path` atomically.
-///
-/// The process id keeps two instances from fighting over one temp name (a fixed
-/// name would let them interleave writes and rename half of each other's data).
-pub(crate) fn temp_sibling(path: &std::path::Path) -> PathBuf {
-    let mut name = path
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_else(|| std::ffi::OsString::from("logfilter"));
-    name.push(format!(".{}.tmp", std::process::id()));
-    path.with_file_name(name)
-}
-
-/// Flush the directory entry changed by a create/rename to disk.
-///
-/// Declared as no-op on non-Unix targets, where a directory cannot be opened as
-/// a file; the rename itself is still atomic there.
-pub(crate) fn sync_parent_dir(path: &std::path::Path) {
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        if let Ok(dir) = std::fs::File::open(parent) {
-            let _ = dir.sync_all();
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-}
-
 /// Write the config atomically: a crash/power-loss mid-write would otherwise
 /// leave a truncated (unparseable) file that wipes every setting on next launch.
 /// Write and `fsync` a sibling temp file, rename it over the target, then flush
@@ -569,21 +541,9 @@ fn write_config(path: &std::path::Path, cfg: &Config) -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     let text = toml::to_string_pretty(cfg)?;
-    let tmp = temp_sibling(path);
-    let written = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()
-    })();
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    sync_parent_dir(path);
+    let mut output = crate::atomic_output::AtomicOutput::create(path)?;
+    output.write_all(text.as_bytes())?;
+    output.commit()?;
     Ok(())
 }
 
@@ -1094,18 +1054,20 @@ mod tests {
 
         write_config(&path, &cfg).unwrap();
         assert!(path.exists(), "config file written");
-        assert!(
-            !path.with_extension("toml.tmp").exists(),
-            "temp file should be renamed away, not left behind"
-        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        // A second save replaces the existing file without leaving a sibling.
+        cfg.device.selected_device = "dev2".into();
+        write_config(&path, &cfg).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         let back = match load_config_file(&path) {
             ConfigFile::Loaded(cfg) => cfg,
             _ => panic!("a written config must parse cleanly"),
         };
-        assert_eq!(back.device.selected_device, "dev1");
+        assert_eq!(back.device.selected_device, "dev2");
         assert!(back.view.columns_visible[6]);
 
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 
     #[test]

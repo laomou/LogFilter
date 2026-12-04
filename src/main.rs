@@ -4,6 +4,7 @@
 )]
 
 mod app;
+mod atomic_output;
 mod config;
 mod filter;
 mod fonts;
