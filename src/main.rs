@@ -5,6 +5,7 @@
 
 mod app;
 mod atomic_output;
+mod capture_session;
 mod config;
 mod filter;
 mod fonts;

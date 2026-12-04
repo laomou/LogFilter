@@ -337,6 +337,24 @@ fn copy_raw<R: Read, W: Write>(
     read_result.and(finish_result)
 }
 
+/// Wake-up callback supplied by the caller; preview workers do not depend on a GUI.
+#[derive(Clone)]
+pub struct Notify(Arc<dyn Fn() + Send + Sync>);
+impl Notify {
+    pub fn new(callback: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(callback))
+    }
+    fn notify(&self) {
+        (self.0)();
+    }
+}
+#[cfg(test)]
+impl Default for Notify {
+    fn default() -> Self {
+        Self::new(|| {})
+    }
+}
+
 pub struct PreviewBatch {
     pub epoch: u64,
     pub entries: Vec<LogEntry>,
@@ -365,7 +383,7 @@ pub fn preview(
     start: u64,
     epoch: u64,
     source_epoch: Arc<AtomicU64>,
-    ctx: egui::Context,
+    ctx: Notify,
 ) -> io::Result<Receiver<PreviewBatch>> {
     Ok(prepare_preview(state, start, ctx)?.activate(epoch, source_epoch))
 }
@@ -373,7 +391,7 @@ pub fn preview(
 pub fn prepare_preview(
     state: Arc<Recording>,
     start: u64,
-    ctx: egui::Context,
+    ctx: Notify,
 ) -> io::Result<PreparedPreview> {
     let mut file = File::open(&state.path)?;
     let mut skip_partial = false;
@@ -497,7 +515,7 @@ pub fn prepare_preview(
                         match tx.send_timeout(batch, Duration::from_millis(50)) {
                             Ok(()) => {
                                 sent_offset = offset;
-                                ctx.request_repaint();
+                                ctx.notify();
                                 break;
                             }
                             Err(SendTimeoutError::Timeout(pending)) => batch = pending,
@@ -514,7 +532,7 @@ pub fn prepare_preview(
             })();
             if let Err(e) = result {
                 *state.preview_error.lock_recover() = Some(e.to_string());
-                ctx.request_repaint();
+                ctx.notify();
             }
         })?;
     Ok(PreparedPreview {
@@ -932,7 +950,7 @@ mod tests {
             0,
             1,
             Arc::new(AtomicU64::new(1)),
-            egui::Context::default(),
+            Notify::default(),
         )
         .unwrap();
         let mut got = Vec::new();
@@ -987,7 +1005,7 @@ mod tests {
             0,
             1,
             Arc::new(AtomicU64::new(1)),
-            egui::Context::default(),
+            Notify::default(),
         )
         .unwrap();
         let mut entries = 0;
@@ -1009,7 +1027,7 @@ mod tests {
         let writer = writer();
         let state = writer.state.clone();
         let epoch = Arc::new(AtomicU64::new(1));
-        let rx = preview(state.clone(), 0, 1, epoch.clone(), egui::Context::default()).unwrap();
+        let rx = preview(state.clone(), 0, 1, epoch.clone(), Notify::default()).unwrap();
         let (done_tx, done_rx) = bounded(1);
         let worker = std::thread::spawn(move || {
             writer.record(io::repeat(b'\n').take(2 * 1024 * 1024));
@@ -1047,7 +1065,7 @@ mod tests {
         let writer = writer();
         let state = writer.state.clone();
         let epoch = Arc::new(AtomicU64::new(1));
-        let rx = preview(state.clone(), 0, 1, epoch, egui::Context::default()).unwrap();
+        let rx = preview(state.clone(), 0, 1, epoch, Notify::default()).unwrap();
         let text = (0..3000)
             .map(|i| format!("line {i}\r\n"))
             .collect::<String>()
@@ -1071,7 +1089,7 @@ mod tests {
         let writer = writer();
         let state = writer.state.clone();
         let epoch = Arc::new(AtomicU64::new(1));
-        let rx = preview(state.clone(), 0, 1, epoch, egui::Context::default()).unwrap();
+        let rx = preview(state.clone(), 0, 1, epoch, Notify::default()).unwrap();
         let text = [
             &[0xEF, 0xBB, 0xBF][..],
             b"01-01 12:00:00.000 1 2 I 00400/Tag: first\n",
@@ -1110,7 +1128,7 @@ mod tests {
             0,
             1,
             Arc::new(AtomicU64::new(1)),
-            egui::Context::default(),
+            Notify::default(),
         )
         .unwrap();
         let mut omitted = 0;
@@ -1134,7 +1152,7 @@ mod tests {
             4,
             2,
             Arc::new(AtomicU64::new(2)),
-            egui::Context::default(),
+            Notify::default(),
         )
         .unwrap();
         let mut got = Vec::new();
