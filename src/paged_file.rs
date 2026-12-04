@@ -16,6 +16,26 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
+/// Worker completion/progress notification, independent of the GUI runtime.
+#[derive(Clone)]
+pub struct Notify(Arc<dyn Fn() + Send + Sync>);
+
+impl Notify {
+    pub fn new(callback: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(callback))
+    }
+    fn notify(&self) {
+        (self.0)();
+    }
+}
+
+#[cfg(test)]
+impl Default for Notify {
+    fn default() -> Self {
+        Self::new(|| {})
+    }
+}
+
 pub const CHECKPOINT_ROWS: u64 = 20_000;
 pub const ESTIMATE_FROM_BYTES: u64 = 256 * 1024 * 1024;
 pub const FORCE_PAGING_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -314,11 +334,7 @@ pub struct Page {
     pub entries: Vec<LogEntry>,
 }
 
-pub fn build_index(
-    path: &Path,
-    page_budget: u64,
-    ctx: egui::Context,
-) -> io::Result<Arc<PagedIndex>> {
+pub fn build_index(path: &Path, page_budget: u64, ctx: Notify) -> io::Result<Arc<PagedIndex>> {
     let stamp = FileStamp::read(path)?;
     let page_rows = sample_page_rows(path, stamp.len, page_budget)?;
     let index = PagedIndex::new(path.to_path_buf(), stamp, page_rows, page_budget);
@@ -329,7 +345,7 @@ pub fn build_index(
             if let Err(e) = scan_index(&worker, None, &ctx) {
                 *worker.error.lock_recover() = Some(e.to_string());
                 worker.complete.store(true, Ordering::Release);
-                ctx.request_repaint();
+                ctx.notify();
             }
         })?;
     Ok(index)
@@ -338,7 +354,7 @@ pub fn build_index(
 pub fn build_filter_index(
     base: &Arc<PagedIndex>,
     spec: FilterSpec,
-    ctx: egui::Context,
+    ctx: Notify,
 ) -> io::Result<Arc<PagedIndex>> {
     let mut index = PagedIndex::new(
         base.path.clone(),
@@ -356,17 +372,13 @@ pub fn build_filter_index(
             if let Err(e) = scan_index(&worker, Some(&spec), &ctx) {
                 *worker.error.lock_recover() = Some(e.to_string());
                 worker.complete.store(true, Ordering::Release);
-                ctx.request_repaint();
+                ctx.notify();
             }
         })?;
     Ok(index)
 }
 
-fn scan_index(
-    index: &Arc<PagedIndex>,
-    spec: Option<&FilterSpec>,
-    ctx: &egui::Context,
-) -> io::Result<()> {
+fn scan_index(index: &Arc<PagedIndex>, spec: Option<&FilterSpec>, ctx: &Notify) -> io::Result<()> {
     let _filter_guard = spec.map(|_| index.filter_gate.lock_recover());
     let cancelled = || index.cancel.load(Ordering::Acquire);
     check_cancelled(cancelled())?;
@@ -425,7 +437,7 @@ fn scan_index(
         index.indexed_bytes.store(offset, Ordering::Release);
         if source_line.is_multiple_of(100_000) {
             index.total_rows.store(row, Ordering::Release);
-            ctx.request_repaint();
+            ctx.notify();
         }
     }
     index
@@ -440,7 +452,7 @@ fn scan_index(
     index.total_rows.store(row, Ordering::Release);
     index.indexed_bytes.store(offset, Ordering::Release);
     index.complete.store(true, Ordering::Release);
-    ctx.request_repaint();
+    ctx.notify();
     Ok(())
 }
 
@@ -465,7 +477,7 @@ pub fn load_page(
     index: Arc<PagedIndex>,
     page: u64,
     spec: Option<FilterSpec>,
-    ctx: egui::Context,
+    ctx: Notify,
 ) -> io::Result<PageLoad> {
     let (tx, rx) = crossbeam_channel::bounded(1);
     let cancel = Arc::new(AtomicBool::new(false));
@@ -476,7 +488,7 @@ pub fn load_page(
             let _guard = index.page_gate.lock_recover();
             let result = load_page_cancellable(&index, page, spec.as_ref(), &worker_cancel);
             let _ = tx.send(result);
-            ctx.request_repaint();
+            ctx.notify();
         })?;
     Ok(PageLoad { rx, cancel })
 }
@@ -753,7 +765,7 @@ mod tests {
     #[test]
     fn bookmark_export_includes_lines_from_multiple_pages() {
         let path = file(CHECKPOINT_ROWS as usize + 5);
-        let index = build_index(&path, 6 * 1024 * 1024, egui::Context::default()).unwrap();
+        let index = build_index(&path, 6 * 1024 * 1024, Notify::default()).unwrap();
         wait(&index);
         let destination = path.with_extension("bookmarks");
         let lines = HashSet::from([1, CHECKPOINT_ROWS + 3]);
@@ -780,7 +792,7 @@ mod tests {
     #[test]
     fn sparse_index_and_pages_cover_large_line_counts() {
         let path = file(CHECKPOINT_ROWS as usize * 3 + 17);
-        let index = build_index(&path, 6 * 1024 * 1024, egui::Context::default()).unwrap();
+        let index = build_index(&path, 6 * 1024 * 1024, Notify::default()).unwrap();
         wait(&index);
         assert_eq!(
             index.total_rows.load(Ordering::Acquire),
@@ -802,13 +814,13 @@ mod tests {
     #[test]
     fn filtered_index_pages_keep_original_line_numbers() {
         let path = file(CHECKPOINT_ROWS as usize * 4);
-        let base = build_index(&path, 6 * 1024 * 1024, egui::Context::default()).unwrap();
+        let base = build_index(&path, 6 * 1024 * 1024, Notify::default()).unwrap();
         wait(&base);
         let spec = FilterSpec {
             allowed_tags: Some(["Tag1".to_string()].into()),
             ..Default::default()
         };
-        let index = build_filter_index(&base, spec.clone(), egui::Context::default()).unwrap();
+        let index = build_filter_index(&base, spec.clone(), Notify::default()).unwrap();
         wait(&index);
         assert_eq!(
             index.total_rows.load(Ordering::Acquire),
@@ -826,13 +838,13 @@ mod tests {
         // A filter that matches nothing must not pay a full-file re-read per
         // page request once the index is complete.
         let path = file(10_000);
-        let base = build_index(&path, 6 * 1024 * 1024, egui::Context::default()).unwrap();
+        let base = build_index(&path, 6 * 1024 * 1024, Notify::default()).unwrap();
         wait(&base);
         let spec = FilterSpec {
             allowed_tags: Some(["NoSuchTag".to_string()].into()),
             ..Default::default()
         };
-        let index = build_filter_index(&base, spec.clone(), egui::Context::default()).unwrap();
+        let index = build_filter_index(&base, spec.clone(), Notify::default()).unwrap();
         wait(&index);
         assert_eq!(index.total_rows.load(Ordering::Acquire), 0);
         let page = load_page_sync(&index, 0, Some(&spec)).unwrap();
@@ -861,13 +873,13 @@ mod tests {
         }
         body.push_str("07-20 12:00:01.000  1  2 I First: again zz\n");
         std::fs::write(&path, body).unwrap();
-        let base = build_index(&path, 6 * 1024 * 1024, egui::Context::default()).unwrap();
+        let base = build_index(&path, 6 * 1024 * 1024, Notify::default()).unwrap();
         wait(&base);
         let spec = FilterSpec {
             find: vec!["zz".to_string()],
             ..Default::default()
         };
-        let index = build_filter_index(&base, spec.clone(), egui::Context::default()).unwrap();
+        let index = build_filter_index(&base, spec.clone(), Notify::default()).unwrap();
         wait(&index);
         // Every row matches the find filter, so the scan counts all of them and
         // the page boundary lands on a kernel line.
@@ -890,7 +902,7 @@ mod tests {
     #[test]
     fn page_load_rejects_a_file_changed_after_indexing() {
         let path = file(100);
-        let index = build_index(&path, 6 * 1024 * 1024, egui::Context::default()).unwrap();
+        let index = build_index(&path, 6 * 1024 * 1024, Notify::default()).unwrap();
         wait(&index);
         std::fs::OpenOptions::new()
             .append(true)
@@ -908,7 +920,7 @@ mod tests {
     #[test]
     fn sparse_index_memory_scales_with_pages_not_rows() {
         let path = file(CHECKPOINT_ROWS as usize * 5 + 1);
-        let index = build_index(&path, 6 * 1024 * 1024, egui::Context::default()).unwrap();
+        let index = build_index(&path, 6 * 1024 * 1024, Notify::default()).unwrap();
         wait(&index);
         assert_eq!(index.checkpoints.lock_recover().len(), 6);
         assert!(
@@ -1107,7 +1119,7 @@ mod tests {
             find: vec![format!("message {}", CHECKPOINT_ROWS + 20)],
             ..Default::default()
         };
-        let index = build_index(&path, 6 * 1024 * 1024, egui::Context::default()).unwrap();
+        let index = build_index(&path, 6 * 1024 * 1024, Notify::default()).unwrap();
         wait(&index);
         assert_eq!(export_filtered(&index, &destination, &spec).unwrap(), 1);
         let text = std::fs::read_to_string(&destination).unwrap();
@@ -1142,7 +1154,7 @@ mod tests {
             allowed_tags: Some(["Keep".to_string()].into()),
             ..Default::default()
         };
-        let index = build_index(&path, 6 * 1024 * 1024, egui::Context::default()).unwrap();
+        let index = build_index(&path, 6 * 1024 * 1024, Notify::default()).unwrap();
         wait(&index);
         assert_eq!(export_filtered(&index, &destination, &spec).unwrap(), 3);
 
@@ -1178,7 +1190,7 @@ mod tests {
         output.flush().unwrap();
         drop(output);
         let budget = 4 * 1024 * 1024;
-        let index = build_index(&path, budget, egui::Context::default()).unwrap();
+        let index = build_index(&path, budget, Notify::default()).unwrap();
         wait(&index);
         assert!(index.error.lock_recover().is_none());
         let mut next_line = 1;
@@ -1204,7 +1216,7 @@ mod tests {
             find: vec!["y".into()],
             ..Default::default()
         };
-        let filtered = build_filter_index(&index, spec.clone(), egui::Context::default()).unwrap();
+        let filtered = build_filter_index(&index, spec.clone(), Notify::default()).unwrap();
         wait(&filtered);
         assert!(filtered.error.lock_recover().is_none());
         let mut next_line = 280_001;
@@ -1235,7 +1247,7 @@ mod tests {
             [vec![0xff; 1000], b"\n".to_vec()].concat().repeat(10),
         )
         .unwrap();
-        let index = build_index(&path, 4000, egui::Context::default()).unwrap();
+        let index = build_index(&path, 4000, Notify::default()).unwrap();
         wait(&index);
         assert!(index.error.lock_recover().is_none());
         assert_eq!(index.pages(), 10);
@@ -1245,7 +1257,7 @@ mod tests {
             assert_eq!(page.entries[0].raw().len(), 3000);
             assert!(page.entries[0].estimated_bytes() <= 4000);
         }
-        let too_small = build_index(&path, 1000, egui::Context::default()).unwrap();
+        let too_small = build_index(&path, 1000, Notify::default()).unwrap();
         wait(&too_small);
         assert!(too_small
             .error
@@ -1260,14 +1272,14 @@ mod tests {
     #[test]
     fn source_and_replaced_page_requests_cancel_before_reading() {
         let path = file(100);
-        let index = build_index(&path, 6 * 1024 * 1024, egui::Context::default()).unwrap();
+        let index = build_index(&path, 6 * 1024 * 1024, Notify::default()).unwrap();
         wait(&index);
         // Deterministically hold both requests before they may allocate/read.
         let gate = index.page_gate.lock_recover();
-        let old = load_page(index.clone(), 0, None, egui::Context::default()).unwrap();
+        let old = load_page(index.clone(), 0, None, Notify::default()).unwrap();
         let old_cancel = old.cancel.clone();
         drop(old);
-        let latest = load_page(index.clone(), 0, None, egui::Context::default()).unwrap();
+        let latest = load_page(index.clone(), 0, None, Notify::default()).unwrap();
         assert!(old_cancel.load(Ordering::Acquire));
         drop(gate);
         let page = latest
@@ -1323,7 +1335,7 @@ mod tests {
     #[test]
     fn export_rejects_mutations_before_and_during_reading() {
         let path = file(100);
-        let index = build_index(&path, 6 * 1024 * 1024, egui::Context::default()).unwrap();
+        let index = build_index(&path, 6 * 1024 * 1024, Notify::default()).unwrap();
         wait(&index);
         let destination = path.with_extension("export");
         let spec = FilterSpec::default();
@@ -1396,7 +1408,7 @@ mod tests {
         // The save dialog already asked the user to confirm the replacement; the
         // export must then actually replace it (and leave no temp file behind).
         let path = file(3);
-        let index = build_index(&path, 6 * 1024 * 1024, egui::Context::default()).unwrap();
+        let index = build_index(&path, 6 * 1024 * 1024, Notify::default()).unwrap();
         wait(&index);
         let destination = path.with_extension("export");
         std::fs::write(&destination, b"stale content\n").unwrap();
