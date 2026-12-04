@@ -10,6 +10,7 @@ mod filter;
 mod fonts;
 mod io;
 mod lock;
+mod log_view;
 mod memory;
 mod model;
 mod paged_document;

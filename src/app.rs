@@ -5,12 +5,12 @@ use crate::io::{
     file_changed_since, read_appended_checked, send_decoded_lines, send_utf8_lines,
     PermanentTailReadError, Tail,
 };
-use crate::lock::{MutexExt, RwLockExt};
+use crate::lock::MutexExt;
+use crate::log_view::{ExportEnd, ExportSnapshot, LogView};
 use crate::memory;
 use crate::model::{EncodingChoice, LevelMask, LogFormat, Model};
 use crate::paged_document::{Navigation, PagedDocument, Update as PagedUpdate};
 use crate::paged_file;
-use crate::parser::parse_line_hinted;
 use crate::recording::{self, PreviewBatch, Recording};
 use crate::transport::{self, Transport};
 use anyhow::{anyhow, Result};
@@ -21,8 +21,8 @@ use egui_extras::{Column, TableBuilder};
 use egui_i18n::tr;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -54,17 +54,7 @@ struct DeviceRefresh {
 
 pub struct App {
     pub cfg: Config,
-    pub model: Arc<RwLock<Model>>,
-    pub shared_filter: Arc<RwLock<FilterSpec>>,
-    pub gen: Arc<AtomicU64>,
-    /// Monotonic id of the current line source (file load or device session). Each
-    /// new load/adb-run bumps it; the ingest thread drops any queued line whose
-    /// epoch != this, so a superseded load can't interleave into the new one.
-    pub source_epoch: Arc<AtomicU64>,
-    /// Expected format for the current source; changed together with its epoch
-    /// under the model lock.
-    source_format_hint: Arc<Mutex<LogFormat>>,
-    pub wake: Arc<(Mutex<bool>, Condvar)>,
+    pub model: LogView,
     pub status: String,
     pub ui: UiState,
 
@@ -133,7 +123,6 @@ pub struct App {
     paged_file_budget: u64,
     /// Local-file preview reached `log_budget`. Live device previews evict old
     /// cache rows instead; this flag never stops disk recording.
-    recording_full: Arc<AtomicBool>,
     /// Whether the local-file preview-limit notice has already been shown.
     record_full_reported: bool,
     /// Config text as last written by the autosave, so unchanged settings do not
@@ -422,7 +411,6 @@ impl App {
         // implement our own in `update()`.
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         let ui = UiState::from_config(&cfg);
-        let shared_filter = Arc::new(RwLock::new(ui.to_filter_spec()));
         // Local-file loaders use this throttled channel. Device output is written
         // directly to disk and has a separate, single-slot preview channel.
         let (line_tx, line_rx) = transport::log_channel();
@@ -465,14 +453,13 @@ impl App {
         let disk_budget =
             recording::DiskBudget::new(cfg.recording.min_free_mib.max(64).saturating_mul(1048576));
         let log_budget = memory::log_budget();
+        let notify = ctx.clone();
+        let model = LogView::new(ui.to_filter_spec(), log_budget, line_rx, move || {
+            notify.request_repaint()
+        });
         let mut app = Self {
             cfg,
-            model: Arc::new(RwLock::new(Model::default())),
-            shared_filter,
-            gen: Arc::new(AtomicU64::new(0)),
-            source_epoch: Arc::new(AtomicU64::new(0)),
-            source_format_hint: Arc::new(Mutex::new(LogFormat::Unknown)),
-            wake: Arc::new((Mutex::new(false), Condvar::new())),
+            model,
             status: String::new(),
             ui,
             selected_rows: HashSet::new(),
@@ -508,7 +495,6 @@ impl App {
             auto_scroll: true,
             log_budget,
             paged_file_budget: memory::paged_file_budget(log_budget),
-            recording_full: Arc::new(AtomicBool::new(false)),
             record_full_reported: false,
             last_saved_config,
             next_config_save: std::time::Instant::now(),
@@ -541,8 +527,6 @@ impl App {
             load_error: Arc::new(Mutex::new(None)),
             paged: None,
         };
-        app.spawn_filter_thread(ctx.clone());
-        app.spawn_ingest_thread(ctx.clone(), line_rx);
         if let Some(path) = initial_file {
             if let Err(e) = app.open_file(&path) {
                 app.status =
@@ -620,15 +604,9 @@ impl App {
         let source_changed = self.model.read_recover().file_path.as_deref() != Some(path);
 
         // Reset the model synchronously (cheap) and let lines stream in.
-        let epoch = {
-            let mut model = self.model.write_recover();
-            *self.source_format_hint.lock_recover() = LogFormat::Unknown;
-            let epoch = self.source_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-            model.clear();
-            model.file_path = Some(path.to_path_buf());
-            self.recording_full.store(false, Ordering::Relaxed);
-            epoch
-        };
+        let epoch =
+            self.model
+                .replace_source(Some(path.to_path_buf()), Some(LogFormat::Unknown), |_| {});
         self.record_full_reported = false;
         self.reset_row_view();
         if source_changed {
@@ -643,7 +621,7 @@ impl App {
         // reader bails out early if a newer load supersedes this epoch. After the
         // initial read it keeps the thread alive to follow (tail) appends.
         let tx = self.line_tx.clone();
-        let source_epoch = self.source_epoch.clone();
+        let source_epoch = self.model.source_epoch();
         let choice = self.encoding_choice();
         let load_error = self.load_error.clone();
         let reload_request = self.reload_request.clone();
@@ -724,14 +702,8 @@ impl App {
         self.retire_recording();
         self.poll_recording();
         let source_changed = self.model.read_recover().file_path.as_deref() != Some(path);
-        {
-            let mut model = self.model.write_recover();
-            self.source_epoch.fetch_add(1, Ordering::AcqRel);
-            *self.source_format_hint.lock_recover() = LogFormat::Unknown;
-            self.recording_full.store(false, Ordering::Relaxed);
-            model.clear();
-            model.file_path = Some(path.to_path_buf());
-        }
+        self.model
+            .replace_source(Some(path.to_path_buf()), Some(LogFormat::Unknown), |_| {});
         self.reset_row_view();
         // Unlike the in-memory and recording views, the paged view does not
         // follow appends, so tailing has nothing to do here.
@@ -786,10 +758,9 @@ impl App {
                 page,
                 selected_line,
             }) => {
-                self.model.write_recover().replace_page(path, page.entries);
-                self.sync_paged_bookmarks();
+                let bookmarks = self.paged.as_ref().unwrap().cached_bookmarks(&page.entries);
+                self.model.replace_page(path, page.entries, bookmarks);
                 self.reset_row_view();
-                self.refilter();
                 if let Some(line) = selected_line {
                     let selected = {
                         let m = self.model.read_recover();
@@ -856,12 +827,8 @@ impl App {
         };
         let path = paged.path().to_path_buf();
         if utf8 && matches!(paged.rebuild_after_change(filter), Ok(true)) {
-            {
-                let mut model = self.model.write_recover();
-                self.source_epoch.fetch_add(1, Ordering::AcqRel);
-                model.clear();
-                model.file_path = Some(path);
-            }
+            self.model
+                .replace_source(Some(path), Some(LogFormat::Unknown), |_| {});
             self.reset_row_view();
             self.status = tr!("status_paged_reloading", { e: reason });
         } else {
@@ -885,12 +852,10 @@ impl App {
         self.selected_rows.clear();
         self.selection_anchor = None;
         self.selection_cursor = None;
-        *self.shared_filter.write_recover() = self.ui.to_filter_spec();
+        self.model.set_filter(self.ui.to_filter_spec());
         if self.paged.is_some() {
             self.rebuild_paged_filter();
-            return;
         }
-        self.refilter();
     }
 
     fn rebuild_paged_filter(&mut self) {
@@ -899,22 +864,10 @@ impl App {
             return;
         };
         match paged.set_filter(spec) {
-            Ok(false) => self.refilter(),
+            Ok(false) => {}
             Ok(true) => self.status = tr!("status_page_loading", { page: &"1".to_string() }),
             Err(error) => self.status = tr!("status_page_failed", { e: &error.to_string() }),
         }
-    }
-
-    /// Bump the filter generation and wake the filter thread to recompute
-    /// `filtered` from scratch, WITHOUT clearing the selection or rewriting the
-    /// shared spec. Used when the underlying data a filter depends on changed
-    /// but the spec itself didn't — e.g. a bookmark toggled while the
-    /// "bookmarks only" filter is active.
-    fn refilter(&self) {
-        self.gen.fetch_add(1, Ordering::AcqRel);
-        let (lock, cvar) = &*self.wake;
-        *lock.lock_recover() = true;
-        cvar.notify_one();
     }
 
     /// Resolve and apply the UI language from a stored config value
@@ -964,122 +917,6 @@ impl App {
         self.cfg.view.theme = theme.into();
         apply_theme(ctx, theme);
     }
-    fn spawn_ingest_thread(&self, ctx: egui::Context, rx: Receiver<(u64, String)>) {
-        let model = self.model.clone();
-        let wake = self.wake.clone();
-        let budget = self.log_budget;
-        let full = self.recording_full.clone();
-        let source_epoch = self.source_epoch.clone();
-        let source_format_hint = self.source_format_hint.clone();
-        thread::Builder::new()
-            .name("ingest".into())
-            .spawn(move || {
-                let mut batch: Vec<(u64, String)> = Vec::with_capacity(256);
-                // Cached hint to avoid locking on every line; refreshed when the
-                // epoch changes. Locked to the first non-Unknown format seen so
-                // we skip the full 4-regex scan for homogeneous streams.
-                let mut hint = (u64::MAX, LogFormat::Unknown);
-                loop {
-                    // block for first line
-                    let Ok(first) = rx.recv() else {
-                        return;
-                    };
-                    batch.clear();
-                    batch.push(first);
-                    // drain more if available (up to 512 lines / 25ms)
-                    let deadline = std::time::Instant::now() + Duration::from_millis(25);
-                    while batch.len() < 512 {
-                        let remain = deadline.saturating_duration_since(std::time::Instant::now());
-                        if remain.is_zero() {
-                            break;
-                        }
-                        match rx.recv_timeout(remain) {
-                            Ok(l) => batch.push(l),
-                            Err(_) => break,
-                        }
-                    }
-                    let was_full = full.load(Ordering::Relaxed);
-                    let appended = append_batch(
-                        &model,
-                        &mut batch,
-                        &BatchContext {
-                            source_epoch: &source_epoch,
-                            source_format_hint: &source_format_hint,
-                            budget,
-                            full: &full,
-                        },
-                        &mut hint,
-                    );
-                    if full.load(Ordering::Relaxed) && !was_full {
-                        // Nothing was added, but the notice must reach the screen:
-                        // a frozen table looks exactly like a device gone quiet.
-                        ctx.request_repaint();
-                    }
-                    if appended {
-                        // Wake the filter thread for an append-only pass. Deliberately
-                        // do NOT bump `gen` — that's reserved for filter-spec changes,
-                        // which force a full recompute (see spawn_filter_thread).
-                        let (lock, cvar) = &*wake;
-                        *lock.lock_recover() = true;
-                        cvar.notify_one();
-                        ctx.request_repaint();
-                    }
-                }
-            })
-            .expect("spawn ingest thread");
-    }
-}
-
-/// Append a received batch to the model, returning whether anything was added.
-///
-/// Clear and source replacement advance the epoch under the same model lock.
-/// A batch can straddle that boundary: retain each new line and drop each old
-/// line using its producer's epoch, without discarding the rest of the queue.
-struct BatchContext<'a> {
-    source_epoch: &'a AtomicU64,
-    source_format_hint: &'a Mutex<LogFormat>,
-    /// Resident budget for the in-memory log.
-    budget: u64,
-    /// Set when the budget stopped this batch, so the UI can say so.
-    full: &'a AtomicBool,
-}
-
-fn append_batch(
-    model: &RwLock<Model>,
-    batch: &mut Vec<(u64, String)>,
-    ctx: &BatchContext<'_>,
-    hint: &mut (u64, LogFormat),
-) -> bool {
-    let mut appended = false;
-    let mut m = model.write_recover();
-    let epoch = ctx.source_epoch.load(Ordering::Acquire);
-    if hint.0 != epoch {
-        *hint = (epoch, *ctx.source_format_hint.lock_recover());
-    }
-    for (ep, line) in batch.drain(..) {
-        if ep != epoch {
-            continue;
-        }
-        // Check every row before parsing/allocating its entry. Once a row no
-        // longer fits, stop recording until clear, but keep draining the pipe.
-        let cost = (line.len() as u64).saturating_add(crate::model::ENTRY_OVERHEAD);
-        if ctx.full.load(Ordering::Relaxed) || cost > ctx.budget.saturating_sub(m.estimated_bytes) {
-            ctx.full.store(true, Ordering::Relaxed);
-            continue;
-        }
-        let (entry, fmt) = parse_line_hinted(line, hint.1);
-        // Lock in the format on the first matched line so subsequent lines skip
-        // the full scan entirely.
-        if hint.1 == LogFormat::Unknown && fmt != LogFormat::Unknown {
-            hint.1 = fmt;
-        }
-        m.append(entry);
-        if m.estimated_bytes >= ctx.budget {
-            ctx.full.store(true, Ordering::Relaxed);
-        }
-        appended = true;
-    }
-    appended
 }
 
 /// Poll a followed file every 500 ms and stream appended lines through `tx`,
@@ -1222,110 +1059,6 @@ fn publish_detected_encoding(
 fn permanent_read_error(e: &std::io::Error) -> bool {
     e.get_ref()
         .is_some_and(|inner| inner.is::<PermanentTailReadError>())
-}
-
-/// Rows copied out of the model per read-lock acquisition while exporting.
-const SAVE_CHUNK_ROWS: usize = 4096;
-
-/// Soft per-chunk byte target, so a chunk normally stays a few MiB.
-///
-/// *Soft* because an individual row longer than this is still copied whole — it
-/// has to be in memory to be written — so this bounds every chunk except one
-/// holding such a row.
-const SAVE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
-
-/// How an export finished.
-enum ExportEnd {
-    /// Every row in the snapshot was written.
-    Complete,
-    /// The dataset was replaced (cleared / reloaded) mid-export. The rows written
-    /// so far belong to the old log; the rest are left out rather than silently
-    /// appended from the new one.
-    SourceChanged,
-}
-
-/// Copy at most `max_rows` rows (and normally at most `max_bytes`) of the
-/// snapshot starting at `start`, under one short read lock.
-///
-/// `indices` is a snapshot of the rows to export, so a filter change mid-export
-/// cannot swap in a different selection. A `None` return means the dataset was
-/// replaced — the caller must stop, because those indices now address a
-/// different log.
-fn read_export_chunk(
-    model: &RwLock<Model>,
-    source_generation: u64,
-    indices: &[u32],
-    start: usize,
-    max_rows: usize,
-    max_bytes: usize,
-) -> Option<Vec<String>> {
-    let m = model.read_recover();
-    if m.source_generation != source_generation {
-        return None;
-    }
-    let mut chunk: Vec<String> = Vec::new();
-    let mut bytes = 0usize;
-    let mut i = start;
-    while i < indices.len() && chunk.len() < max_rows {
-        let line = m.entries.get(indices[i] as usize)?.raw();
-        // Stop before exceeding the target, unless the chunk is still empty: an
-        // oversized row has to be taken whole for the export to make progress.
-        if !chunk.is_empty() && bytes + line.len() > max_bytes {
-            break;
-        }
-        bytes += line.len();
-        chunk.push(line.to_string());
-        i += 1;
-    }
-    Some(chunk)
-}
-
-/// Write the snapshot `indices` to `dest`, streaming it in chunks.
-///
-/// Each chunk holds the model read lock only long enough to copy its own lines,
-/// so the ingest thread keeps appending between chunks. Holding the lock for the
-/// whole write would stall it and, with a device session running, drop incoming
-/// lines. Extra memory is one chunk plus the index snapshot (4 bytes per row)
-/// instead of a copy of the whole export.
-fn write_filtered_rows(
-    model: &RwLock<Model>,
-    source_generation: u64,
-    indices: &[u32],
-    dest: &Path,
-) -> std::io::Result<(usize, ExportEnd)> {
-    // Stream into a sibling temp file and rename it over `dest` only after the
-    // write finished: an I/O failure must not leave a truncated file where an
-    // existing export used to be, and a crash must not expose a half-written
-    // export under the user's chosen name. A *partial* export is different: it
-    // is the documented result of a source change mid-export, so it is renamed
-    // into place and reported to the user as incomplete.
-    use std::io::Write;
-
-    let mut writer = crate::atomic_output::AtomicOutput::create(dest)?;
-    let mut written = 0usize;
-    let mut end = ExportEnd::Complete;
-    while written < indices.len() {
-        let Some(chunk) = read_export_chunk(
-            model,
-            source_generation,
-            indices,
-            written,
-            SAVE_CHUNK_ROWS,
-            SAVE_CHUNK_BYTES,
-        ) else {
-            end = ExportEnd::SourceChanged;
-            break;
-        };
-        if chunk.is_empty() {
-            break;
-        }
-        for line in &chunk {
-            writeln!(writer, "{line}")?;
-        }
-        written += chunk.len();
-    }
-    writer.commit()?;
-    Ok((written, end))
 }
 
 /// The log format a command produces. Built-in commands carry it explicitly;
@@ -1473,14 +1206,11 @@ impl App {
         self.retire_recording();
         self.poll_recording();
         // Install the source and empty dataset atomically with respect to ingest.
-        let epoch = {
-            let mut model = self.model.write_recover();
-            *self.source_format_hint.lock_recover() = detect_format_from_cmd(&self.selected_cmd);
-            let epoch = self.source_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-            model.clear();
-            self.recording_full.store(false, Ordering::Relaxed);
-            epoch
-        };
+        let epoch = self.model.replace_source(
+            None,
+            Some(detect_format_from_cmd(&self.selected_cmd)),
+            |_| {},
+        );
         self.record_full_reported = false;
         self.reset_row_view();
         // Keep the column-picker filters (level/PID/TID/tag): Run/Restart
@@ -1488,7 +1218,7 @@ impl App {
         // file open, which switches to an unrelated source.
         self.notify_filter();
 
-        let preview = preview.activate(epoch, self.source_epoch.clone());
+        let preview = preview.activate(epoch, self.model.source_epoch());
         self.session = Some(session);
         self.preview_rx = Some(preview);
         self.recording = Some(recorded);
@@ -1539,18 +1269,11 @@ impl App {
         // fallback load — say so, or the empty table looks like a failure.
         let had_paged = self.paged.is_some();
         self.paged = None;
-        let epoch = {
-            let mut m = self.model.write_recover();
-            let epoch = self.source_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-            // Queued lines keep their old epoch. A live device tags future
-            // lines with the new one; file readers are cancelled by the bump.
+        let epoch = self.model.replace_source(None, None, |epoch| {
             if let Some(session) = &self.session {
                 session.set_epoch(epoch);
             }
-            m.clear();
-            self.recording_full.store(false, Ordering::Relaxed);
-            epoch
-        };
+        });
         if had_paged {
             self.status = tr!("status_cleared_paged");
         }
@@ -1562,7 +1285,7 @@ impl App {
                 recorded.clone(),
                 self.preview_offset,
                 epoch,
-                self.source_epoch.clone(),
+                self.model.source_epoch(),
                 self.ctx.clone(),
             ) {
                 Ok(rx) => self.preview_rx = Some(rx),
@@ -1578,8 +1301,7 @@ impl App {
         self.preview_rx = None;
         if let Some(recorded) = self.recording.take() {
             // Cancel even a paused preview if the next capture fails to start.
-            let _model = self.model.write_recover();
-            self.source_epoch.fetch_add(1, Ordering::AcqRel);
+            self.model.cancel_source();
             self.previous_recordings.push(recorded);
         }
         self.recording_error_reported = false;
@@ -1598,33 +1320,19 @@ impl App {
             // Process one bounded batch per frame; the next frame is requested
             // immediately while catching up, and no disk backlog is held in RAM.
             if let Ok(batch) = rx.try_recv() {
-                if batch.epoch == self.source_epoch.load(Ordering::Acquire) {
+                let update = self
+                    .model
+                    .append_preview(batch.epoch, batch.entries, budget);
+                if update.accepted {
                     self.preview_offset = batch.offset;
-                    self.preview_omitted += batch.omitted;
-                    let mut m = self.model.write_recover();
-                    for entry in batch.entries {
-                        let cost = entry.estimated_bytes();
-                        if cost > budget {
-                            self.preview_omitted += 1;
-                            continue;
-                        }
-                        if m.estimated_bytes.saturating_add(cost) > budget {
-                            let target = (budget * 3 / 4).min(budget.saturating_sub(cost));
-                            evicted |= m.evict_to(target) > 0;
-                        }
-                        m.append(entry);
-                        appended = true;
-                    }
+                    self.preview_omitted += batch.omitted + update.omitted;
+                    appended = update.appended;
+                    evicted = update.evicted;
                 }
             }
         }
         if evicted {
             self.reset_row_view();
-            self.refilter();
-        } else if appended {
-            let (lock, wake) = &*self.wake;
-            *lock.lock_recover() = true;
-            wake.notify_one();
         }
         if appended {
             self.ctx.request_repaint();
@@ -1937,7 +1645,7 @@ impl App {
         };
         let source = recorded.path.clone();
         let length = recorded.written.load(Ordering::Acquire);
-        let filter = self.shared_filter.read_recover().clone();
+        let filter = self.model.filter();
         let name = format!(
             "logfilter_filtered_{}.log",
             chrono::Local::now().format("%Y-%m-%d_%H-%M-%S")
@@ -1985,13 +1693,9 @@ impl App {
         // indefinitely, so no guard may be held across it either — that would
         // stall the ingest thread's write lock and, with a device session running,
         // drop incoming lines.
-        let (source_generation, indices) = {
-            let m = self.model.read_recover();
-            if m.filtered.is_empty() && m.entries.is_empty() {
-                self.status = tr!("status_nothing_to_save");
-                return;
-            }
-            (m.source_generation, m.filtered.clone())
+        let Some(snapshot) = self.model.export_snapshot() else {
+            self.status = tr!("status_nothing_to_save");
+            return;
         };
 
         let default_name = format!(
@@ -2021,19 +1725,17 @@ impl App {
         // (5 GB of matches used to mean 5 GB of extra allocations on the UI
         // thread). Each row is saved verbatim so the output preserves the source
         // format (adb stream / original file) rather than a re-joined table.
-        self.start_view_export(source_generation, indices, dest);
+        self.start_view_export(snapshot, dest);
     }
 
-    fn start_view_export(&mut self, source_generation: u64, indices: Vec<u32>, dest: PathBuf) {
-        let model = self.model.clone();
+    fn start_view_export(&mut self, snapshot: ExportSnapshot, dest: PathBuf) {
         let ctx = self.ctx.clone();
         let (tx, rx) = crossbeam_channel::bounded(1);
         self.save_result_rx = Some(rx);
         if let Err(e) = thread::Builder::new()
             .name("save-filtered".into())
             .spawn(move || {
-                let outcome = match write_filtered_rows(&model, source_generation, &indices, &dest)
-                {
+                let outcome = match snapshot.export(&dest) {
                     Ok((rows, ExportEnd::Complete)) => SaveOutcome::Saved { rows, path: dest },
                     Ok((rows, ExportEnd::SourceChanged)) => {
                         SaveOutcome::Interrupted { rows, path: dest }
@@ -2171,124 +1873,6 @@ impl App {
         }
     }
 
-    fn spawn_filter_thread(&self, ctx: egui::Context) {
-        let model = self.model.clone();
-        let spec_lock = self.shared_filter.clone();
-        let gen = self.gen.clone();
-        let wake = self.wake.clone();
-        thread::Builder::new()
-            .name("filter".into())
-            .spawn(move || {
-                let (lock, cvar) = &*wake;
-                // Incremental state carried across wakes:
-                //  * `last_spec_gen` — the `gen` the current `filtered` was built for.
-                //  * `processed_len` — how many entries are already reflected in it.
-                // A wake does a full recompute only when the spec changed or the log
-                // shrank (clear/reload); otherwise it just filters the appended tail
-                // and extends `filtered`, so streaming stays O(N) overall instead of
-                // O(N²) (which is what re-scanning from 0 every batch would cost).
-                let mut last_spec_gen: u64 = u64::MAX;
-                let mut processed_len: usize = 0;
-                let mut last_source_generation = u64::MAX;
-                loop {
-                    let mut pending = lock.lock_recover();
-                    while !*pending {
-                        // Recover the guard on poisoning rather than crashing the
-                        // filter thread if another thread panicked while holding it.
-                        let (p, _) = cvar
-                            .wait_timeout(pending, Duration::from_secs(60))
-                            .unwrap_or_else(|e| e.into_inner());
-                        pending = p;
-                    }
-                    *pending = false;
-                    drop(pending);
-
-                    let spec_gen = gen.load(Ordering::Acquire);
-                    let spec = spec_lock.read_recover().clone();
-                    let (entries_len, source_generation) = {
-                        let m = model.read_recover();
-                        (m.entries.len(), m.source_generation)
-                    };
-
-                    let full = spec_gen != last_spec_gen
-                        || entries_len < processed_len
-                        || source_generation != last_source_generation;
-                    let start = if full { 0 } else { processed_len };
-
-                    let cap = if full {
-                        entries_len / 4
-                    } else {
-                        (entries_len - start) / 2 + 1
-                    };
-                    let mut out: Vec<u32> = Vec::with_capacity(cap);
-                    let mut aborted = false;
-                    // Process in chunks holding the read lock once per chunk instead
-                    // of once per row: amortizes lock cost while still yielding to
-                    // writers (ingest/clear) and checking abort between chunks.
-                    const CHUNK: usize = 4096;
-                    let mut i = start;
-                    while i < entries_len {
-                        // Abort only on a *spec* change; data growth is picked up by
-                        // the next wake continuing from `processed_len`.
-                        if gen.load(Ordering::Acquire) != spec_gen {
-                            aborted = true;
-                            break;
-                        }
-                        let end = (i + CHUNK).min(entries_len);
-                        let m = model.read_recover();
-                        if m.source_generation != source_generation {
-                            aborted = true;
-                            break;
-                        }
-                        let hi = end.min(m.entries.len());
-                        for j in i..hi {
-                            if spec.matches(&m.entries[j], j as u32, &m.bookmarks) {
-                                out.push(j as u32);
-                            }
-                        }
-                        drop(m);
-                        if hi < end {
-                            aborted = true; // entries shrank (cleared) — stop early
-                            break;
-                        }
-                        i = end;
-                    }
-
-                    if aborted {
-                        // Discard the partial result and force a full redo next wake.
-                        processed_len = 0;
-                        last_spec_gen = u64::MAX;
-                        continue;
-                    }
-
-                    // Commit under the write lock, re-validating against a clear that
-                    // could have landed since we snapshotted `entries_len` — otherwise
-                    // `filtered` could hold indices past the end of a shrunk log.
-                    let mut m = model.write_recover();
-                    if gen.load(Ordering::Acquire) != spec_gen
-                        || m.entries.len() < entries_len
-                        || m.source_generation != source_generation
-                    {
-                        drop(m);
-                        processed_len = 0;
-                        last_spec_gen = u64::MAX;
-                        continue;
-                    }
-                    if full {
-                        m.filtered = out;
-                    } else {
-                        m.filtered.extend(out);
-                    }
-                    drop(m);
-                    processed_len = entries_len;
-                    last_spec_gen = spec_gen;
-                    last_source_generation = source_generation;
-                    ctx.request_repaint();
-                }
-            })
-            .expect("spawn filter thread");
-    }
-
     fn toggle_bookmark(&mut self, entry_idx: u32) {
         if self.paged.is_some() {
             let Some(line_no) = self
@@ -2305,12 +1889,7 @@ impl App {
             }
             self.sync_paged_bookmarks();
         } else {
-            let mut m = self.model.write_recover();
-            if m.bookmarks.contains(&entry_idx) {
-                m.bookmarks.remove(&entry_idx);
-            } else {
-                m.bookmarks.insert(entry_idx);
-            }
+            self.model.toggle_bookmark(entry_idx);
         }
         // When the "bookmarks only" filter is active, the set of matching rows
         // just changed, so the filtered view must be recomputed — otherwise an
@@ -2323,7 +1902,6 @@ impl App {
             self.selected_rows.clear();
             self.selection_anchor = None;
             self.selection_cursor = None;
-            self.refilter();
         }
     }
 
@@ -2334,8 +1912,8 @@ impl App {
         let Some(paged) = self.paged.as_ref() else {
             return;
         };
-        let mut m = self.model.write_recover();
-        m.bookmarks = paged.cached_bookmarks(&m.entries);
+        let bookmarks = paged.cached_bookmarks(&self.model.read_recover().entries);
+        self.model.set_bookmarks(bookmarks);
     }
 
     fn toggle_selected_bookmark(&mut self) {
@@ -3313,7 +2891,7 @@ fn build_highlighted(
 
 impl Drop for App {
     fn drop(&mut self) {
-        self.source_epoch.fetch_add(1, Ordering::AcqRel);
+        self.model.cancel_source();
         self.preview_rx = None;
         // Session::drop only requests termination; final disk cleanup runs off
         // the UI thread. Normal window close waits for recording.finished first.
@@ -3415,7 +2993,8 @@ impl eframe::App for App {
                 .file_path
                 .as_ref()
                 .is_some_and(|p| p == &path);
-            let still_current_epoch = req_epoch == self.source_epoch.load(Ordering::Acquire);
+            let still_current_epoch =
+                req_epoch == self.model.source_epoch().load(Ordering::Acquire);
             if still_current && still_current_epoch {
                 if let Err(e) = self.reload_followed_file(&path) {
                     self.status = tr!("status_failed_open", { e: &format!("{}", e) });
@@ -3426,7 +3005,7 @@ impl eframe::App for App {
         // Report a log that reached its memory budget: recording has stopped until
         // the user clears the table. Without this the frozen table would be
         // indistinguishable from a device that simply went quiet.
-        if self.recording_full.load(Ordering::Relaxed) {
+        if self.model.is_full() {
             if !self.record_full_reported {
                 self.record_full_reported = true;
                 self.status = tr!("status_log_full");
@@ -4898,307 +4477,8 @@ mod tests {
         }
     }
 
-    /// Build a model whose filtered list is every entry, with `n` predictable rows.
-    fn model_with_rows(n: u32) -> RwLock<Model> {
-        let mut model = Model::default();
-        append_rows(&mut model, n, "row");
-        model.filtered = (0..n).collect();
-        RwLock::new(model)
-    }
-
-    /// The row indices and source generation an export would snapshot.
-    fn snapshot(model: &RwLock<Model>) -> (u64, Vec<u32>) {
-        let m = model.read_recover();
-        (m.source_generation, m.filtered.clone())
-    }
-
     fn tmp_txt(tag: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("lf_{tag}_{}.txt", std::process::id()))
-    }
-
-    #[test]
-    fn write_filtered_rows_streams_every_row_in_order_across_chunks() {
-        let model = model_with_rows(10_000);
-        let (generation, indices) = snapshot(&model);
-        let tmp = tmp_txt("save_rows");
-
-        let (written, end) = write_filtered_rows(&model, generation, &indices, &tmp).unwrap();
-        let text = std::fs::read_to_string(&tmp).unwrap();
-        let _ = std::fs::remove_file(&tmp);
-
-        assert!(matches!(end, ExportEnd::Complete));
-        assert_eq!(written, 10_000);
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(
-            lines.len(),
-            10_000,
-            "every row must be written exactly once"
-        );
-        assert_eq!(lines[0], "row-00000");
-        assert_eq!(lines[SAVE_CHUNK_ROWS - 1], "row-04095");
-        assert_eq!(
-            lines[SAVE_CHUNK_ROWS], "row-04096",
-            "the chunk boundary must not drop, duplicate or reorder a row"
-        );
-        assert_eq!(lines[9_999], "row-09999");
-    }
-
-    #[test]
-    fn write_filtered_rows_cleans_up_after_publish_failure() {
-        let model = model_with_rows(3);
-        let (generation, indices) = snapshot(&model);
-        let directory = tmp_txt("save_publish_failure");
-        std::fs::create_dir(&directory).unwrap();
-        let destination = directory.join("destination");
-        std::fs::create_dir(&destination).unwrap();
-        let marker = destination.join("keep");
-        std::fs::write(&marker, b"original").unwrap();
-
-        assert!(write_filtered_rows(&model, generation, &indices, &destination).is_err());
-        assert_eq!(std::fs::read(&marker).unwrap(), b"original");
-        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
-        std::fs::remove_file(marker).unwrap();
-        std::fs::remove_dir(destination).unwrap();
-        std::fs::remove_dir(directory).unwrap();
-    }
-
-    #[test]
-    fn write_filtered_rows_uses_the_snapshot_indices_when_the_filter_changes() {
-        // A filter change replaces `m.filtered` while the export runs. The export
-        // must keep writing the rows it snapshotted, not whatever `filtered`
-        // happens to say at the next chunk boundary.
-        let model = model_with_rows(10);
-        let (generation, indices) = snapshot(&model);
-        model.write_recover().filtered = (0..10).rev().collect();
-
-        let tmp = tmp_txt("save_filter_changed");
-        let (written, end) = write_filtered_rows(&model, generation, &indices, &tmp).unwrap();
-        let text = std::fs::read_to_string(&tmp).unwrap();
-        let _ = std::fs::remove_file(&tmp);
-
-        assert!(matches!(end, ExportEnd::Complete));
-        assert_eq!(written, 10);
-        assert_eq!(
-            text.lines().next(),
-            Some("row-00000"),
-            "the snapshot order must win over the new filter"
-        );
-        assert_eq!(text.lines().last(), Some("row-00009"));
-    }
-
-    #[test]
-    fn read_export_chunk_stops_after_the_dataset_is_replaced() {
-        // A clear/reload between two chunks. A length check alone would happily
-        // continue, because the replacement can have just as many rows — silently
-        // mixing the new log into the old export.
-        let model = model_with_rows(10);
-        let (generation, indices) = snapshot(&model);
-        assert!(read_export_chunk(&model, generation, &indices, 0, 2, SAVE_CHUNK_BYTES).is_some());
-
-        {
-            let mut m = model.write_recover();
-            m.clear();
-            append_rows(&mut m, 10, "other");
-            m.filtered = (0..10).collect();
-        }
-
-        assert!(
-            read_export_chunk(&model, generation, &indices, 2, 2, SAVE_CHUNK_BYTES).is_none(),
-            "a replaced dataset must stop the export, not be appended to it"
-        );
-    }
-
-    #[test]
-    fn write_filtered_rows_reports_an_interrupted_export_and_writes_nothing_new() {
-        let model = model_with_rows(10);
-        let (generation, indices) = snapshot(&model);
-        {
-            let mut m = model.write_recover();
-            m.clear();
-            append_rows(&mut m, 10, "other");
-            m.filtered = (0..10).collect();
-        }
-
-        let tmp = tmp_txt("save_interrupted");
-        let (written, end) = write_filtered_rows(&model, generation, &indices, &tmp).unwrap();
-        let text = std::fs::read_to_string(&tmp).unwrap();
-        let _ = std::fs::remove_file(&tmp);
-
-        assert!(matches!(end, ExportEnd::SourceChanged));
-        assert_eq!(written, 0);
-        assert!(
-            text.is_empty(),
-            "nothing from the new dataset may leak into the export: {text:?}"
-        );
-    }
-
-    #[test]
-    fn read_export_chunk_treats_the_byte_target_as_soft() {
-        let mut model = Model::default();
-        append_rows(&mut model, 1, "small");
-        model.append(crate::model::LogEntry::from_fields(
-            "",
-            "",
-            LevelMask::I,
-            "",
-            "",
-            "",
-            &"x".repeat(8000),
-        ));
-        append_rows(&mut model, 1, "tail");
-        model.filtered = (0..3).collect();
-        let model = RwLock::new(model);
-        let (generation, indices) = snapshot(&model);
-
-        // A following row that would exceed the target is left for the next chunk.
-        let first = read_export_chunk(&model, generation, &indices, 0, 10, 100).unwrap();
-        assert_eq!(first, vec!["small-00000".to_string()]);
-
-        // A row larger than the whole target is still taken, or the export could
-        // never advance past it.
-        let second = read_export_chunk(&model, generation, &indices, 1, 10, 100).unwrap();
-        assert_eq!(second.len(), 1);
-        assert_eq!(second[0].len(), 8000);
-    }
-
-    #[test]
-    fn append_batch_keeps_only_new_epoch_lines_after_source_replacement() {
-        let model = RwLock::new(Model::default());
-        let mut hint = (1, LogFormat::ThreadTime);
-        let source_epoch = AtomicU64::new(1);
-        let format = Mutex::new(LogFormat::Unknown);
-        let full = AtomicBool::new(false);
-        // Context and parsed-format cache were acquired before the source switch.
-        let context = BatchContext {
-            source_epoch: &source_epoch,
-            source_format_hint: &format,
-            budget: u64::MAX,
-            full: &full,
-        };
-
-        let mut batch = vec![(1u64, "a".to_string()), (1u64, "b".to_string())];
-        assert!(append_batch(&model, &mut batch, &context, &mut hint));
-        assert_eq!(model.read_recover().entries.len(), 2);
-
-        // Hold the lock through replacement while the worker starts appending.
-        // It must read the epoch after acquiring the lock, not before it.
-        let mut guard = model.write_recover();
-        thread::scope(|scope| {
-            let worker = scope.spawn(|| {
-                let mut batch = vec![(1, "stale".into()), (2, "fresh".into())];
-                assert!(append_batch(&model, &mut batch, &context, &mut hint));
-                assert!(batch.is_empty());
-            });
-            source_epoch.store(2, Ordering::Release);
-            guard.clear();
-            drop(guard);
-            worker.join().unwrap();
-        });
-        let m = model.read_recover();
-        assert_eq!(m.entries.len(), 1);
-        assert_eq!(m.entries[0].raw(), "fresh");
-        assert_eq!(hint, (2, LogFormat::Unknown));
-    }
-
-    #[test]
-    fn append_batch_stops_at_the_memory_budget_and_reports_it() {
-        let model = RwLock::new(Model::default());
-        let mut hint = (1, LogFormat::ThreadTime);
-        let source_epoch = AtomicU64::new(1);
-        let format = Mutex::new(LogFormat::Unknown);
-        let full = AtomicBool::new(false);
-
-        // The check compares the log's current usage against the budget, so start
-        // already over it.
-        model.write_recover().estimated_bytes = 100;
-        let budget = 1;
-        let mut batch = vec![(1u64, "a".to_string())];
-        assert!(!append_batch(
-            &model,
-            &mut batch,
-            &BatchContext {
-                source_epoch: &source_epoch,
-                source_format_hint: &format,
-                budget,
-                full: &full,
-            },
-            &mut hint
-        ));
-        assert!(
-            model.read_recover().entries.is_empty(),
-            "nothing may be appended past the budget"
-        );
-        assert!(
-            full.load(Ordering::Relaxed),
-            "the caller must learn it stopped"
-        );
-
-        // Clearing frees the budget, so the next batch lands.
-        model.write_recover().clear();
-        full.store(false, Ordering::Relaxed);
-        let mut batch = vec![(1u64, "b".to_string())];
-        assert!(append_batch(
-            &model,
-            &mut batch,
-            &BatchContext {
-                source_epoch: &source_epoch,
-                source_format_hint: &format,
-                budget: u64::MAX,
-                full: &full,
-            },
-            &mut hint
-        ));
-        assert_eq!(model.read_recover().entries.len(), 1);
-    }
-
-    #[test]
-    fn memory_budget_is_enforced_within_a_batch_and_stays_full() {
-        let model = RwLock::new(Model::default());
-        let epoch = AtomicU64::new(1);
-        let format = Mutex::new(LogFormat::Unknown);
-        let full = AtomicBool::new(false);
-        let context = BatchContext {
-            source_epoch: &epoch,
-            source_format_hint: &format,
-            budget: 8192,
-            full: &full,
-        };
-        let mut hint = (u64::MAX, LogFormat::Unknown);
-        let mut batch = (0..512).map(|_| (1, "x".repeat(4096))).collect();
-        assert!(append_batch(&model, &mut batch, &context, &mut hint));
-        assert!(batch.is_empty(), "all excess rows must still be drained");
-        assert!(full.load(Ordering::Relaxed));
-        let m = model.read_recover();
-        assert_eq!(m.entries.len(), 1);
-        assert!(m.estimated_bytes <= context.budget);
-        drop(m);
-        let mut batch = vec![(1, "small row that would fit".into())];
-        assert!(!append_batch(&model, &mut batch, &context, &mut hint));
-        assert!(batch.is_empty());
-    }
-
-    #[test]
-    fn memory_budget_reports_exact_fit_and_rejects_an_oversized_first_row() {
-        for line_len in [1, 1024] {
-            let model = RwLock::new(Model::default());
-            let epoch = AtomicU64::new(1);
-            let format = Mutex::new(LogFormat::Unknown);
-            let full = AtomicBool::new(false);
-            let context = BatchContext {
-                source_epoch: &epoch,
-                source_format_hint: &format,
-                budget: crate::model::ENTRY_OVERHEAD + 1,
-                full: &full,
-            };
-            let mut batch = vec![(1, "x".repeat(line_len))];
-            let appended = append_batch(&model, &mut batch, &context, &mut (0, LogFormat::Unknown));
-            assert_eq!(appended, line_len == 1);
-            assert!(
-                full.load(Ordering::Relaxed),
-                "no extra batch needed to report full"
-            );
-            assert!(model.read_recover().estimated_bytes <= context.budget);
-        }
     }
 
     #[cfg(unix)]
@@ -5206,7 +4486,7 @@ mod tests {
     fn clear_discards_a_backlog_queued_during_capture() {
         let ctx = egui::Context::default();
         let mut app = App::new_for_test(&ctx);
-        let epoch = app.source_epoch.load(Ordering::Acquire);
+        let epoch = app.model.source_epoch().load(Ordering::Acquire);
         let gate = tmp_txt("capture_clear_gate");
         let script = format!(
             "while [ ! -e {} ]; do sleep 0.01; done; printf 'after clear\\n'",
@@ -5591,12 +4871,12 @@ mod tests {
         let state = writer.state.clone();
         writer.record(std::io::Cursor::new(b"old capture\n"));
         app.recording = Some(state.clone());
-        app.recording_full.store(true, Ordering::Relaxed);
+        app.model.mark_full_for_test();
         app.open_paged_file(&path).unwrap();
         wait_paged_page(&mut app);
         assert!(app.recording.is_none());
         assert!(app.preview_rx.is_none());
-        assert!(!app.recording_full.load(Ordering::Relaxed));
+        assert!(!app.model.is_full());
         app.goto_line(49);
         app.goto_line(75);
         wait_paged_page(&mut app);
@@ -5675,7 +4955,7 @@ mod tests {
         writer.record(std::io::Cursor::new(raw.as_bytes()));
         app.recording = Some(state.clone());
         app.preview_rx =
-            Some(recording::preview(state.clone(), 0, 0, app.source_epoch.clone(), ctx).unwrap());
+            Some(recording::preview(state.clone(), 0, 0, app.model.source_epoch(), ctx).unwrap());
         let budget = memory::preview_budget(4, app.log_budget);
         app.selected_rows.insert(0);
         app.selection_anchor = Some(0);
@@ -6061,37 +5341,6 @@ mod tests {
     }
 
     #[test]
-    fn saving_a_filtered_view_replaces_the_destination_without_leaving_a_temp_file() {
-        let model = model_with_rows(3);
-        let (generation, indices) = snapshot(&model);
-        let dest = tmp_txt("save_atomic");
-        std::fs::write(&dest, b"stale content\n").unwrap();
-
-        let (written, end) = write_filtered_rows(&model, generation, &indices, &dest).unwrap();
-        assert!(matches!(end, ExportEnd::Complete));
-        assert_eq!(written, 3);
-        assert_eq!(
-            std::fs::read_to_string(&dest).unwrap(),
-            "row-00000\nrow-00001\nrow-00002\n",
-            "the destination must hold exactly the export"
-        );
-
-        // The sibling temp file the export streams into must be renamed away.
-        let prefix = format!("{}.", dest.file_name().unwrap().to_string_lossy());
-        let leftovers: Vec<String> = std::fs::read_dir(dest.parent().unwrap())
-            .unwrap()
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with(&prefix))
-            .collect();
-        assert!(
-            leftovers.is_empty(),
-            "temp export file left behind: {leftovers:?}"
-        );
-        std::fs::remove_file(dest).unwrap();
-    }
-
-    #[test]
     fn toggling_a_bookmark_drops_row_positions_when_bookmarks_only_is_active() {
         // Row positions index the *old* filtered list; the bookmarks-only
         // recompute renumbers it, so a surviving selection would designate
@@ -6195,7 +5444,7 @@ mod ui_tests {
 
     fn inject(app: &mut App, n: usize) {
         use crate::model::LevelMask;
-        let mut m = app.model.write().unwrap();
+        let mut m = app.model.write_recover();
         for i in 0..n {
             let lv = if i % 5 == 0 {
                 LevelMask::E
@@ -6377,14 +5626,14 @@ mod ui_tests {
 
         // Entry 7 should now be bookmarked
         assert!(
-            h.state().model.read().unwrap().bookmarks.contains(&7),
+            h.state().model.read_recover().bookmarks.contains(&7),
             "Ctrl+F2 should bookmark entry at selected row"
         );
 
         // Press again → un-bookmark
         h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::F2);
         h.run();
-        assert!(!h.state().model.read().unwrap().bookmarks.contains(&7));
+        assert!(!h.state().model.read_recover().bookmarks.contains(&7));
     }
 
     #[test]
@@ -6444,7 +5693,7 @@ mod ui_tests {
         inject(h.state_mut(), 50);
         h.run();
 
-        assert!(!h.state().model.read().unwrap().entries.is_empty());
+        assert!(!h.state().model.read_recover().entries.is_empty());
 
         // Click the "Clear" button in the toolbar
         let label = tr!("clear");
@@ -6452,7 +5701,7 @@ mod ui_tests {
         h.run();
 
         assert!(
-            h.state().model.read().unwrap().entries.is_empty(),
+            h.state().model.read_recover().entries.is_empty(),
             "clicking Clear should empty the model"
         );
     }
@@ -6519,9 +5768,9 @@ mod ui_tests {
         h.run();
         inject(h.state_mut(), 10);
         assert!(h.state().session.is_none());
-        let before = h.state().source_epoch.load(Ordering::Acquire);
+        let before = h.state().model.source_epoch().load(Ordering::Acquire);
         h.state_mut().clear();
-        let after = h.state().source_epoch.load(Ordering::Acquire);
+        let after = h.state().model.source_epoch().load(Ordering::Acquire);
         assert!(
             after > before,
             "file-mode Clear should bump the epoch (was {before}, now {after})"
@@ -6573,14 +5822,14 @@ mod ui_tests {
         inject(h.state_mut(), 20);
         let viewed = std::env::temp_dir().join("lf_failed_run_source.log");
         h.state_mut().model.write_recover().file_path = Some(viewed.clone());
-        h.state_mut().refilter();
+        h.state().model.set_filter(h.state().ui.to_filter_spec());
 
         // An override that cannot be spawned, so the failure is deterministic
         // and needs no device.
         h.state_mut().cfg.device.adb_path = Some("/nonexistent/path/to/adb".into());
         h.state_mut().transport = Transport::Adb;
         h.state_mut().selected_cmd = "logcat".into();
-        let epoch_before = h.state().source_epoch.load(Ordering::Acquire);
+        let epoch_before = h.state().model.source_epoch().load(Ordering::Acquire);
 
         h.state_mut().run_session();
 
@@ -6598,7 +5847,7 @@ mod ui_tests {
             "the source must still be the file the user had open"
         );
         assert_eq!(
-            app.source_epoch.load(Ordering::Acquire),
+            app.model.source_epoch().load(Ordering::Acquire),
             epoch_before,
             "nothing was replaced, so the epoch must not advance"
         );
@@ -6664,7 +5913,7 @@ mod ui_tests {
         h.state_mut().last_recording = Some(old.clone());
         h.state_mut().cfg.device.adb_path = Some("/bin/sh".into());
         h.state_mut().selected_cmd = "-c 'printf captured; exec sleep 30'".into();
-        let epoch = h.state().source_epoch.load(Ordering::Acquire);
+        let epoch = h.state().model.source_epoch().load(Ordering::Acquire);
         let mut failed = None;
         h.state_mut().run_session_with_preview(|state, _, _| {
             failed = Some(state);
@@ -6676,7 +5925,7 @@ mod ui_tests {
         let failed = failed.unwrap();
         assert!(app.session.is_none());
         assert!(app.recording.is_none());
-        assert_eq!(app.source_epoch.load(Ordering::Acquire), epoch);
+        assert_eq!(app.model.source_epoch().load(Ordering::Acquire), epoch);
         assert_eq!(app.model.read_recover().entries.len(), 20);
         assert_eq!(app.model.read_recover().file_path.as_ref(), Some(&viewed));
         assert!(Arc::ptr_eq(app.last_recording.as_ref().unwrap(), &old));
@@ -6761,10 +6010,7 @@ mod ui_tests {
         let mut h = harness();
         h.step();
         inject(h.state_mut(), 3);
-        let (generation, indices) = {
-            let model = h.state().model.read_recover();
-            (model.source_generation, model.filtered.clone())
-        };
+        let snapshot = h.state().model.export_snapshot().unwrap();
         let destination = h
             .state()
             .recording_directory_override
@@ -6776,7 +6022,7 @@ mod ui_tests {
             let _ = tx.send(());
         });
         h.state_mut()
-            .start_view_export(generation, indices, destination.clone());
+            .start_view_export(snapshot, destination.clone());
         // The export must (a) request a repaint while the UI is idle and (b)
         // have its result consumed by a subsequent frame. Neither is race-free
         // to observe in one shot: an unrelated background repaint (e.g. the
@@ -6814,7 +6060,7 @@ mod ui_tests {
         app.ui.bookmarks_only = true;
         app.notify_filter();
 
-        let spec = app.shared_filter.read().unwrap();
+        let spec = app.model.filter();
         assert_eq!(spec.find, vec!["hello"]);
         assert_eq!(spec.remove, vec!["spam"]);
         assert!(spec.bookmarks_only);
@@ -6829,7 +6075,7 @@ mod ui_tests {
 
         h.state_mut().add_remove_tag("BadTag");
 
-        let spec = h.state().shared_filter.read().unwrap();
+        let spec = h.state().model.filter();
         assert!(spec.disallowed_tags.contains("BadTag"));
         assert!(h.state().ui.allowed_tags.is_none());
     }
@@ -6865,7 +6111,7 @@ mod ui_tests {
         std::thread::sleep(std::time::Duration::from_millis(50));
         h.run(); // renders the no-matches hint (must not panic)
 
-        let m = h.state().model.read().unwrap();
+        let m = h.state().model.read_recover();
         assert!(!m.entries.is_empty(), "entries stay loaded");
         assert!(
             m.filtered.is_empty(),
@@ -7115,7 +6361,7 @@ mod ui_tests {
         h.state_mut().select_filtered_row_with_len(10, 50);
         h.step();
 
-        assert!(!h.state().model.read().unwrap().entries.is_empty());
+        assert!(!h.state().model.read_recover().entries.is_empty());
         assert!(!h.state().selected_rows.is_empty());
 
         // The view is replaced when the session actually starts, and not before:
@@ -7134,7 +6380,7 @@ mod ui_tests {
         h.state_mut().run_session();
 
         let started = h.state().session.is_some();
-        let cleared = h.state().model.read().unwrap().entries.is_empty();
+        let cleared = h.state().model.read_recover().entries.is_empty();
         assert_eq!(
             started, cleared,
             "the view must be replaced exactly when the session starts"
@@ -7212,7 +6458,7 @@ mod ui_tests {
                     None,
                     &cmd,
                     app.line_tx.clone(),
-                    app.source_epoch.load(Ordering::Acquire),
+                    app.model.source_epoch().load(Ordering::Acquire),
                 )
                 .unwrap(),
             );
@@ -7479,7 +6725,7 @@ mod ui_tests {
         std::thread::sleep(std::time::Duration::from_millis(100));
         h.step();
 
-        let m = h.state().model.read().unwrap();
+        let m = h.state().model.read_recover();
         assert_eq!(
             m.entries.len(),
             3,
@@ -7519,8 +6765,8 @@ mod ui_tests {
         h.run();
 
         // Pretend the log has already reached its budget.
-        h.state().model.write().unwrap().estimated_bytes = u64::MAX;
-        let epoch = h.state().source_epoch.load(Ordering::Acquire);
+        h.state().model.write_recover().estimated_bytes = u64::MAX;
+        let epoch = h.state().model.source_epoch().load(Ordering::Acquire);
         for i in 0..3 {
             h.state()
                 .line_tx
@@ -7529,13 +6775,11 @@ mod ui_tests {
         }
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !h.state().recording_full.load(Ordering::Relaxed)
-            && std::time::Instant::now() < deadline
-        {
+        while !h.state().model.is_full() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(
-            h.state().recording_full.load(Ordering::Relaxed),
+            h.state().model.is_full(),
             "reaching the budget must stop recording"
         );
         assert!(
@@ -7543,27 +6787,27 @@ mod ui_tests {
             "a full log must still drain the channel, or the device's pipe backs up"
         );
         assert_eq!(
-            h.state().model.read().unwrap().entries.len(),
+            h.state().model.read_recover().entries.len(),
             0,
             "a full log must not add rows"
         );
 
         // Clearing frees the budget, so recording resumes with the new epoch.
         h.state_mut().clear();
-        assert!(!h.state().recording_full.load(Ordering::Relaxed));
-        let epoch = h.state().source_epoch.load(Ordering::Acquire);
+        assert!(!h.state().model.is_full());
+        let epoch = h.state().model.source_epoch().load(Ordering::Acquire);
         h.state()
             .line_tx
             .send((epoch, "after clear".into()))
             .unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while h.state().model.read().unwrap().entries.is_empty()
+        while h.state().model.read_recover().entries.is_empty()
             && std::time::Instant::now() < deadline
         {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(
-            !h.state().model.read().unwrap().entries.is_empty(),
+            !h.state().model.read_recover().entries.is_empty(),
             "clearing must resume recording"
         );
     }
@@ -7574,7 +6818,7 @@ mod ui_tests {
         h.run();
 
         // The ingest thread sets this once the log reaches its memory budget.
-        h.state().recording_full.store(true, Ordering::Relaxed);
+        h.state().model.mark_full_for_test();
         h.run();
         assert_eq!(
             h.state().status,
@@ -7590,12 +6834,9 @@ mod ui_tests {
         // Clearing frees the budget, so recording resumes and the notice can fire again.
         h.state_mut().clear();
         h.run();
-        assert!(
-            !h.state().recording_full.load(Ordering::Relaxed),
-            "clearing must lift the cap"
-        );
+        assert!(!h.state().model.is_full(), "clearing must lift the cap");
 
-        h.state().recording_full.store(true, Ordering::Relaxed);
+        h.state().model.mark_full_for_test();
         h.run();
         assert_eq!(h.state().status, tr!("status_log_full"));
     }
@@ -7634,13 +6875,13 @@ mod ui_tests {
         h.state_mut().open_file(&tmp).unwrap();
         // Poll for the initial 2 lines rather than a fixed sleep (flakes on CI).
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while h.state().model.read().unwrap().entries.len() != 2
+        while h.state().model.read_recover().entries.len() != 2
             && std::time::Instant::now() < deadline
         {
             std::thread::sleep(std::time::Duration::from_millis(25));
             h.step();
         }
-        assert_eq!(h.state().model.read().unwrap().entries.len(), 2);
+        assert_eq!(h.state().model.read_recover().entries.len(), 2);
         // Tailing must not hijack the viewport.
         assert_eq!(
             h.state().pending_scroll,
@@ -7660,14 +6901,14 @@ mod ui_tests {
 
         // Poll until the appended lines are tailed in (500ms poll + ingest).
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while h.state().model.read().unwrap().entries.len() != 4
+        while h.state().model.read_recover().entries.len() != 4
             && std::time::Instant::now() < deadline
         {
             std::thread::sleep(std::time::Duration::from_millis(25));
             h.step();
         }
 
-        let m = h.state().model.read().unwrap();
+        let m = h.state().model.read_recover();
         assert_eq!(
             m.entries.len(),
             4,
@@ -7703,14 +6944,14 @@ mod ui_tests {
         // delay — the tail poll (500ms) + ingest thread run at their own pace, so
         // fixed sleeps flake on slow/loaded CI.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while h.state().model.read().unwrap().entries.len() != 3
+        while h.state().model.read_recover().entries.len() != 3
             && std::time::Instant::now() < deadline
         {
             std::thread::sleep(std::time::Duration::from_millis(25));
             h.step();
         }
         assert_eq!(
-            h.state().model.read().unwrap().entries.len(),
+            h.state().model.read_recover().entries.len(),
             3,
             "initial load should ingest 3 lines"
         );
@@ -7723,7 +6964,7 @@ mod ui_tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             {
-                let m = h.state().model.read().unwrap();
+                let m = h.state().model.read_recover();
                 if m.entries.len() == 1 && m.entries[0].tag() == "Tag9" {
                     break;
                 }
@@ -7731,13 +6972,13 @@ mod ui_tests {
             assert!(
                 std::time::Instant::now() < deadline,
                 "rotation was not reflected in time; entries = {}",
-                h.state().model.read().unwrap().entries.len()
+                h.state().model.read_recover().entries.len()
             );
             std::thread::sleep(std::time::Duration::from_millis(25));
             h.step();
         }
 
-        let m = h.state().model.read().unwrap();
+        let m = h.state().model.read_recover();
         assert_eq!(
             m.entries.len(),
             1,
@@ -7778,7 +7019,7 @@ mod ui_tests {
         assert!(h.state().selected_rows.is_empty());
         assert_eq!(h.state().selection_anchor, None);
         // Model was cleared (old entries gone; new file loading in background)
-        let m = h.state().model.read().unwrap();
+        let m = h.state().model.read_recover();
         assert!(m.bookmarks.is_empty());
         drop(m);
 
@@ -7854,11 +7095,11 @@ mod ui_tests {
 
         // Toggle bookmark — should not panic regardless of bookmarks_only state
         h.state_mut().toggle_bookmark(5);
-        assert!(h.state().model.read().unwrap().bookmarks.contains(&5));
+        assert!(h.state().model.read_recover().bookmarks.contains(&5));
 
         // Toggle again to remove
         h.state_mut().toggle_bookmark(5);
-        assert!(!h.state().model.read().unwrap().bookmarks.contains(&5));
+        assert!(!h.state().model.read_recover().bookmarks.contains(&5));
     }
 
     #[test]
@@ -7898,7 +7139,7 @@ mod ui_tests {
         inject(h.state_mut(), 20);
         // Hide odd rows: filtered keeps only even entry indices (0,2,4,...,18).
         {
-            let mut m = h.state().model.write().unwrap();
+            let mut m = h.state().model.write_recover();
             m.filtered = (0..20u32).filter(|i| i % 2 == 0).collect();
         }
         h.run();
@@ -7927,7 +7168,7 @@ mod ui_tests {
         h.run();
         inject(h.state_mut(), 20);
         {
-            let mut m = h.state().model.write().unwrap();
+            let mut m = h.state().model.write_recover();
             m.filtered.clear(); // nothing visible
         }
         h.run();
