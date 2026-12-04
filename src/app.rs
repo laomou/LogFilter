@@ -1,3 +1,4 @@
+use crate::capture_session::{CaptureSession, Event as CaptureEvent, StartError, StartOptions};
 use crate::config::{self, parse_color, Config};
 use crate::filter::FilterSpec;
 use crate::fonts::{bump_global_text_sizes, install_ui_font, list_user_font_stems};
@@ -11,7 +12,9 @@ use crate::memory;
 use crate::model::{EncodingChoice, LevelMask, LogFormat, Model};
 use crate::paged_document::{Navigation, PagedDocument, Update as PagedUpdate};
 use crate::paged_file;
-use crate::recording::{self, PreviewBatch, Recording};
+use crate::recording;
+#[cfg(test)]
+use crate::recording::Recording;
 use crate::transport::{self, Transport};
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{bounded, Receiver, Sender};
@@ -76,38 +79,13 @@ pub struct App {
 
     // device session (adb / hdc)
     pub line_tx: Sender<(u64, String)>,
-    pub session: Option<transport::Session>,
-    recording: Option<Arc<Recording>>,
-    last_recording: Option<Arc<Recording>>,
-    /// Recordings that are still being polled: either unfinished, or finished
-    /// with a final error not yet shown. Entries leave once there is nothing
-    /// left to report, so this stays short (normally empty or one).
-    previous_recordings: Vec<Arc<Recording>>,
-    /// Canonical paths of raw recordings that have left `previous_recordings`.
-    ///
-    /// Their `Recording` state is only needed until the last error is reported,
-    /// but the overwrite guard must keep protecting the files forever: they hold
-    /// captured data the user cannot re-obtain. Canonicalised on insert so the
-    /// guard is a hash lookup rather than two `canonicalize` syscalls per
-    /// retired recording per save attempt.
-    retired_recording_paths: std::collections::HashSet<PathBuf>,
-    recording_error_reported: bool,
-    /// stderr already surfaced as a live notice for the current device session,
-    /// so a growing buffer (e.g. the hilogcat fallback warning) updates the
-    /// status once per new content instead of every frame.
-    session_stderr_notified: String,
-    preview_rx: Option<Receiver<PreviewBatch>>,
-    preview_offset: u64,
-    preview_omitted: u64,
+    capture: CaptureSession,
     closing: bool,
     close_ready: bool,
-    exit_recording_error: Option<String>,
-    recording_directory: Option<recording::RecordingDirectory>,
     recording_directory_override: Option<PathBuf>,
     /// Whether the Recent submenu was open on the previous frame, so the dead-link
     /// prune runs on the rising edge instead of on every repaint.
     recent_menu_open: bool,
-    disk_budget: Arc<recording::DiskBudget>,
     pub devices: Vec<String>,
     /// Whether a device probe already reported to the status bar. The startup
     /// probe must not replace a message produced while it was in flight.
@@ -470,23 +448,17 @@ impl App {
             last_window_size: None,
             user_font_stems: font_stems,
             line_tx,
-            session: None,
-            recording: None,
-            last_recording: None,
-            previous_recordings: Vec::new(),
-            retired_recording_paths: std::collections::HashSet::new(),
-            recording_error_reported: false,
-            session_stderr_notified: String::new(),
-            preview_rx: None,
-            preview_offset: 0,
-            preview_omitted: 0,
+            capture: CaptureSession::new(
+                recording::Notify::new({
+                    let ctx = ctx.clone();
+                    move || ctx.request_repaint()
+                }),
+                disk_budget,
+            ),
             closing: false,
             close_ready: false,
-            exit_recording_error: None,
-            recording_directory: None,
             recording_directory_override: None,
             recent_menu_open: false,
-            disk_budget,
             devices: Vec::new(),
             devices_probed: false,
             selected_device,
@@ -1061,31 +1033,6 @@ fn permanent_read_error(e: &std::io::Error) -> bool {
         .is_some_and(|inner| inner.is::<PermanentTailReadError>())
 }
 
-/// The log format a command produces. Built-in commands carry it explicitly;
-/// for anything else, fall back to the `-v <fmt>` flag (`/kmsg` → kernel).
-fn detect_format_from_cmd(cmd: &str) -> LogFormat {
-    if let Some(b) = transport::builtin_command(cmd) {
-        return b.format;
-    }
-    if cmd.contains("/kmsg") {
-        return LogFormat::Kernel;
-    }
-    let parts: Vec<&str> = cmd.split_whitespace().collect();
-    for w in parts.windows(2) {
-        if w[0] == "-v" {
-            return match w[1] {
-                // `usec`/`year` only change the timestamp shape, and `epoch`
-                // replaces it entirely; all still use the threadtime field order.
-                "threadtime" | "long" | "usec" | "year" | "epoch" => LogFormat::ThreadTime,
-                "time" => LogFormat::Time,
-                "brief" | "process" | "tag" => LogFormat::Brief,
-                _ => LogFormat::Unknown,
-            };
-        }
-    }
-    LogFormat::Unknown
-}
-
 impl App {
     /// Binary path override for the current transport (adb_path / hdc_path).
     fn transport_override(&self) -> Option<String> {
@@ -1098,283 +1045,124 @@ impl App {
     /// Start (or restart) a streaming session for the selected transport, device,
     /// and command, replacing any session or file tail currently feeding the view.
     fn run_session(&mut self) {
-        self.run_session_with_preview(recording::prepare_preview);
+        self.run_session_using(CaptureSession::start);
     }
 
+    #[cfg(test)]
     fn run_session_with_preview(
         &mut self,
         prepare: impl FnOnce(
             Arc<Recording>,
             u64,
-            egui::Context,
+            recording::Notify,
         ) -> std::io::Result<recording::PreparedPreview>,
+    ) {
+        self.run_session_using(|capture, options, view| {
+            capture.start_with_preview(options, view, prepare)
+        });
+    }
+    fn run_session_using(
+        &mut self,
+        start: impl FnOnce(&mut CaptureSession, StartOptions<'_>, &LogView) -> Result<(), StartError>,
     ) {
         if self.closing {
             return;
         }
-        self.exit_recording_error = None;
-        // Replacing the session is the point of Run/Restart, so the old one goes
-        // regardless. Everything that destroys the *view* waits until every
-        // failable step below has succeeded — see the comment at the handover.
-        self.stop_session();
-        self.disk_budget.min_free.store(
-            self.cfg
-                .recording
-                .min_free_mib
-                .max(64)
-                .saturating_mul(1048576),
-            Ordering::Relaxed,
-        );
-        let writer = (|| {
-            if self.recording_directory.is_none() {
-                let parent = self
+        let binary = self.transport_override();
+        let result = start(
+            &mut self.capture,
+            StartOptions {
+                transport: self.transport,
+                binary: binary.as_deref(),
+                device: (!self.selected_device.is_empty())
+                    .then(|| transport::device_serial(&self.selected_device)),
+                command: &self.selected_cmd,
+                directory: self
                     .recording_directory_override
                     .clone()
-                    .or_else(config::recordings_dir)
-                    .ok_or_else(|| std::io::Error::other("logs directory is unavailable"))?;
-                self.recording_directory = Some(recording::RecordingDirectory::create(&parent)?);
-            }
-            recording::Writer::create_with_budget(
-                self.recording_directory.as_ref().unwrap().path(),
-                self.disk_budget.clone(),
-            )
-        })();
-        let writer = match writer {
-            Ok(writer) => writer,
-            Err(e) => {
-                self.status = tr!("status_recording_failed", { e: &e.to_string() });
-                return;
-            }
-        };
-        let recorded = writer.state.clone();
-        let previous_last_recording = self.last_recording.clone();
-        self.last_recording = Some(recorded.clone());
-
-        let device = if self.selected_device.is_empty() {
-            None
-        } else {
-            // The list may label a device "SERIAL (unauthorized)"; -s needs the serial.
-            Some(transport::device_serial(&self.selected_device))
-        };
-        // Spawn before touching the view. This is the step that actually fails in
-        // practice — device unauthorized, serial gone stale, adb missing, a typo
-        // in the command — and it used to fail *after* the view had been cleared
-        // and the paged index dropped, so a 4 GiB file that took minutes to index
-        // was gone with nothing but a status line to explain it. The session only
-        // writes bytes to the recording file, and the preview below reads that
-        // file from offset 0, so starting it first loses nothing.
-        let session = match transport::Session::start_recording(
-            self.transport,
-            self.transport_override().as_deref(),
-            device,
-            &self.selected_cmd,
-            writer,
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                // The writer was consumed by the spawn attempt and no session
-                // will ever write to its file, so the fragment it created can
-                // never receive a line: don't leave it in the recordings
-                // directory. In the rare stderr-worker spawn failure a still-
-                // draining reader can hold the file open; the removal then
-                // fails silently and the file stays, as before.
-                let _ = std::fs::remove_file(&recorded.path);
-                // A failed start destroys nothing (see the handover comment):
-                // a recording that never started is not the last one.
-                self.last_recording = previous_last_recording;
-                self.status = tr!("status_dev_start_failed", { tool: self.transport.binary(), e: &format!("{}", e) });
-                return;
-            }
-        };
-
-        let preview = match prepare(recorded.clone(), 0, self.ctx.clone()) {
-            Ok(preview) => preview,
-            Err(e) => {
-                let mut session = session;
-                session.stop();
-                // Capture has already started: keep its bytes and track final
-                // sync on close, without replacing the previous view/last capture.
-                self.previous_recordings.push(recorded);
-                self.last_recording = previous_last_recording;
-                self.status = tr!("status_recording_failed", { e: &e.to_string() });
-                return;
-            }
-        };
-
-        // Handover: all fallible initialization succeeded before replacing the view.
-        self.paged = None;
-        self.retire_recording();
-        self.poll_recording();
-        // Install the source and empty dataset atomically with respect to ingest.
-        let epoch = self.model.replace_source(
-            None,
-            Some(detect_format_from_cmd(&self.selected_cmd)),
-            |_| {},
+                    .or_else(config::recordings_dir),
+                min_free_bytes: self
+                    .cfg
+                    .recording
+                    .min_free_mib
+                    .max(64)
+                    .saturating_mul(1048576),
+            },
+            &self.model,
         );
-        self.record_full_reported = false;
-        self.reset_row_view();
-        // Keep the column-picker filters (level/PID/TID/tag): Run/Restart
-        // re-monitor the same device/app, so the values stay relevant — unlike a
-        // file open, which switches to an unrelated source.
-        self.notify_filter();
-
-        let preview = preview.activate(epoch, self.model.source_epoch());
-        self.session = Some(session);
-        self.preview_rx = Some(preview);
-        self.recording = Some(recorded);
-        self.recording_error_reported = false;
-        self.session_stderr_notified.clear();
-        self.preview_offset = 0;
-        self.preview_omitted = 0;
-        self.status =
-            tr!("status_dev_started", { tool: self.transport.binary(), cmd: &self.selected_cmd });
+        match result {
+            Ok(()) => {
+                self.paged = None;
+                self.record_full_reported = false;
+                self.reset_row_view();
+                self.notify_filter();
+                self.status = tr!("status_dev_started", { tool: self.transport.binary(), cmd: &self.selected_cmd });
+            }
+            Err(StartError::Recording(e)) => {
+                self.status = tr!("status_recording_failed", { e: &e.to_string() })
+            }
+            Err(StartError::Device(e)) => {
+                self.status = tr!("status_dev_start_failed", { tool: self.transport.binary(), e: &e.to_string() })
+            }
+        }
     }
-
     fn stop_session(&mut self) {
-        if let Some(mut s) = self.session.take() {
-            s.stop();
+        if self.capture.stop() {
             self.status = tr!("status_dev_stopped", { tool: self.transport.binary() });
         }
     }
-
     fn toggle_pause(&mut self) {
-        if let Some(recorded) = &self.recording {
-            // A finished capture holds nothing left to pause: toggling would
-            // only flip a flag and announce a pause that has no effect.
-            if recorded.finished.load(Ordering::Acquire) {
-                return;
-            }
-            let paused = !recorded.paused.load(Ordering::Relaxed);
-            recorded.paused.store(paused, Ordering::Relaxed);
+        if let Some(paused) = self.capture.toggle_pause() {
             self.status = if paused {
                 tr!("status_preview_paused")
             } else {
                 tr!("status_preview_resumed")
             };
-            return;
-        }
-        if let Some(s) = &self.session {
-            let new = !s.is_paused();
-            s.set_paused(new);
-            self.status = if new {
-                tr!("status_preview_paused")
-            } else {
-                tr!("status_preview_resumed")
-            };
         }
     }
-
     fn clear(&mut self) {
-        // Dropping a paged view discards its snapshot and index without any
-        // fallback load — say so, or the empty table looks like a failure.
-        let had_paged = self.paged.is_some();
-        self.paged = None;
-        let epoch = self.model.replace_source(None, None, |epoch| {
-            if let Some(session) = &self.session {
-                session.set_epoch(epoch);
-            }
-        });
+        let had_paged = self.paged.take().is_some();
         if had_paged {
             self.status = tr!("status_cleared_paged");
         }
-        if let Some(recorded) = &self.recording {
-            self.preview_offset = recorded.written.load(Ordering::Acquire);
-            self.preview_omitted = 0;
-            // Continue from the clear boundary; the recording file is untouched.
-            match recording::preview(
-                recorded.clone(),
-                self.preview_offset,
-                epoch,
-                self.model.source_epoch(),
-                self.ctx.clone(),
-            ) {
-                Ok(rx) => self.preview_rx = Some(rx),
-                Err(e) => self.status = tr!("status_preview_failed", { e: &e.to_string() }),
-            }
+        if let Err(e) = self.capture.clear(&self.model) {
+            self.status = tr!("status_preview_failed", { e: &e.to_string() });
         }
         self.record_full_reported = false;
         self.reset_row_view();
         self.notify_filter();
     }
-
     fn retire_recording(&mut self) {
-        self.preview_rx = None;
-        if let Some(recorded) = self.recording.take() {
-            // Cancel even a paused preview if the next capture fails to start.
-            self.model.cancel_source();
-            self.previous_recordings.push(recorded);
-        }
-        self.recording_error_reported = false;
+        self.capture.retire(&self.model);
     }
-
     fn poll_recording(&mut self) {
-        let mut evicted = false;
-        let mut appended = false;
         let budget = memory::preview_budget(self.cfg.recording.cache_mib, self.log_budget);
-        if let Some(rx) = self.preview_rx.as_ref().filter(|_| {
-            !self
-                .recording
-                .as_ref()
-                .is_some_and(|r| r.paused.load(Ordering::Relaxed))
-        }) {
-            // Process one bounded batch per frame; the next frame is requested
-            // immediately while catching up, and no disk backlog is held in RAM.
-            if let Ok(batch) = rx.try_recv() {
-                let update = self
-                    .model
-                    .append_preview(batch.epoch, batch.entries, budget);
-                if update.accepted {
-                    self.preview_offset = batch.offset;
-                    self.preview_omitted += batch.omitted + update.omitted;
-                    appended = update.appended;
-                    evicted = update.evicted;
-                }
-            }
-        }
-        if evicted {
+        let update = self.capture.poll(&self.model, budget);
+        if update.evicted {
             self.reset_row_view();
         }
-        if appended {
+        if update.appended {
             self.ctx.request_repaint();
         }
-        if let Some(recorded) = &self.recording {
-            if !self.recording_error_reported {
-                if let Some(e) = recorded.error.lock_recover().clone() {
-                    self.recording_error_reported = true;
-                    recorded.error_reported.store(true, Ordering::Relaxed);
-                    self.exit_recording_error = Some(e.clone());
-                    self.status = tr!("status_recording_failed", { e: &e });
-                }
-            }
-            if let Some(e) = recorded.preview_error.lock_recover().take() {
-                self.status = tr!("status_preview_failed", { e: &e });
-            }
-            if !recorded.finished.load(Ordering::Acquire) {
-                self.ctx.request_repaint_after(Duration::from_millis(100));
-            }
+        if update.needs_poll {
+            self.ctx.request_repaint_after(Duration::from_millis(100));
         }
-        self.previous_recordings.retain(|recorded| {
-            if !recorded.finished.load(Ordering::Acquire) {
-                self.ctx.request_repaint_after(Duration::from_millis(100));
-                return true;
-            }
-            if !recorded.error_reported.swap(true, Ordering::Relaxed) {
-                if let Some(e) = recorded.error.lock_recover().clone() {
-                    self.exit_recording_error = Some(e.clone());
-                    self.status = tr!("status_recording_failed", { e: &e });
+        for event in update.events {
+            self.status = match event {
+                CaptureEvent::RecordingFailed(e) => tr!("status_recording_failed", { e: &e }),
+                CaptureEvent::PreviewFailed(e) => tr!("status_preview_failed", { e: &e }),
+                CaptureEvent::ReadFailed(e) => {
+                    tr!("status_dev_read_failed", { tool: self.transport.binary(), e: &e })
                 }
-            }
-            // Finished and reported: nothing is ever polled from it again. Both
-            // arms used to return `true`, making this a `for_each` in the shape
-            // of a `retain` — one entry accumulated per Run/Restart for the life
-            // of the process, and every save attempt scanned the whole list with
-            // two `canonicalize` syscalls per entry. Keep only the path, which
-            // the overwrite guard still needs.
-            self.retired_recording_paths.insert(
-                std::fs::canonicalize(&recorded.path).unwrap_or_else(|_| recorded.path.clone()),
-            );
-            false
-        });
+                CaptureEvent::Notice(e) => tr!("status_dev_notice", { e: &e }),
+                CaptureEvent::Ended(e) if e.is_empty() => {
+                    tr!("status_dev_ended", { tool: self.transport.binary() })
+                }
+                CaptureEvent::Ended(e) => {
+                    tr!("status_dev_ended_err", { tool: self.transport.binary(), e: &e })
+                }
+            };
+        }
     }
 
     /// Reset the value-based column-picker filters (PID/TID/tag/level). These
@@ -1551,25 +1339,7 @@ impl App {
     }
 
     fn recording_destination_is_protected(&self, dest: &Path) -> bool {
-        let canonical = std::fs::canonicalize(dest).ok();
-        let existing = std::fs::File::open(dest).ok();
-        let same = |source: &Path| {
-            source == dest
-                || canonical
-                    .as_deref()
-                    .zip(std::fs::canonicalize(source).ok())
-                    .is_some_and(|(a, b)| a == b)
-                || existing
-                    .as_ref()
-                    .zip(std::fs::File::open(source).ok())
-                    .is_some_and(|(a, b)| crate::io::same_file(a, &b).unwrap_or(true))
-        };
-        self.recording
-            .iter()
-            .chain(&self.previous_recordings)
-            .chain(&self.last_recording)
-            .any(|r| same(&r.path))
-            || self.retired_recording_paths.iter().any(|path| same(path))
+        self.capture.destination_is_protected(dest)
     }
 
     fn save_filtered(&mut self) {
@@ -1629,7 +1399,7 @@ impl App {
             }
             return;
         }
-        if self.recording.is_some() && !self.ui.bookmarks_only {
+        if self.capture.status().active && !self.ui.bookmarks_only {
             self.export_filtered_recording();
         } else {
             self.save_filtered_view();
@@ -1640,12 +1410,9 @@ impl App {
         if self.save_result_rx.is_some() {
             return;
         }
-        let Some(recorded) = self.recording.as_ref().or(self.last_recording.as_ref()) else {
+        let Some(snapshot) = self.capture.export_snapshot(self.model.filter()) else {
             return;
         };
-        let source = recorded.path.clone();
-        let length = recorded.written.load(Ordering::Acquire);
-        let filter = self.model.filter();
         let name = format!(
             "logfilter_filtered_{}.log",
             chrono::Local::now().format("%Y-%m-%d_%H-%M-%S")
@@ -1663,7 +1430,7 @@ impl App {
         if let Err(e) = thread::Builder::new()
             .name("recording-export".into())
             .spawn(move || {
-                let result = match recording::export(&source, length, &destination, &filter) {
+                let result = match snapshot.export(&destination) {
                     Ok(rows) => SaveOutcome::Saved {
                         rows: rows as usize,
                         path: destination,
@@ -2698,21 +2465,6 @@ fn page_row(
     })
 }
 
-/// Surface changed diagnostics once, including the first snapshot and updates
-/// to a partial line. Show the latest line, not the first warning forever.
-fn next_stderr_notice(err: &str, notified: &mut String) -> Option<String> {
-    if err.is_empty() || err == notified.as_str() {
-        return None;
-    }
-    let line = err.lines().rev().find(|line| !line.trim().is_empty())?;
-    let mut notice: String = line.chars().take(200).collect();
-    if line.chars().count() > 200 {
-        notice.push('…');
-    }
-    *notified = err.to_owned();
-    Some(notice)
-}
-
 /// Build a LayoutJob rendering `text` with highlight tokens as background spans
 /// and find tokens as thin-underlined spans. All tokens are matched case-insensitively.
 fn build_highlighted(
@@ -2892,13 +2644,7 @@ fn build_highlighted(
 impl Drop for App {
     fn drop(&mut self) {
         self.model.cancel_source();
-        self.preview_rx = None;
-        // Session::drop only requests termination; final disk cleanup runs off
-        // the UI thread. Normal window close waits for recording.finished first.
-        self.session = None;
-        self.recording = None;
-        self.previous_recordings.clear();
-        self.recording_directory = None;
+        // CaptureSession owns nonblocking termination and preview cleanup.
     }
 }
 
@@ -2909,22 +2655,8 @@ impl eframe::App for App {
         // close is safe; otherwise the error dialog is bypassed entirely.
         self.poll_recording();
         if ctx.input(|i| i.viewport().close_requested()) && !self.close_ready {
-            let unfinished = self
-                .recording
-                .as_ref()
-                .is_some_and(|r| !r.finished.load(Ordering::Acquire))
-                || self
-                    .previous_recordings
-                    .iter()
-                    .any(|r| !r.finished.load(Ordering::Acquire));
-            if self.exit_recording_error.is_none() {
-                self.exit_recording_error = self
-                    .recording
-                    .iter()
-                    .chain(&self.previous_recordings)
-                    .find_map(|r| r.error.lock_recover().clone());
-            }
-            if unfinished || self.save_result_rx.is_some() || self.exit_recording_error.is_some() {
+            let close = self.capture.close_state();
+            if !close.finished || self.save_result_rx.is_some() || close.error.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.closing = true;
                 self.stop_session();
@@ -3035,75 +2767,17 @@ impl eframe::App for App {
             self.status = tr!("status_load_truncated", { e: &msg });
         }
 
-        // EOF is not process exit. Poll without blocking, including while idle,
-        // so a quiet or stderr-only command remains stoppable and its eventual
-        // exit is noticed without mouse/keyboard activity.
-        let session_done = if let Some(session) = self.session.as_mut() {
-            ctx.request_repaint_after(Duration::from_millis(100));
-            match session.try_reap() {
-                Ok(done) => done,
-                Err(e) => {
-                    self.stop_session();
-                    self.status = tr!("status_dev_read_failed", { tool: self.transport.binary(), e: &e.to_string() });
-                    false
-                }
-            }
-        } else {
-            false
-        };
-        // While the session runs, surface new stderr as a live notice: the
-        // hilogcat fallback warning and device diagnostics must not wait for
-        // the stream to end to be seen.
-        if !session_done {
-            if let Some(session) = self.session.as_ref() {
-                let err = session.stderr_text();
-                if let Some(notice) = next_stderr_notice(&err, &mut self.session_stderr_notified) {
-                    self.status = tr!("status_dev_notice", { e: &notice });
-                }
-            }
-        }
-        if session_done {
-            let s = self.session.take().expect("completed session exists");
-            let err = s.stderr_text();
-            // A failed read and a finished stream both just stop producing bytes,
-            // so report the recorded I/O error distinctly when there is one
-            // instead of calling every stop an ordinary "session ended".
-            self.status = match s.read_error_text() {
-                Some(read_err) => {
-                    tr!("status_dev_read_failed", { tool: self.transport.binary(), e: &read_err })
-                }
-                None if err.is_empty() => {
-                    tr!("status_dev_ended", { tool: self.transport.binary() })
-                }
-                None => tr!("status_dev_ended_err", { tool: self.transport.binary(), e: &err }),
-            };
-        }
-
         if self.closing {
-            let finished = self
-                .recording
-                .as_ref()
-                .is_none_or(|r| r.finished.load(Ordering::Acquire))
-                && self
-                    .previous_recordings
-                    .iter()
-                    .all(|r| r.finished.load(Ordering::Acquire));
-            if self.exit_recording_error.is_none() {
-                self.exit_recording_error = self
-                    .recording
-                    .iter()
-                    .chain(&self.previous_recordings)
-                    .find_map(|r| r.error.lock_recover().clone());
-            }
+            let close = self.capture.close_state();
             let saving = self.save_result_rx.is_some();
-            if finished && !saving && self.exit_recording_error.is_none() {
+            if close.finished && !saving && close.error.is_none() {
                 self.close_ready = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else {
                 // Normal shutdown finishes in the background without a dialog: the
                 // pending recording flush and any export simply complete, then the
                 // window closes. Only an actual write failure needs a user decision.
-                if let Some(error) = &self.exit_recording_error {
+                if let Some(error) = &close.error {
                     egui::Window::new(tr!("close"))
                         .collapsible(false)
                         .show(&ctx, |ui| {
@@ -3488,7 +3162,7 @@ impl App {
 
             // Row 3: transport + adb/hdc toolbar + Goto + Auto-scroll
             ui.horizontal_wrapped(|ui| {
-                let running = self.session.is_some();
+                let running = self.capture.status().running;
                 // Transport picker: adb (Android) vs hdc (HarmonyOS). Switching
                 // changes the binary, the device-list command, and the -s/-t flag.
                 let mut new_transport = self.transport;
@@ -3570,15 +3244,11 @@ impl App {
                 {
                     self.run_session();
                 }
-                let paused = self
-                    .recording
-                    .as_ref()
-                    .map(|r| r.paused.load(Ordering::Relaxed))
-                    .unwrap_or_else(|| self.session.as_ref().is_some_and(|s| s.is_paused()));
+                let paused = self.capture.status().paused;
                 let pause_label = if paused { tr!("resume") } else { tr!("pause") };
                 if ui
                     .add_enabled(
-                        running || self.recording.is_some(),
+                        running || self.capture.status().active,
                         egui::Button::new(pause_label),
                     )
                     .clicked()
@@ -3743,20 +3413,13 @@ impl App {
             let source_path = model
                 .file_path
                 .clone()
-                .or_else(|| {
-                    self.recording
-                        .as_ref()
-                        .map(|recorded| recorded.path.clone())
-                })
-                .or_else(|| {
-                    self.recording_directory
-                        .as_ref()
-                        .map(|directory| directory.path().to_path_buf())
-                });
+                .or_else(|| self.capture.status().path.map(Path::to_path_buf))
+                .or_else(|| self.capture.status().directory.map(Path::to_path_buf));
             // Counts describe a loaded file, a live stream, or a capture; an
             // idle view has nothing to count, so it shows only "no file".
-            let has_content =
-                model.file_path.is_some() || self.recording.is_some() || self.session.is_some();
+            let has_content = model.file_path.is_some()
+                || self.capture.status().active
+                || self.capture.status().running;
             ui.horizontal(|ui| {
                 if let Some(path) = source_path {
                     let full = display_path(&path);
@@ -3772,7 +3435,7 @@ impl App {
                     let global_rows = self.paged.as_ref().map(|paged| paged.progress().rows);
                     ui.label(format!(
                         "{} {}",
-                        if self.recording.is_some() {
+                        if self.capture.status().active {
                             tr!("cached_rows")
                         } else {
                             tr!("total")
@@ -3828,9 +3491,11 @@ impl App {
                     ui.separator();
                     ui.label(tr!("selected_n", { n: &n.to_string() }));
                 }
-                if self.recording.is_some() && self.preview_omitted > 0 {
+                if self.capture.status().active && self.capture.status().omitted > 0 {
                     ui.separator();
-                    ui.label(tr!("preview_omitted", { n: &self.preview_omitted.to_string() }));
+                    ui.label(
+                        tr!("preview_omitted", { n: &self.capture.status().omitted.to_string() }),
+                    );
                 }
                 // Shown alongside the selection count, not instead of it, so a
                 // message never hides the count (and needs no expiry to reveal it).
@@ -4408,59 +4073,6 @@ mod tests {
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    #[test]
-    fn stderr_notices_report_first_and_appended_diagnostics_once() {
-        let mut notified = String::new();
-        assert_eq!(next_stderr_notice("", &mut notified), None);
-        assert_eq!(
-            next_stderr_notice("fallback warning", &mut notified).as_deref(),
-            Some("fallback warning")
-        );
-        assert_eq!(next_stderr_notice("fallback warning", &mut notified), None);
-        assert_eq!(
-            next_stderr_notice("fallback warning\ndevice offline", &mut notified).as_deref(),
-            Some("device offline")
-        );
-        assert_eq!(
-            next_stderr_notice("fallback warning\ndevice offline", &mut notified),
-            None
-        );
-    }
-
-    #[test]
-    fn stderr_notices_update_partial_lines_and_handle_replaced_snapshots() {
-        let mut notified = String::new();
-        assert_eq!(
-            next_stderr_notice("device", &mut notified).as_deref(),
-            Some("device")
-        );
-        assert_eq!(
-            next_stderr_notice("device offline", &mut notified).as_deref(),
-            Some("device offline")
-        );
-        assert_eq!(
-            next_stderr_notice("new warning\n\n", &mut notified).as_deref(),
-            Some("new warning")
-        );
-        notified.clear();
-        assert_eq!(
-            next_stderr_notice("new warning\n\n", &mut notified).as_deref(),
-            Some("new warning")
-        );
-    }
-
-    #[test]
-    fn stderr_notices_truncate_unicode_without_repeating_the_notice() {
-        let err = "警".repeat(201);
-        let mut notified = String::new();
-        assert_eq!(
-            next_stderr_notice(&err, &mut notified),
-            Some("警".repeat(200) + "…")
-        );
-        assert_eq!(notified, err);
-        assert_eq!(next_stderr_notice(&err, &mut notified), None);
-    }
-
     /// Append `n` rows tagged `tag`, so each row's text is exactly `<tag>-NNNNN`.
     fn append_rows(model: &mut Model, n: u32, tag: &str) {
         for i in 0..n {
@@ -4505,7 +4117,7 @@ mod tests {
             epoch,
         )
         .expect("shell-backed session should start");
-        app.session = Some(session);
+        app.capture.test_state_mut().session = Some(session);
 
         // A burst far larger than one ingest batch, sent immediately before the
         // clear, so most of it is still queued (or in the batch the ingest thread
@@ -4870,12 +4482,12 @@ mod tests {
         let writer = recording::Writer::create(&directory).unwrap();
         let state = writer.state.clone();
         writer.record(std::io::Cursor::new(b"old capture\n"));
-        app.recording = Some(state.clone());
+        app.capture.test_state_mut().recording = Some(state.clone());
         app.model.mark_full_for_test();
         app.open_paged_file(&path).unwrap();
         wait_paged_page(&mut app);
-        assert!(app.recording.is_none());
-        assert!(app.preview_rx.is_none());
+        assert!(app.capture.test_state().recording.is_none());
+        assert!(app.capture.test_state().preview_rx.is_none());
         assert!(!app.model.is_full());
         app.goto_line(49);
         app.goto_line(75);
@@ -4887,7 +4499,7 @@ mod tests {
         assert!(app.paged.as_ref().unwrap().progress().page > 1);
         drop(model);
         app.clear();
-        assert!(app.preview_rx.is_none());
+        assert!(app.capture.test_state().preview_rx.is_none());
         std::fs::remove_file(path).unwrap();
         std::fs::remove_file(&state.path).unwrap();
         std::fs::remove_dir(directory).unwrap();
@@ -4953,16 +4565,24 @@ mod tests {
         let line = "x".repeat(4095) + "\n";
         let raw = line.repeat(2500);
         writer.record(std::io::Cursor::new(raw.as_bytes()));
-        app.recording = Some(state.clone());
-        app.preview_rx =
-            Some(recording::preview(state.clone(), 0, 0, app.model.source_epoch(), ctx).unwrap());
+        app.capture.test_state_mut().recording = Some(state.clone());
+        app.capture.test_state_mut().preview_rx = Some(
+            recording::preview(
+                state.clone(),
+                0,
+                0,
+                app.model.source_epoch(),
+                recording::Notify::default(),
+            )
+            .unwrap(),
+        );
         let budget = memory::preview_budget(4, app.log_budget);
         app.selected_rows.insert(0);
         app.selection_anchor = Some(0);
         wait_until(|| {
             app.poll_recording();
             assert!(app.model.read_recover().estimated_bytes <= budget);
-            app.preview_offset == raw.len() as u64
+            app.capture.test_state().preview_offset == raw.len() as u64
         });
         let m = app.model.read_recover();
         assert!(m.first_line > 0);
@@ -5187,43 +4807,6 @@ mod tests {
         assert_eq!(detected.lock_recover().as_deref(), Some("UTF-8 (paged)"));
         assert!(publish_detected_encoding(&detected, &epoch, 2, "UTF-16LE"));
         assert_eq!(detected.lock_recover().as_deref(), Some("UTF-16LE"));
-    }
-
-    #[test]
-    fn detect_format_from_cmd_variants() {
-        assert_eq!(
-            detect_format_from_cmd("logcat -v threadtime"),
-            LogFormat::ThreadTime
-        );
-        assert_eq!(
-            detect_format_from_cmd("logcat -v long"),
-            LogFormat::ThreadTime
-        );
-        assert_eq!(detect_format_from_cmd("logcat -v time"), LogFormat::Time);
-        assert_eq!(detect_format_from_cmd("logcat -v brief"), LogFormat::Brief);
-        assert_eq!(
-            detect_format_from_cmd("logcat -v process"),
-            LogFormat::Brief
-        );
-        assert_eq!(detect_format_from_cmd("logcat -v tag"), LogFormat::Brief);
-        assert_eq!(
-            detect_format_from_cmd("shell cat /proc/kmsg"),
-            LogFormat::Kernel
-        );
-        assert_eq!(detect_format_from_cmd("logcat"), LogFormat::Unknown);
-        assert_eq!(
-            detect_format_from_cmd("logcat -v nonsense"),
-            LogFormat::Unknown
-        );
-        // Real (built-in) hilog commands resolve to HiLog via the command table.
-        assert_eq!(detect_format_from_cmd("hilog"), LogFormat::HiLog);
-        assert_eq!(detect_format_from_cmd("hilog -v time"), LogFormat::HiLog);
-        assert_eq!(
-            detect_format_from_cmd("hilog -D 0x2F00 -v time"),
-            LogFormat::HiLog
-        );
-        // A bare, non-shipped string isn't in the table and has no -v flag → Unknown.
-        assert_eq!(detect_format_from_cmd("hilog -x"), LogFormat::Unknown);
     }
 
     #[test]
@@ -5767,7 +5350,7 @@ mod ui_tests {
         let mut h = harness();
         h.run();
         inject(h.state_mut(), 10);
-        assert!(h.state().session.is_none());
+        assert!(h.state().capture.test_state().session.is_none());
         let before = h.state().model.source_epoch().load(Ordering::Acquire);
         h.state_mut().clear();
         let after = h.state().model.source_epoch().load(Ordering::Acquire);
@@ -5800,7 +5383,10 @@ mod ui_tests {
         }
 
         #[cfg(unix)]
-        assert!(h.state().session.is_some(), "test process must stay alive");
+        assert!(
+            h.state().capture.test_state().session.is_some(),
+            "test process must stay alive"
+        );
 
         assert!(
             !h.state().status.is_empty(),
@@ -5834,7 +5420,10 @@ mod ui_tests {
         h.state_mut().run_session();
 
         let app = h.state();
-        assert!(app.session.is_none(), "no session should be installed");
+        assert!(
+            app.capture.test_state().session.is_none(),
+            "no session should be installed"
+        );
         assert!(!app.status.is_empty(), "the failure must be reported");
         assert_eq!(
             app.model.read_recover().entries.len(),
@@ -5852,7 +5441,7 @@ mod ui_tests {
             "nothing was replaced, so the epoch must not advance"
         );
         assert!(
-            app.recording.is_none(),
+            app.capture.test_state().recording.is_none(),
             "no recording should be installed either"
         );
     }
@@ -5892,7 +5481,7 @@ mod ui_tests {
             "a failed start must not leave a fragment in the recordings directory {dir:?}"
         );
         assert!(
-            h.state().last_recording.is_none(),
+            h.state().capture.test_state().last_recording.is_none(),
             "a recording that never started is not the last one"
         );
     }
@@ -5910,7 +5499,7 @@ mod ui_tests {
                 .unwrap();
         let old = old_writer.state.clone();
         old_writer.record(std::io::Cursor::new(b"previous capture\n"));
-        h.state_mut().last_recording = Some(old.clone());
+        h.state_mut().capture.test_state_mut().last_recording = Some(old.clone());
         h.state_mut().cfg.device.adb_path = Some("/bin/sh".into());
         h.state_mut().selected_cmd = "-c 'printf captured; exec sleep 30'".into();
         let epoch = h.state().model.source_epoch().load(Ordering::Acquire);
@@ -5923,13 +5512,18 @@ mod ui_tests {
         });
         let app = h.state();
         let failed = failed.unwrap();
-        assert!(app.session.is_none());
-        assert!(app.recording.is_none());
+        assert!(app.capture.test_state().session.is_none());
+        assert!(app.capture.test_state().recording.is_none());
         assert_eq!(app.model.source_epoch().load(Ordering::Acquire), epoch);
         assert_eq!(app.model.read_recover().entries.len(), 20);
         assert_eq!(app.model.read_recover().file_path.as_ref(), Some(&viewed));
-        assert!(Arc::ptr_eq(app.last_recording.as_ref().unwrap(), &old));
+        assert!(Arc::ptr_eq(
+            app.capture.test_state().last_recording.as_ref().unwrap(),
+            &old
+        ));
         assert!(app
+            .capture
+            .test_state()
             .previous_recordings
             .iter()
             .any(|r| Arc::ptr_eq(r, &failed)));
@@ -5992,6 +5586,8 @@ mod ui_tests {
         let recorded = writer.state.clone();
         writer.record(std::io::Cursor::new(b"original\n"));
         h.state_mut()
+            .capture
+            .test_state_mut()
             .retired_recording_paths
             .insert(recorded.path.clone());
         assert!(h.state().recording_destination_is_protected(&recorded.path));
@@ -6379,7 +5975,7 @@ mod ui_tests {
 
         h.state_mut().run_session();
 
-        let started = h.state().session.is_some();
+        let started = h.state().capture.test_state().session.is_some();
         let cleared = h.state().model.read_recover().entries.is_empty();
         assert_eq!(
             started, cleared,
@@ -6430,7 +6026,7 @@ mod ui_tests {
     fn stop_session_when_no_session_is_noop() {
         let mut h = harness();
         h.run();
-        assert!(h.state().session.is_none());
+        assert!(h.state().capture.test_state().session.is_none());
         h.state_mut().stop_session();
         // No panic, status unchanged
     }
@@ -6451,7 +6047,7 @@ mod ui_tests {
             );
             let cmd = format!("-c {}", shlex::try_quote(&script).unwrap());
             let app = h.state_mut();
-            app.session = Some(
+            app.capture.test_state_mut().session = Some(
                 transport::Session::start(
                     Transport::Adb,
                     Some("/bin/sh"),
@@ -6463,19 +6059,27 @@ mod ui_tests {
                 .unwrap(),
             );
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            while !h.state().session.as_ref().unwrap().stdout_ended() {
+            while !h
+                .state()
+                .capture
+                .test_state()
+                .session
+                .as_ref()
+                .unwrap()
+                .stdout_ended()
+            {
                 assert!(std::time::Instant::now() < deadline);
                 std::thread::sleep(Duration::from_millis(5));
             }
             // This frame used to block in child.wait(), before handling input.
             h.step();
             assert!(
-                h.state().session.is_some(),
+                h.state().capture.test_state().session.is_some(),
                 "live child must remain stoppable"
             );
             h.get_by_label(tr!("stop").as_str()).click();
             h.step();
-            assert!(h.state().session.is_none());
+            assert!(h.state().capture.test_state().session.is_none());
             done_tx.send(()).unwrap();
         });
         let result = done_rx.recv_timeout(Duration::from_secs(10));
@@ -6490,7 +6094,7 @@ mod ui_tests {
     fn toggle_pause_when_no_session_is_noop() {
         let mut h = harness();
         h.run();
-        assert!(h.state().session.is_none());
+        assert!(h.state().capture.test_state().session.is_none());
         h.state_mut().toggle_pause();
         // No panic
     }
@@ -6515,7 +6119,14 @@ mod ui_tests {
         h.state_mut().cfg.device.adb_path = Some("/bin/sh".into());
         h.state_mut().selected_cmd = format!("-c {}", shlex::try_quote(&script).unwrap());
         h.state_mut().run_session();
-        let state = h.state().recording.as_ref().unwrap().clone();
+        let state = h
+            .state()
+            .capture
+            .test_state()
+            .recording
+            .as_ref()
+            .unwrap()
+            .clone();
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while h.state().model.read_recover().entries.is_empty() {
             assert!(std::time::Instant::now() < deadline);
@@ -6533,7 +6144,9 @@ mod ui_tests {
         assert_eq!(std::fs::read(&state.path).unwrap(), b"first\n");
         h.state_mut().toggle_pause();
         std::fs::write(&gate2, b"").unwrap();
-        while !state.finished.load(Ordering::Acquire) || h.state().session.is_some() {
+        while !state.finished.load(Ordering::Acquire)
+            || h.state().capture.test_state().session.is_some()
+        {
             assert!(std::time::Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(5));
             h.step();
@@ -6551,7 +6164,16 @@ mod ui_tests {
         assert!(state.error.lock_recover().is_none());
         let old_path = state.path.clone();
         h.state_mut().run_session();
-        assert_ne!(h.state().recording.as_ref().unwrap().path, old_path);
+        assert_ne!(
+            h.state()
+                .capture
+                .test_state()
+                .recording
+                .as_ref()
+                .unwrap()
+                .path,
+            old_path
+        );
         assert_eq!(std::fs::read(&old_path).unwrap(), b"first\nthird\n");
         h.state_mut().stop_session();
         std::fs::remove_file(gate1).unwrap();
@@ -6572,8 +6194,8 @@ mod ui_tests {
         std::fs::write(&blocked, b"not a directory").unwrap();
         h.state_mut().recording_directory_override = Some(blocked.clone());
         h.state_mut().run_session();
-        assert!(h.state().session.is_none());
-        assert!(h.state().recording.is_none());
+        assert!(h.state().capture.test_state().session.is_none());
+        assert!(h.state().capture.test_state().recording.is_none());
         assert!(!h.state().status.is_empty());
         std::fs::remove_file(blocked).unwrap();
     }
@@ -6586,7 +6208,7 @@ mod ui_tests {
             recording::Writer::create(h.state().recording_directory_override.as_ref().unwrap())
                 .unwrap();
         let state = writer.state.clone();
-        h.state_mut().recording = Some(state.clone());
+        h.state_mut().capture.test_state_mut().recording = Some(state.clone());
         h.input_mut()
             .viewports
             .entry(egui::ViewportId::ROOT)
@@ -6609,10 +6231,12 @@ mod ui_tests {
         let writer =
             recording::Writer::create(h.state().recording_directory_override.as_ref().unwrap())
                 .unwrap();
-        h.state_mut().recording = Some(writer.state.clone());
+        h.state_mut().capture.test_state_mut().recording = Some(writer.state.clone());
         drop(writer); // An unfinished writer is marked failed, not saved.
         assert!(h
             .state()
+            .capture
+            .test_state()
             .recording
             .as_ref()
             .unwrap()
@@ -6627,7 +6251,12 @@ mod ui_tests {
         h.step();
         assert!(h.state().closing);
         assert!(!h.state().close_ready);
-        assert!(h.state().exit_recording_error.is_some());
+        assert!(h
+            .state()
+            .capture
+            .test_state()
+            .exit_recording_error
+            .is_some());
     }
 
     #[test]
