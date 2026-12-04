@@ -634,42 +634,10 @@ pub fn export_with_bookmarks(
             return Err(io::Error::other("cannot overwrite the file being exported"));
         }
     }
-    // Stream into a sibling temp file and rename it into place only on success:
-    // a failed export must leave an existing destination intact, and a crash must
-    // not expose a half-written export under the user's chosen name.
-    let tmp = crate::config::temp_sibling(destination);
-    let output = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp)?;
-    let mut writer = std::io::BufWriter::new(output);
-    let result = export_to_bookmarked(index, file, &mut writer, spec, bookmarked_lines);
-    let result = result.and_then(|rows| {
-        writer.get_ref().sync_all()?;
-        Ok(rows)
-    });
-    drop(writer);
-    match result {
-        Ok(rows) => match std::fs::rename(&tmp, destination) {
-            Ok(()) => {
-                crate::config::sync_parent_dir(destination);
-                Ok(rows)
-            }
-            Err(e) => {
-                // The rows were written but could not be published: destination
-                // is a directory, not writable, on another device (EXDEV), or
-                // held open by another process on Windows. Don't leave the
-                // sibling temp behind for the user to find and wonder about.
-                let _ = std::fs::remove_file(&tmp);
-                Err(e)
-            }
-        },
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
+    let mut output = crate::atomic_output::AtomicOutput::create(destination)?;
+    let rows = export_to_bookmarked(index, file, &mut output, spec, bookmarked_lines)?;
+    output.commit()?;
+    Ok(rows)
 }
 
 #[cfg(test)]

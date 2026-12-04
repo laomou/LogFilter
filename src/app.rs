@@ -1447,30 +1447,9 @@ fn write_filtered_rows(
     // export under the user's chosen name. A *partial* export is different: it
     // is the documented result of a source change mid-export, so it is renamed
     // into place and reported to the user as incomplete.
-    let tmp = config::temp_sibling(dest);
-    match write_filtered_rows_to(model, source_generation, indices, &tmp) {
-        Ok((written, end)) => {
-            std::fs::rename(&tmp, dest)?;
-            config::sync_parent_dir(dest);
-            Ok((written, end))
-        }
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
-}
+    use std::io::Write;
 
-fn write_filtered_rows_to(
-    model: &RwLock<Model>,
-    source_generation: u64,
-    indices: &[u32],
-    path: &Path,
-) -> std::io::Result<(usize, ExportEnd)> {
-    use std::io::{BufWriter, Write};
-
-    let file = std::fs::File::create(path)?;
-    let mut writer = BufWriter::new(file);
+    let mut writer = crate::atomic_output::AtomicOutput::create(dest)?;
     let mut written = 0usize;
     let mut end = ExportEnd::Complete;
     while written < indices.len() {
@@ -1493,8 +1472,7 @@ fn write_filtered_rows_to(
         }
         written += chunk.len();
     }
-    writer.flush()?;
-    writer.get_ref().sync_all()?;
+    writer.commit()?;
     Ok((written, end))
 }
 
@@ -5187,6 +5165,25 @@ mod tests {
             "the chunk boundary must not drop, duplicate or reorder a row"
         );
         assert_eq!(lines[9_999], "row-09999");
+    }
+
+    #[test]
+    fn write_filtered_rows_cleans_up_after_publish_failure() {
+        let model = model_with_rows(3);
+        let (generation, indices) = snapshot(&model);
+        let directory = tmp_txt("save_publish_failure");
+        std::fs::create_dir(&directory).unwrap();
+        let destination = directory.join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        let marker = destination.join("keep");
+        std::fs::write(&marker, b"original").unwrap();
+
+        assert!(write_filtered_rows(&model, generation, &indices, &destination).is_err());
+        assert_eq!(std::fs::read(&marker).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        std::fs::remove_file(marker).unwrap();
+        std::fs::remove_dir(destination).unwrap();
+        std::fs::remove_dir(directory).unwrap();
     }
 
     #[test]
