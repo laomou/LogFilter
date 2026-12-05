@@ -253,6 +253,7 @@ impl LogView {
             .name("ingest".into())
             .spawn(move || {
                 let mut batch: Vec<(u64, String)> = Vec::with_capacity(256);
+                let mut pending: Option<(u64, String)> = None;
                 // Cached hint to avoid locking on every line; refreshed when the
                 // epoch changes. Locked to the first non-Unknown format seen so
                 // we skip the full 4-regex scan for homogeneous streams.
@@ -261,22 +262,38 @@ impl LogView {
                     if stopped.load(Ordering::Acquire) {
                         return;
                     }
-                    let first = match rx.recv_timeout(Duration::from_millis(50)) {
-                        Ok(first) => first,
-                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
-                        Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+                    let first = match pending.take() {
+                        Some(line) => line,
+                        None => match rx.recv_timeout(Duration::from_millis(50)) {
+                            Ok(first) => first,
+                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+                        },
                     };
                     batch.clear();
+                    let mut batch_bytes = first.1.len();
                     batch.push(first);
-                    // drain more if available (up to 512 lines / 25ms)
+                    // Drain at most 512 lines / 25ms and 256 MiB of text. Keep a
+                    // line that would cross the byte budget for the next batch;
+                    // otherwise draining the bounded channel into this Vec would
+                    // merely move the unbounded memory peak downstream.
                     let deadline = std::time::Instant::now() + Duration::from_millis(25);
-                    while batch.len() < 512 {
+                    while batch.len() < 512 && batch_bytes < crate::io::MAX_QUEUED_BYTES {
                         let remain = deadline.saturating_duration_since(std::time::Instant::now());
                         if remain.is_zero() {
                             break;
                         }
                         match rx.recv_timeout(remain) {
-                            Ok(l) => batch.push(l),
+                            Ok(line) => {
+                                if batch_bytes.saturating_add(line.1.len())
+                                    > crate::io::MAX_QUEUED_BYTES
+                                {
+                                    pending = Some(line);
+                                    break;
+                                }
+                                batch_bytes += line.1.len();
+                                batch.push(line);
+                            }
                             Err(_) => break,
                         }
                     }
