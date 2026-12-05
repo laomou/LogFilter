@@ -1011,8 +1011,9 @@ pub fn default_platforms() -> std::collections::BTreeMap<String, crate::platform
         OnceLock::new();
     DEFAULTS
         .get_or_init(|| {
-            toml::from_str(include_str!("../config.default.toml"))
+            toml::from_str::<crate::config::Config>(include_str!("../config.default.toml"))
                 .expect("bundled platform configuration must be valid")
+                .platforms
         })
         .clone()
 }
@@ -1020,7 +1021,33 @@ pub fn default_platforms() -> std::collections::BTreeMap<String, crate::platform
 // The legacy parser's capture names remain internal; its patterns come from the
 // same bundled file as the configurable parser rather than duplicate literals.
 fn legacy_pattern(platform: &str, index: usize) -> String {
-    default_platforms()[platform].patterns[index]
+    let defaults = default_platforms();
+    let command = match platform {
+        "android" => [
+            "logcat -v threadtime",
+            "logcat -v long",
+            "logcat -v epoch",
+            "logcat -v time",
+            "logcat -v brief",
+        ][index],
+        "harmonyos" => "shell hilog",
+        "kernel" => "shell cat /proc/kmsg",
+        other => panic!("unknown legacy platform: {other}"),
+    };
+    let platform = if platform == "kernel" {
+        "android"
+    } else {
+        platform
+    };
+    defaults[platform]
+        .command(command)
+        .unwrap_or_else(|| {
+            panic!(
+                "bundled legacy command {command:?} must exist in {platform:?}; commands: {:?}",
+                defaults[platform].commands
+            )
+        })
+        .patterns[0]
         .replace("?P<level>", "?P<lv>")
         .replace("?P<message>", "?P<msg>")
 }

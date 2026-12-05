@@ -15,6 +15,7 @@ default = Default
 config_unavailable = (config dir unavailable)
 size = Size
 platform_auto = Auto format
+status_transport_missing = Unknown transport "{transport}"; add it under [transport.{transport}] or fix the reference.
 columns = Columns
 language = Language
 lang_auto = Auto

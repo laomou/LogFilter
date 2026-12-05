@@ -14,10 +14,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-/// Device-connector backend. adb (Android) and hdc (HarmonyOS) differ only in
-/// the binary name, the command that lists devices, and the flag that selects
-/// one — everything else (streaming, pause handling, stderr) is shared, so they
-/// live in one module behind this enum rather than separate adb.rs/hdc.rs.
+/// Legacy preset names used to migrate old configs and build default transports.
+/// Runtime execution always uses TransportConfig.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Transport {
     #[default]
@@ -26,50 +24,112 @@ pub enum Transport {
 }
 
 impl Transport {
-    /// Default binary name, resolved against PATH unless a path override is set.
+    #[cfg(test)]
     pub fn binary(self) -> &'static str {
         match self {
             Transport::Adb => "adb",
             Transport::Hdc => "hdc",
         }
     }
-    /// Args that list connected devices (`adb devices` / `hdc list targets`).
+    #[cfg(test)]
     pub fn list_args(self) -> &'static [&'static str] {
         match self {
             Transport::Adb => &["devices"],
             Transport::Hdc => &["list", "targets"],
         }
     }
-    /// Flag selecting a specific device by serial/connect-key.
+    #[cfg(test)]
     pub fn device_flag(self) -> &'static str {
         match self {
             Transport::Adb => "-s",
             Transport::Hdc => "-t",
         }
     }
-    /// Human-readable label for the transport picker.
-    pub fn label(self) -> &'static str {
-        match self {
-            Transport::Adb => "Android (adb)",
-            Transport::Hdc => "HarmonyOS (hdc)",
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ListFormat {
+    /// SERIAL<TAB>state tables, including adb's header and state labels.
+    #[default]
+    Table,
+    /// One device id per line.
+    Lines,
+}
+
+/// Everything needed to enumerate devices and execute a command. New connectors
+/// are data: no platform name or binary is special-cased by the runtime.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TransportConfig {
+    pub bin: String,
+    /// Fixed arguments inserted before the device selector.
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub list_args: Vec<String>,
+    pub device_flag: String,
+    pub list_format: ListFormat,
+    /// Protocol errors printed on stdout with a successful exit status.
+    #[serde(default)]
+    pub stdout_error_prefixes: Vec<String>,
+    /// Non-device markers in list output, such as hdc's [Empty] or adb's
+    /// "List of devices" header and daemon notices.
+    #[serde(default)]
+    pub list_ignore_prefixes: Vec<String>,
+}
+
+impl Default for TransportConfig {
+    fn default() -> Self {
+        Transport::Adb.into()
+    }
+}
+
+impl From<Transport> for TransportConfig {
+    fn from(transport: Transport) -> Self {
+        match transport {
+            Transport::Adb => Self {
+                bin: "adb".into(),
+                args: Vec::new(),
+                list_args: vec!["devices".into()],
+                device_flag: "-s".into(),
+                list_format: ListFormat::Table,
+                stdout_error_prefixes: Vec::new(),
+                list_ignore_prefixes: vec!["List of devices".into(), "*".into()],
+            },
+            Transport::Hdc => Self {
+                bin: "hdc".into(),
+                args: Vec::new(),
+                list_args: vec!["list".into(), "targets".into()],
+                device_flag: "-t".into(),
+                list_format: ListFormat::Lines,
+                stdout_error_prefixes: vec!["[Fail]".into()],
+                list_ignore_prefixes: vec!["[Empty]".into()],
+            },
         }
     }
 }
 
-/// A command shipped in the (non-editable) command dropdown, tagged with the
-/// transport it belongs to and the log format it produces. This table is the
-/// single source of truth: the default per-backend command lists
-/// ([`default_commands`]) and format detection ([`builtin_command`]) both derive
-/// from it, rather than sniffing the command string for `"hilog"`/`"logcat"`.
+impl From<&TransportConfig> for TransportConfig {
+    fn from(config: &TransportConfig) -> Self {
+        config.clone()
+    }
+}
+
+pub fn default_transports() -> std::collections::BTreeMap<String, TransportConfig> {
+    std::collections::BTreeMap::from([
+        ("adb".into(), Transport::Adb.into()),
+        ("hdc".into(), Transport::Hdc.into()),
+    ])
+}
+
+/// A command shipped in the legacy command dropdown, tagged with its preset
+/// transport and format. Kept for config migration and format hints only.
 pub struct BuiltinCommand {
     pub cmd: &'static str,
-    /// The backend this command runs on (each shipped command targets exactly one).
     pub transport: Transport,
     pub format: LogFormat,
 }
 
-/// The built-in command set. Order here is the per-backend dropdown order; the
-/// kernel-log command is kept last within the adb list.
 pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     BuiltinCommand {
         cmd: "logcat -v threadtime",
@@ -91,10 +151,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         transport: Transport::Adb,
         format: LogFormat::Time,
     },
-    // Plain `hilog` (optionally with an explicit format) does a *blocking
-    // streaming* read. Older presets used `-r`, which per the official hilog
-    // source **clears the device log buffer and exits** — destructive for a
-    // capture tool — and `threadtime`, which is not a valid hilog `-v` value.
     BuiltinCommand {
         cmd: "hilog",
         transport: Transport::Hdc,
@@ -117,33 +173,27 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     },
     BuiltinCommand {
         cmd: "shell cat /proc/kmsg",
-        // Android-only: HarmonyOS has no /proc/kmsg (hdc reports "No such file").
         transport: Transport::Adb,
         format: LogFormat::Kernel,
     },
 ];
 
-/// Look up a command in [`BUILTIN_COMMANDS`] by exact match.
 pub fn builtin_command(cmd: &str) -> Option<&'static BuiltinCommand> {
     BUILTIN_COMMANDS.iter().find(|b| b.cmd == cmd)
 }
 
-/// A human-readable rendering of a command for UI labels.
-///
-/// Bare numeric `-D` domain ids are opaque, so the two domain presets are
-/// annotated with the subsystem they select. The names come from the
-/// OpenHarmony hilog domain table (`hiviewdfx_hilog` `log_domains.cpp`):
-/// 0x2F00 = Security, 0x2D00 = DFX. Everything else renders verbatim.
 pub fn display_command(cmd: &str) -> Cow<'_, str> {
     match cmd {
-        "hilog -D 0x2F00 -v time" => Cow::Owned(format!("{cmd} (Security)")),
-        "hilog -D 0x2D00 -v time" => Cow::Owned(format!("{cmd} (DFX)")),
+        "hilog -D 0x2F00 -v time" | "shell hilog -D 0x2F00 -v time" => {
+            Cow::Owned(format!("{cmd} (Security)"))
+        }
+        "hilog -D 0x2D00 -v time" | "shell hilog -D 0x2D00 -v time" => {
+            Cow::Owned(format!("{cmd} (DFX)"))
+        }
         _ => Cow::Borrowed(cmd),
     }
 }
 
-/// Built-in commands for a transport, in dropdown order. Used for the default
-/// per-backend command lists and as the fallback when switching backends.
 pub fn default_commands(transport: Transport) -> Vec<String> {
     BUILTIN_COMMANDS
         .iter()
@@ -152,10 +202,6 @@ pub fn default_commands(transport: Transport) -> Vec<String> {
         .collect()
 }
 
-/// Presets shipped by older versions that turned out to be broken: `-r` clears
-/// the device hilog buffer (destructive) and `threadtime` is not a valid hilog
-/// `-v` value. Configs saved before the fix can still contain them — and a user
-/// can retype one — so they resolve to the closest safe streaming preset.
 pub fn legacy_hdc_preset(cmd: &str) -> Option<&'static str> {
     match cmd {
         "hilog -v threadtime -r" => Some("hilog"),
@@ -164,17 +210,20 @@ pub fn legacy_hdc_preset(cmd: &str) -> Option<&'static str> {
     }
 }
 
-/// Resolve only our built-in hdc presets on the device. hilogcat does not
-/// share hilog's option grammar, so its fallback uses default streaming and
-/// explicitly reports when a domain preset cannot be applied.
+/// Split a configured command without invoking a shell.
+pub fn command_args(cmd: &str) -> Result<Vec<String>> {
+    shlex::split(cmd)
+        .ok_or_else(|| anyhow!("unbalanced quotes or trailing backslash in command: {cmd}"))
+}
+
+/// Legacy test helper: older hdc presets were wrapped with a hilogcat fallback.
+/// Production commands are executed exactly as configured.
+#[cfg(test)]
 fn device_command_args(transport: Transport, cmd: &str) -> Result<Vec<String>> {
-    let args = shlex::split(cmd)
-        .ok_or_else(|| anyhow!("unbalanced quotes or trailing backslash in command: {cmd}"))?;
+    let args = command_args(cmd)?;
     if transport != Transport::Hdc {
         return Ok(args);
     }
-    // A legacy preset is rewritten to its safe replacement so the wrapper (and
-    // the hilogcat fallback) still apply to configs saved before the fix.
     let effective_cmd = match legacy_hdc_preset(cmd) {
         Some(replacement) => replacement,
         None => match builtin_command(cmd) {
@@ -182,8 +231,7 @@ fn device_command_args(transport: Transport, cmd: &str) -> Result<Vec<String>> {
             None => return Ok(args),
         },
     };
-    let effective_args = shlex::split(effective_cmd)
-        .ok_or_else(|| anyhow!("malformed built-in command: {effective_cmd}"))?;
+    let effective_args = command_args(effective_cmd)?;
     let primary = effective_args
         .iter()
         .map(|arg| shlex::try_quote(arg).map(|q| q.into_owned()))
@@ -209,10 +257,15 @@ fn device_command_args(transport: Transport, cmd: &str) -> Result<Vec<String>> {
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// Build a Command for the transport's binary, suppressing console popups on Windows.
-fn transport_command(transport: Transport, override_path: Option<&str>) -> Result<Command> {
+/// Build a Command for the configured binary, suppressing console popups on Windows.
+fn transport_command(
+    transport: impl Into<TransportConfig>,
+    override_path: Option<&str>,
+) -> Result<Command> {
+    let config = transport.into();
     #[allow(unused_mut)]
-    let mut cmd = Command::new(binary_path(transport, override_path)?);
+    let mut cmd = Command::new(binary_path(&config, override_path)?);
+    cmd.args(&config.args);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -221,84 +274,91 @@ fn transport_command(transport: Transport, override_path: Option<&str>) -> Resul
     Ok(cmd)
 }
 
-/// Locate the transport's executable (adb / hdc). If the user set an explicit
-/// path in config, use that. Otherwise return the bare name and let
-/// `std::process::Command` resolve it against PATH (Rust searches PATHEXT on
-/// Windows). Windows-only fallback for adb: the Android Studio install location.
-///
-/// An override that does not name a runnable file is an error rather than a
-/// fallback. Silently dropping back to PATH would run a *different* adb, with
-/// its own server and its own set of visible devices, which is the one outcome
-/// the override exists to prevent; a typo would look like "no devices found".
-pub fn binary_path(transport: Transport, override_path: Option<&str>) -> Result<PathBuf> {
-    if let Some(p) = override_path {
-        let pb = PathBuf::from(p);
-        // `is_file` rather than `exists`: a directory satisfies `exists`, then
-        // fails to spawn with EACCES, which the caller reports as "is it on
-        // PATH?" — pointing the user away from the actual mistake.
-        if !pb.is_file() {
+/// Resolve the configured executable. An explicit path must be a file; a bare
+/// name is resolved through PATH by std::process::Command.
+pub fn binary_path(
+    transport: impl Into<TransportConfig>,
+    override_path: Option<&str>,
+) -> Result<PathBuf> {
+    let config = transport.into();
+    if let Some(path) = override_path {
+        let path = PathBuf::from(path);
+        if !path.is_file() {
             return Err(anyhow!(
                 "configured {} path is not a runnable file: {}",
-                transport.binary(),
-                pb.display()
+                config.bin,
+                path.display()
             ));
         }
-        return Ok(pb);
+        return Ok(path);
     }
+    // Preserve the Android Studio discovery behavior for the bundled adb
+    // connector. Custom binaries remain entirely configuration-driven.
     #[cfg(target_os = "windows")]
-    {
-        if transport == Transport::Adb {
-            if let Ok(local) = std::env::var("LOCALAPPDATA") {
-                let candidate = PathBuf::from(local).join("Android/Sdk/platform-tools/adb.exe");
-                if candidate.exists() {
-                    return Ok(candidate);
-                }
+    if config.bin == "adb" {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let candidate = PathBuf::from(local).join("Android/Sdk/platform-tools/adb.exe");
+            if candidate.exists() {
+                return Ok(candidate);
             }
         }
     }
-    Ok(PathBuf::from(transport.binary()))
+    Ok(PathBuf::from(&config.bin))
 }
 
-pub fn list_devices(transport: Transport, override_path: Option<&str>) -> Result<Vec<String>> {
-    let bin = transport.binary();
-    let out = transport_command(transport, override_path)?
-        .args(transport.list_args())
+pub fn list_devices(
+    transport: impl Into<TransportConfig>,
+    override_path: Option<&str>,
+) -> Result<Vec<String>> {
+    let config = transport.into();
+    let bin = config.bin.clone();
+    let out = transport_command(&config, override_path)?
+        .args(&config.list_args)
         .output()
-        .map_err(|e| anyhow!("failed to spawn `{bin}`: {e} (is {bin} on PATH?)"))?;
+        .map_err(|e| anyhow!("failed to spawn {bin}: {e} (is {bin} on PATH?)"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(anyhow!(
-            "`{bin} {}` exited with {:?}: {}",
-            transport.list_args().join(" "),
+            "{bin} {} exited with {:?}: {}",
+            config.list_args.join(" "),
             out.status.code(),
             stderr.trim()
         ));
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    // hdc reports daemon/protocol errors (no matching target, device dropped)
-    // as `[Fail] …` lines on **stdout** with exit code 0 — so the success
-    // check above is dead for hdc. Surface the failure instead of letting the
-    // error text be parsed as a device list.
-    if transport == Transport::Hdc {
-        if let Some(line) = text
-            .lines()
-            .map(str::trim)
-            .find(|l| l.starts_with("[Fail]"))
-        {
-            return Err(anyhow!(
-                "`{bin} {}` failed: {line}",
-                transport.list_args().join(" ")
-            ));
-        }
+    if let Some(line) = text.lines().map(str::trim).find(|line| {
+        config
+            .stdout_error_prefixes
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+    }) {
+        return Err(anyhow!(
+            "{bin} {} failed: {line}",
+            config.list_args.join(" ")
+        ));
     }
-    Ok(match transport {
-        Transport::Adb => parse_device_lines(&text),
-        Transport::Hdc => parse_hdc_targets(&text),
+    Ok(match config.list_format {
+        ListFormat::Table => parse_device_lines(&text, &config.list_ignore_prefixes),
+        ListFormat::Lines => parse_device_ids(&text, &config.list_ignore_prefixes),
     })
+}
+
+fn parse_device_ids(text: &str, ignore_prefixes: &[String]) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !ignore_prefixes
+                    .iter()
+                    .any(|prefix| line.starts_with(prefix.as_str()))
+        })
+        .map(String::from)
+        .collect()
 }
 
 /// Parse `hdc list targets` output: one connect key per line, or `[Empty]` when
 /// no device is attached. `[Fail]` protocol-error lines are never devices.
+#[cfg(test)]
 fn parse_hdc_targets(text: &str) -> Vec<String> {
     text.lines()
         .map(str::trim)
@@ -313,11 +373,15 @@ fn parse_hdc_targets(text: &str) -> Vec<String> {
 /// work — rather than it vanishing (a freshly plugged-in phone is "unauthorized"
 /// until the user taps "allow", and hiding it looks like "no devices / broken").
 /// Use [`device_serial`] to recover the bare serial for `adb -s`.
-fn parse_device_lines(text: &str) -> Vec<String> {
+fn parse_device_lines(text: &str, ignore_prefixes: &[String]) -> Vec<String> {
     let mut devices = Vec::new();
     for line in text.lines() {
         let line = line.trim();
-        if line.is_empty() || line.starts_with("List of devices") || line.starts_with('*') {
+        if line.is_empty()
+            || ignore_prefixes
+                .iter()
+                .any(|prefix| line.starts_with(prefix.as_str()))
+        {
             continue;
         }
         // Real entries look like "SERIAL\tdevice" or "SERIAL\tunauthorized".
@@ -490,28 +554,22 @@ impl Read for CancellableStdout {
     }
 }
 
-/// hdc reports protocol errors — no matching target, device dropped — by
-/// printing a `[Fail] …` line to **stdout** and still exiting 0. Without this
-/// guard such a session records the error text as one row of log data and the
-/// UI reports an ordinary "session ended".
-///
-/// The guard inspects the first line of the stream. A `[Fail]` line is
-/// published into the session's `read_error` slot (surfaced by the existing
-/// "capture failed: …" status) and nothing is recorded; any other first line is
-/// passed through untouched, followed by the rest of the stream.
-struct HdcFailureGuard<R: Read> {
+/// Some connectors report protocol errors on stdout while exiting successfully.
+/// Configured prefixes turn the first matching line into a session read error.
+struct FailureGuard<R: Read> {
     inner: R,
-    /// First-line bytes pulled in but not yet passed through.
+    prefixes: Vec<String>,
     pending: Vec<u8>,
     checked: bool,
     failed: bool,
     read_error: Arc<Mutex<Option<String>>>,
 }
 
-impl<R: Read> HdcFailureGuard<R> {
-    fn new(inner: R, read_error: Arc<Mutex<Option<String>>>) -> Self {
+impl<R: Read> FailureGuard<R> {
+    fn new(inner: R, prefixes: Vec<String>, read_error: Arc<Mutex<Option<String>>>) -> Self {
         Self {
             inner,
+            prefixes,
             pending: Vec::new(),
             checked: false,
             failed: false,
@@ -520,15 +578,13 @@ impl<R: Read> HdcFailureGuard<R> {
     }
 }
 
-impl<R: Read> Read for HdcFailureGuard<R> {
+impl<R: Read> Read for FailureGuard<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         if self.failed {
             return Ok(0);
         }
         if !self.checked {
             self.checked = true;
-            // Pull until the first newline (protocol-error lines are short; the
-            // cap keeps a pathological stream from being buffered forever).
             let mut tmp = [0u8; 4096];
             loop {
                 if self.pending.contains(&b'\n') || self.pending.len() >= 8192 {
@@ -546,7 +602,11 @@ impl<R: Read> Read for HdcFailureGuard<R> {
                 .position(|&b| b == b'\n')
                 .map_or(self.pending.len(), |i| i);
             let first_line = String::from_utf8_lossy(&self.pending[..first_end]);
-            if first_line.trim_start().starts_with("[Fail]") {
+            if self
+                .prefixes
+                .iter()
+                .any(|prefix| first_line.trim_start().starts_with(prefix))
+            {
                 self.failed = true;
                 *self.read_error.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(first_line.trim().to_string());
@@ -576,7 +636,7 @@ impl Session {
     /// thread exits when stdout closes.
     #[cfg(test)]
     pub fn start(
-        transport: Transport,
+        transport: impl Into<TransportConfig>,
         override_path: Option<&str>,
         device: Option<&str>,
         cmd: &str,
@@ -594,7 +654,7 @@ impl Session {
     }
 
     pub fn start_recording(
-        transport: Transport,
+        transport: impl Into<TransportConfig>,
         override_path: Option<&str>,
         device: Option<&str>,
         cmd: &str,
@@ -611,16 +671,17 @@ impl Session {
     }
 
     fn start_output(
-        transport: Transport,
+        transport: impl Into<TransportConfig>,
         override_path: Option<&str>,
         device: Option<&str>,
         cmd: &str,
         output: Output,
         epoch: u64,
     ) -> Result<Self> {
-        let mut command = transport_command(transport, override_path)?;
+        let transport = transport.into();
+        let mut command = transport_command(&transport, override_path)?;
         if let Some(d) = device {
-            command.arg(transport.device_flag()).arg(d);
+            command.arg(&transport.device_flag).arg(d);
         }
         // Split the command string respecting shell quoting (e.g. `logcat -s "My Tag"`).
         //
@@ -631,7 +692,7 @@ impl Session {
         // on the tag `"My` plus a stray operand and the user sees nothing but
         // "session ended". There is no injection risk either way — no shell is
         // involved — but a refusal is the only honest answer.
-        let args = device_command_args(transport, cmd)?;
+        let args = command_args(cmd)?;
         for tok in args {
             command.arg(tok);
         }
@@ -643,12 +704,11 @@ impl Session {
         // (pipe setup, worker-thread spawn) would leak a running adb/hdc — and a
         // stderr-thread failure would additionally leave the already-started
         // reader draining a recording that nothing can ever stop.
-        let mut child = ChildGuard::new(command.spawn().map_err(|e| {
-            anyhow!(
-                "failed to spawn {}: {e} (is it on PATH?)",
-                transport.binary()
-            )
-        })?);
+        let mut child = ChildGuard::new(
+            command
+                .spawn()
+                .map_err(|e| anyhow!("failed to spawn {}: {e} (is it on PATH?)", transport.bin))?,
+        );
         let stdout = child
             .get()
             .stdout
@@ -677,13 +737,16 @@ impl Session {
         let epoch = Arc::new(AtomicU64::new(epoch));
         #[cfg(test)]
         let reader_epoch = epoch.clone();
-        // See `HdcFailureGuard`: for hdc, session failures arrive on stdout and
-        // are published into `read_error` so the UI reports "capture failed"
-        // instead of an ordinary "session ended".
-        let stdout: Box<dyn Read + Send> = if transport == Transport::Hdc {
-            Box::new(HdcFailureGuard::new(stdout, read_error_thr.clone()))
-        } else {
+        // Configured connectors may report protocol failures on stdout while
+        // exiting successfully. Surface those as capture failures, not log rows.
+        let stdout: Box<dyn Read + Send> = if transport.stdout_error_prefixes.is_empty() {
             Box::new(stdout)
+        } else {
+            Box::new(FailureGuard::new(
+                stdout,
+                transport.stdout_error_prefixes.clone(),
+                read_error_thr.clone(),
+            ))
         };
         let handle = thread::Builder::new()
             .name("device-reader".into())
@@ -1047,6 +1110,33 @@ mod tests {
         ))
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn custom_transport_builds_listing_and_stream_argv_from_config() {
+        let config = TransportConfig {
+            bin: "/bin/echo".into(),
+            args: vec!["--fixed".into()],
+            list_args: vec!["list-targets".into()],
+            device_flag: "--device".into(),
+            list_format: ListFormat::Lines,
+            stdout_error_prefixes: vec!["ERROR:".into()],
+            list_ignore_prefixes: vec!["IGNORE:".into()],
+        };
+        assert_eq!(
+            list_devices(&config, None).unwrap(),
+            ["--fixed list-targets"]
+        );
+
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let mut session =
+            Session::start(&config, None, Some("serial-1"), r#"log "two words""#, tx, 7).unwrap();
+        wait_for_reap(&mut session);
+        let (epoch, line) = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+        assert_eq!(epoch, 7);
+        assert_eq!(line, "--fixed --device serial-1 log two words");
+        assert!(session.read_error_text().is_none());
+    }
+
     #[test]
     fn stop_finishes_recording_while_a_silent_descendant_holds_stdout() {
         for paused in [false, true] {
@@ -1196,29 +1286,20 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn list_devices_reports_hdc_stdout_failures() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = gate_path("hdc_list_fail");
-        std::fs::create_dir(&dir).unwrap();
-        let bin = dir.join("hdc");
         // hdc exits 0 even when the daemon reports a protocol failure; the
-        // error text arrives on stdout.
-        std::fs::write(
-            &bin,
-            "#!/bin/sh\necho '[Fail]Not match target founded, check connect-key please'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let err = list_devices(Transport::Hdc, Some(bin.to_str().unwrap())).unwrap_err();
+        // error text arrives on stdout. Use system binaries rather than a
+        // generated script so parallel test runs cannot race executable writes.
+        let mut config = TransportConfig::from(Transport::Hdc);
+        config.bin = "/bin/echo".into();
+        config.args.clear();
+        config.list_args = vec!["[Fail]Not match target founded".into()];
+        let err = list_devices(&config, None).unwrap_err();
         assert!(err.to_string().contains("[Fail]"), "{err}");
 
         // A plain empty list is still a normal result.
-        std::fs::write(&bin, "#!/bin/sh\necho '[Empty]'\n").unwrap();
-        assert_eq!(
-            list_devices(Transport::Hdc, Some(bin.to_str().unwrap())).unwrap(),
-            Vec::<String>::new()
-        );
-        std::fs::remove_file(&bin).unwrap();
-        std::fs::remove_dir(&dir).unwrap();
+        config.bin = "/bin/true".into();
+        config.list_args.clear();
+        assert_eq!(list_devices(&config, None).unwrap(), Vec::<String>::new());
     }
 
     #[cfg(unix)]
@@ -1302,7 +1383,8 @@ mod tests {
                    DEF456\toffline\n\
                    GHI789\tno permissions\n\
                    * daemon started successfully *\n";
-        let devices = parse_device_lines(out);
+        let config = TransportConfig::from(Transport::Adb);
+        let devices = parse_device_lines(out, &config.list_ignore_prefixes);
         assert_eq!(
             devices,
             vec![
@@ -1313,6 +1395,25 @@ mod tests {
             ],
             "a ready device is bare; others are labeled and none are dropped"
         );
+    }
+
+    #[test]
+    fn table_device_parser_uses_connector_specific_ignore_prefixes() {
+        let out = "Custom targets\nready-1\tdevice\nready-2\toffline\n! daemon notice\n";
+        let ignore = vec!["Custom targets".to_string(), "!".to_string()];
+        assert_eq!(
+            parse_device_lines(out, &ignore),
+            ["ready-1", "ready-2 (offline)"]
+        );
+        assert!(parse_device_lines(out, &[])
+            .iter()
+            .any(|line| line.starts_with("Custom (")));
+    }
+
+    #[test]
+    fn display_command_labels_shell_wrapped_security_and_dfx_presets() {
+        assert!(display_command("shell hilog -D 0x2F00 -v time").ends_with(" (Security)"));
+        assert!(display_command("shell hilog -D 0x2D00 -v time").ends_with(" (DFX)"));
     }
 
     #[test]

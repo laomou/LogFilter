@@ -6,21 +6,21 @@
 
 [English](README.md)
 
-LogFilter 是一款用 Rust 和 egui 开发的桌面端日志查看与过滤工具，支持 Android（通过 adb 的 logcat）与 HarmonyOS（通过 hdc 的 hilog），专注于打开大型日志文件、流式显示设备输出，以及按级别、进程、线程、标签和消息文本快速筛选日志。
+LogFilter 是一款用 Rust 和 egui 开发的桌面端日志查看与过滤工具，内置 Android（通过 adb 的 logcat）与 HarmonyOS（通过 hdc 的 hilog）支持，并可通过配置接入其他平台和连接器。它专注于打开大型日志文件、流式显示设备输出，以及按级别、进程、线程、标签和消息文本快速筛选日志。
 
 ## 功能特性
 
 - 打开本地日志文件，支持拖放和最近文件历史。
 - 大型 UTF-8 日志根据预计内存自动切换到稀疏磁盘索引和按 RAM 自适应的分页浏览，
   无需把完整文件载入内存。
-- 通过 adb（Android）或 hdc（HarmonyOS）流式获取设备日志，支持选择设备和命令预设。
+- 通过可配置的传输方式流式获取设备日志，支持选择平台、设备和命令预设。
 - 设备原始输出自动录制到磁盘，界面只保留有容量限制的预览缓存。
-- 解析常见 Android logcat 格式（`threadtime`、`time`、`brief`、内核）以及 HarmonyOS `hilog`。
+- 解析常见 Android logcat 格式（`threadtime`、`time`、`brief`、内核）、HarmonyOS `hilog`，以及通过命名捕获正则定义的自定义格式。
 - 按日志级别、PID、TID、标签、消息文本、书签和错误进行过滤。
 - 独立于过滤条件的高亮关键词标记。
 - 双击行切换书签，通过右侧指示器快速导航。
 - 将当前过滤结果保存为带时间戳的文本文件。
-- 自定义可见列、字体大小、表格字体、界面语言、颜色、编码和设备命令预设。
+- 自定义可见列、字体大小、表格字体、界面语言、颜色、编码、平台、命令和设备传输方式。
 - 支持英文和中文界面。
 
 ## 设备录制与文件导出
@@ -132,36 +132,25 @@ cargo run -- 路径/到/日志.txt
 源文件单行超过 64 MiB 或页面内存预算时会明确报错。预算约束的是解析数据的估算
 内存，界面渲染、索引和有界读写缓冲区还会占用额外内存。
 
-## adb 流式日志
+## 设备流式日志
 
-LogFilter 可以从工具栏直接启动 adb 命令。默认包含以下预设命令：
+LogFilter 通过所选平台配置的传输方式执行命令。内置默认值包含 Android logcat
+预设（threadtime、time、radio、events、brief、内核）和 HarmonyOS hilog 预设。
+如果可执行文件不在 `PATH` 中，可在对应的 `[transport.NAME]` 表中设置 `bin`。
+在 Windows 上，应用还会为内置 adb 连接器（`bin = "adb"`）检查默认 Android Studio SDK 路径。
 
-- `logcat -v threadtime`
-- `logcat -v time`
-- `logcat -b radio -v time`
-- `logcat -b events -v time`
-- `shell cat /proc/kmsg`
+## HarmonyOS 日志兼容性
 
-如果 `adb` 不在 `PATH` 环境变量中，可以在配置文件中设置 `adb.adb_path`。在 Windows 上，应用还会检查默认的 Android Studio SDK 路径。
-
-## HarmonyOS 日志兼容
-
-内置 hdc 日志预设通过设备 shell 检查工具：有 `hilog` 时使用原预设，没有时回退到
-`hilogcat` 的默认输出。两者参数并不通用，因此回退不会沿用 `-v` 或 `-D`；
-域预设无法应用时会提示，可改用界面的标签过滤。两个工具都不存在时明确报错。
-自定义命令不改写。两个域预设按子系统过滤：`0x2F00`（Security，系统安全）与
+内置 HDC 命令显式包含 `shell`，因为命令需要在设备上执行。`hilog` 与
+`hilogcat` 是可分别选择的预设；生产环境严格按配置执行命令，不会自动回退或
+改写 shell。两个域预设按子系统过滤：`0x2F00`（Security，系统安全）与
 `0x2D00`（DFX，调测框架），名称取自 OpenHarmony hilog 官方域表。
 
-预设使用纯 `hilog`（或 `hilog -v time`）流式读取，刻意不带 `-r`：按官方 hilog
-源码，`-r` 会清空设备日志缓冲区并退出，等于把正在采集的日志删掉。旧版本曾
-附带带 `-r`（以及无效 `threadtime` 格式）的预设；修复前保存的配置在加载时会
-自动迁移到安全等价命令，旧字符串若被手动输入也会解析到安全命令。
+默认流式预设刻意不带 `-r`：按官方 hilog 源码，`-r` 会清空设备日志缓冲区并退出，
+等于把正在采集的日志删掉。修复前保存的配置会在加载时自动迁移到安全等价命令。
 
-hdc 遇到协议错误（目标不匹配、设备掉线）时，会在 **stdout** 打印 `[Fail] …`
-并以 0 退出；LogFilter 会识别该情况：不写入任何数据，并报告失败，而不是当成
-普通的“会话结束”。
-
-该回退尚需对应 HarmonyOS NEXT 真机验证。
+内置 hdc 传输会将 **stdout** 中的 `[Fail] …` 行识别为协议错误：不写入任何数据，
+并报告失败，而不是当成普通的“会话结束”。
 
 ## 过滤功能
 
@@ -183,48 +172,62 @@ hdc 遇到协议错误（目标不匹配、设备掉线）时，会在 **stdout*
 
 自定义字体可以放入配置目录下的 `fonts` 子目录。应用在启动时加载 `.ttf`、`.otf`、`.ttc` 和 `.otc` 文件，并在 格式 > 字体 菜单中列出。
 
-### 平台列与正则
+### 平台、命令与传输
 
-完整默认规则见仓库根目录的 [config.default.toml](config.default.toml)，它也是程序内置默认规则的来源。
-首次使用可将它复制到上述配置目录并命名为 `config.toml`；已有配置只合并或编辑平台段，勿覆盖其他设置。
+完整默认值见仓库根目录的 [config.default.toml](config.default.toml)，程序将它作为内置默认规则来源。
+首次使用可将它复制到上述配置目录并命名为 `config.toml`；已有配置只合并或编辑相关段，勿覆盖其他设置。
+**退出程序后编辑，重启生效**：没有实时重载，运行中的自动保存可能覆盖外部修改。
 
-直接在同一个 `config.toml` 中按平台定义 `columns` 和 `patterns`，一行一条正则。
-首次运行后正常退出，配置中会保存完整的 Android、HarmonyOS 和 kernel 默认规则；
-已有配置自动补齐缺少的平台，不覆盖已编辑的平台规则。**退出程序后编辑，重启生效**，
-避免运行中的自动保存覆盖外部修改。以下是缩减示例（编辑已有段，不要重复声明同名段）：
+平台与连接器都由配置描述。新增设备生态通常只需修改配置：`[transport.NAME]` 说明如何枚举设备和
+启动命令，`[platform.NAME]` 拥有一个或多个命令。每个命令独立配置 `cmd`、`columns` 和有序
+`patterns`。以下缩减示例新增 AOS 连接器和日志格式（不要重复声明已有段）：
 
 ```toml
-[android]
-columns = ["date", "time", "pid", "tid", "level", "tag", "message"]
-patterns = [
-    '^(?P<date>\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2}:\d{2}\.\d+)\s+(?P<pid>\d+)\s+(?P<tid>\d+)\s+(?P<level>[VDIWEFA])\s+(?P<tag>[^:]+):\s?(?P<message>.*)$',
-    '^(?P<level>[VDIWEFA])/(?P<tag>[^()]+)\(\s*(?P<pid>\d+)\s*\):\s?(?P<message>.*)$',
-]
+[transport.aos]
+bin = "aos"
+args = []
+list_args = ["devices"]
+device_flag = "-s"
+list_format = "table"
+stdout_error_prefixes = []
+list_ignore_prefixes = []
 
-[harmonyos]
-columns = ["date", "time", "pid", "tid", "level", "domain", "tag", "message"]
-patterns = [
-    '^(?P<date>\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2}:\d{2}\.\d+)\s+(?P<pid>\d+)\s+(?P<tid>\d+)\s+(?P<level>[VDIWEFA])\s+(?P<domain>[^/\s]+)/(?P<tag>[^:]+):\s?(?P<message>.*)$',
-]
+[platform.aos]
+name = "AOS"
+transport = "aos"
 
-[server]
+[[platform.aos.commands]]
+cmd = "log --format=json"
 columns = ["host", "level", "message"]
 patterns = [
-    '^(?P<host>\S+) (?P<level>\w+) (?P<message>.*)$',
+    '^(?P<host>\S+) (?P<level>INFO|WARN|ERROR) (?P<message>.*)$',
 ]
 ```
 
-- `columns` 是列名及显示顺序，`(?P<host>...)` 的捕获结果填入 `host` 列；未捕获的列留空。
-- `patterns` 按数组顺序匹配，第一条成功即停止；都不匹配时保留整行原文作为消息。
-- 列名使用英文字母、数字和下划线，不能以数字开头，不能重复；`line`、`bookmark` 留给查看器。
-- 工具栏中选择平台后应用其列和规则；这与 adb/hdc 设备连接方式无关，不会新增设备连接器。
-- “自动格式”保留原有列布局，依次尝试 HarmonyOS、Android、按名称排序的自定义平台、kernel。
-  要查看 `host` 等自定义列，请显式选择对应平台。
-- `level` 识别 `V/D/I/W/E/F/A`、`INFO/WARN/ERROR` 等常见名称；`message` 用于查找和排除，
-  `pid/tid/tag` 沿用现有列过滤。其他自定义列支持显示与复制，暂不增加通用字段过滤器。
-- 切换平台会重新读取本地文件或重新播放录制预览，重置行选择、书签和列值过滤；
-  不重启设备采集，不修改录制文件。分页和录制导出固定本次解析规则快照。
+- `transport.bin` 是可执行文件。固定参数 `transport.args` 放在设备选择器之前；`list_args`
+  用于枚举设备，`device_flag` 放在所选设备序列号之前。`list_format` 为 `table`（adb 等
+  序列号/状态表）或 `lines`（每行一个设备 ID）。`stdout_error_prefixes` 与
+  `list_ignore_prefixes` 处理连接器特有的状态行。
+- `platform.name` 是显示名称，`platform.transport` 引用一个传输键。命令字符串按 shell 引号
+  规则拆成参数，但不通过 shell 执行，因此不要重复写传输可执行文件。默认 HDC 命令显式包含
+  `shell`，因为它们要在设备上执行。
+- `columns` 指定列名和显示顺序。`(?P<host>...)` 等命名捕获填入同名列；未捕获的列留空。
+  标准名称是 `date`、`time`、`pid`、`tid`、`uid`、`level`、`tag`、`message`；
+  也接受旧名 `lv`/`msg`。列名使用 ASCII 字母、数字和下划线，不能以数字开头，不能重复；
+  `line` 和 `bookmark` 由查看器保留。
+- `patterns` 按数组顺序匹配，第一条成功即停止；一行一条正则。都不匹配时保留整行原文作为消息。
+  `level` 识别 `I/INFO`、`W/WARN`、`E/ERROR` 等常见缩写和名称，以及数字 syslog 优先级。
+  查找/排除使用 `message`；现有 PID/TID/标签过滤保留。其他自定义字段支持显示和复制，
+  暂不增加通用字段过滤器。
+- **自动格式**保留原有列布局，依次尝试 HarmonyOS、Android、然后按名称排序的其他平台中的
+  全部命令规则；连接器由 `[device].transport` 选择。显式选择平台和命令时只使用该命令的
+  正则和列。打开本地文件使用所选解析器，不执行命令，也不连接设备。
+- 切换平台或命令会重新读取本地文件或重新播放录制预览，重置行选择、书签和列值过滤；
+  不会重启设备采集，也不会修改录制文件。分页和录制导出保留本次解析规则快照。
 - 正则或列配置错误会在工具栏显示具体平台和原因，不会静默删除配置中的规则。
+- 加载时会迁移旧版顶层 `[android]`、`[harmonyos]` 和自定义平台表，以及
+  `device.adb_commands`/`device.hdc_commands` 与 `adb_path`/`hdc_path`，保存时改写为新结构。
+  缺失的内置项会自动补齐，不覆盖已编辑的命令或正则。
 
 ## 开发
 

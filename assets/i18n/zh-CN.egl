@@ -15,6 +15,7 @@ default = 默认
 config_unavailable = (配置目录不可用)
 size = 字号
 platform_auto = 自动格式
+status_transport_missing = 未知传输 “{transport}”；请在 [transport.{transport}] 中定义它或修正引用。
 columns = 列
 language = 语言
 lang_auto = 自动

@@ -6,7 +6,7 @@ use crate::lock::MutexExt;
 use crate::log_view::LogView;
 use crate::model::LogFormat;
 use crate::recording::{self, Notify, PreviewBatch, Recording};
-use crate::transport::{self, Transport};
+use crate::transport::{self, TransportConfig};
 use crossbeam_channel::Receiver;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -37,8 +37,7 @@ pub(crate) struct State {
     pub recording_directory: Option<recording::RecordingDirectory>,
 }
 pub struct StartOptions<'a> {
-    pub transport: Transport,
-    pub binary: Option<&'a str>,
+    pub transport: TransportConfig,
     pub device: Option<&'a str>,
     pub command: &'a str,
     pub directory: Option<PathBuf>,
@@ -134,7 +133,7 @@ impl CaptureSession {
         let recorded = writer.state.clone();
         let mut session = match transport::Session::start_recording(
             options.transport,
-            options.binary,
+            None,
             options.device,
             options.command,
             writer,
@@ -555,8 +554,10 @@ mod tests {
         fn start(&mut self, command: &str) -> Result<(), StartError> {
             self.capture.start(
                 StartOptions {
-                    transport: Transport::Adb,
-                    binary: Some("/bin/sh"),
+                    transport: TransportConfig {
+                        bin: "/bin/sh".into(),
+                        ..Default::default()
+                    },
                     device: None,
                     command,
                     directory: Some(self.root.clone()),
@@ -609,8 +610,10 @@ mod tests {
         let generation = f.view.read_recover().source_generation;
         let result = f.capture.start(
             StartOptions {
-                transport: Transport::Adb,
-                binary: Some("/definitely/missing/connector"),
+                transport: TransportConfig {
+                    bin: "/definitely/missing/connector".into(),
+                    ..Default::default()
+                },
                 device: None,
                 command: "logcat",
                 directory: Some(f.root.clone()),
@@ -640,8 +643,10 @@ mod tests {
         let mut failed = None;
         let result = f.capture.start_with_preview(
             StartOptions {
-                transport: Transport::Adb,
-                binary: Some("/bin/sh"),
+                transport: TransportConfig {
+                    bin: "/bin/sh".into(),
+                    ..Default::default()
+                },
                 device: None,
                 command: "-c 'printf started; exec sleep 30'",
                 directory: Some(f.root.clone()),

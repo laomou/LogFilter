@@ -6,21 +6,21 @@
 
 [中文](README_zh.md)
 
-LogFilter is a desktop viewer and filter for Android (logcat via adb) and HarmonyOS (hilog via hdc) logs, written in Rust with egui, focused on opening large log files, streaming device output, and quickly narrowing logs by level, process, thread, tag, and message text.
+LogFilter is a desktop viewer and filter for device logs, written in Rust with egui. It bundles Android (logcat via adb) and HarmonyOS (hilog via hdc) support, and additional platforms and connectors can be added through configuration. It focuses on opening large log files, streaming device output, and quickly narrowing logs by level, process, thread, tag, and message text.
 
 ## Features
 
 - Open local log files, including drag-and-drop and recent-file history.
 - Browse large UTF-8 logs with an estimated-memory switch, a sparse disk index,
   and RAM-adaptive pages, without loading the complete file into memory.
-- Stream logs from a device over adb (Android) or hdc (HarmonyOS), with selectable device and command presets.
+- Stream logs from a device through configurable transports, with selectable platforms, devices, and per-command parsing rules.
 - Automatically record original device output to disk, with a bounded live preview cache.
-- Parse common Android logcat formats (`threadtime`, `time`, `brief`, kernel) and HarmonyOS `hilog`.
+- Parse common Android logcat formats (`threadtime`, `time`, `brief`, kernel), HarmonyOS `hilog`, and custom formats defined by named-capture regexes.
 - Filter by log level, PID, TID, tag, message text, bookmarks, and errors.
 - Highlight matching words separately from filtering.
 - Toggle bookmarks by double-clicking rows and navigate via the right-side indicator.
 - Save the currently filtered result to a timestamped text file.
-- Customize visible columns, font size, table font, language, colors, encoding, and device command presets.
+- Customize visible columns, font size, table font, language, colors, encoding, platforms, commands, and device transports.
 - Supports English and Chinese UI text.
 
 ## Device recording and exports
@@ -153,40 +153,31 @@ Source lines larger than 64 MiB, or too large for the page budget, produce an
 explicit error. The budget estimates parsed data rather than total process RSS;
 rendering, indexing, and bounded I/O buffers also use memory.
 
-## adb Streaming
+## Device streaming
 
-LogFilter can launch adb commands from the toolbar. By default it includes presets such as:
-
-- `logcat -v threadtime`
-- `logcat -v time`
-- `logcat -b radio -v time`
-- `logcat -b events -v time`
-- `shell cat /proc/kmsg`
-
-If `adb` is not on `PATH`, set `adb.adb_path` in the config file. On Windows, the app also checks the default Android Studio SDK location.
+LogFilter executes the selected platform command through its configured transport.
+Bundled defaults include Android logcat presets (threadtime, time, radio, events,
+brief, and kernel) and HarmonyOS hilog presets. If an executable is not on
+`PATH`, set `bin` in the matching `[transport.NAME]` table. On Windows, the app
+also checks the default Android Studio SDK location for the bundled adb connector
+(`bin = "adb"`).
 
 ## HarmonyOS log compatibility
 
-Built-in hdc log presets check tools in the device shell: use the original
-preset with `hilog` when available, otherwise fall back to `hilogcat` default
-streaming. Their flags are not interchangeable, so the fallback does not copy
-`-v` or `-D`; a domain preset that cannot be applied emits a warning — use GUI
-tag filters instead. Missing both tools is an explicit error. Custom commands
-are unchanged. The two domain presets filter by subsystem: `0x2F00` (Security)
-and `0x2D00` (DFX), named after the OpenHarmony hilog domain table.
+Bundled HDC commands include `shell` explicitly because the command runs on the
+device. `hilog` and `hilogcat` are separate selectable presets; production
+executes commands exactly as configured, without automatic fallback or shell
+rewriting. The two domain presets filter by subsystem: `0x2F00` (Security) and
+`0x2D00` (DFX), named after the OpenHarmony hilog domain table.
 
-Presets stream with plain `hilog` (or `hilog -v time`). They deliberately do
-not use `-r`: per the official hilog source, `-r` clears the device log buffer
-and exits, which would wipe the very log being captured. Older versions
-shipped presets with `-r` (and the invalid `threadtime` format); configs saved
-before the fix are migrated to the safe equivalents on load, and the old
-strings still resolve to the safe commands if typed by hand.
+The default streaming presets deliberately do not use `-r`: per the official
+hilog source, `-r` clears the device log buffer and exits, which would wipe the
+very log being captured. Configs saved before the fix are migrated to safe
+equivalents on load.
 
-hdc also reports protocol failures (no matching target, device dropped) as a
-`[Fail] …` line on *stdout* while exiting 0; LogFilter detects that, records
-nothing, and reports the failure instead of an ordinary "session ended".
-
-This fallback still needs validation on the corresponding HarmonyOS NEXT device.
+The bundled hdc transport treats `[Fail] …` lines on *stdout* as protocol
+failures, records nothing, and reports the failure instead of an ordinary
+"session ended".
 
 ## Filtering
 
@@ -208,59 +199,80 @@ Configuration is stored using the platform config directory:
 
 Custom fonts can be dropped into the `fonts` subdirectory under the same config directory. The app loads `.ttf`, `.otf`, `.ttc`, and `.otc` files at startup and exposes them in the Format > Font menu.
 
-### Platform columns and patterns
+### Platforms, commands, and transports
 
 The complete defaults are in [config.default.toml](config.default.toml) at the repository root;
 the application embeds this file as its default rule source. For a new setup, copy it
 to the config directory above as `config.toml`. For an existing setup, merge or edit
-only the platform sections rather than replacing your other settings.
+only the relevant sections rather than replacing your other settings. **Exit before
+editing, then restart**: there is no live reload, and autosave may overwrite external
+edits while the app is running.
 
-Define each platform directly in the same `config.toml`, using only `columns` and
-`patterns`, one regex per line. Run and exit once to save the full Android,
-HarmonyOS and kernel defaults. Missing built-in platforms are added to older
-configs without overwriting edited rules. **Exit before editing, then restart**;
-there is no live reload, and autosave may overwrite external edits while running.
-This abbreviated example replaces existing sections; do not declare a section twice:
+Platforms and connectors are both data. Adding another device ecosystem normally
+requires only configuration changes: a `[transport.NAME]` table describes how to enumerate
+and launch devices, and a `[platform.NAME]` table owns one or more commands. Each command
+has its own `cmd`, `columns`, and ordered `patterns`.
+
+This abbreviated example adds an AOS connector and log format; do not declare an
+existing section twice:
 
 ```toml
-[android]
-columns = ["date", "time", "pid", "tid", "level", "tag", "message"]
-patterns = [
-    '^(?P<date>\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2}:\d{2}\.\d+)\s+(?P<pid>\d+)\s+(?P<tid>\d+)\s+(?P<level>[VDIWEFA])\s+(?P<tag>[^:]+):\s?(?P<message>.*)$',
-    '^(?P<level>[VDIWEFA])/(?P<tag>[^()]+)\(\s*(?P<pid>\d+)\s*\):\s?(?P<message>.*)$',
-]
+[transport.aos]
+bin = "aos"
+args = []
+list_args = ["devices"]
+device_flag = "-s"
+list_format = "table"
+stdout_error_prefixes = []
+list_ignore_prefixes = []
 
-[harmonyos]
-columns = ["date", "time", "pid", "tid", "level", "domain", "tag", "message"]
-patterns = [
-    '^(?P<date>\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2}:\d{2}\.\d+)\s+(?P<pid>\d+)\s+(?P<tid>\d+)\s+(?P<level>[VDIWEFA])\s+(?P<domain>[^/\s]+)/(?P<tag>[^:]+):\s?(?P<message>.*)$',
-]
+[platform.aos]
+name = "AOS"
+transport = "aos"
 
-[server]
+[[platform.aos.commands]]
+cmd = "log --format=json"
 columns = ["host", "level", "message"]
 patterns = [
-    '^(?P<host>\S+) (?P<level>\w+) (?P<message>.*)$',
+    '^(?P<host>\S+) (?P<level>INFO|WARN|ERROR) (?P<message>.*)$',
 ]
 ```
 
+- `transport.bin` is the executable. Fixed `transport.args` are inserted before the device
+  selector; `list_args` enumerates devices, and `device_flag` precedes the selected
+  serial. `list_format` is `table` (serial/state tables such as adb) or `lines`
+  (one device id per line). `stdout_error_prefixes` and `list_ignore_prefixes`
+  handle connector-specific status lines.
+- `platform.name` is the display name and `platform.transport` references a transport
+  key. A command string is split into argv using shell quoting rules but is not run
+  through a shell, so it must not repeat the transport executable. The default HDC
+  commands include `shell` explicitly because they execute on the device.
 - `columns` specifies names and display order. Named captures such as `(?P<host>...)`
-  populate the corresponding column; missing captures stay blank.
-- Patterns run in array order; the first match wins. Unmatched lines remain intact
-  as the message. Column names use ASCII letters, digits and underscores, cannot
-  start with a digit, and must be unique. `line` and `bookmark` are viewer-reserved.
-- Select a platform in the toolbar to use its columns and rules. This selection is
-  independent of adb/hdc and does not add a new device connector.
-- Auto format retains the original column layout and tries HarmonyOS, Android,
-  custom platforms in name order, then kernel. Select a platform explicitly to
-  display custom columns such as `host`.
-- `level` recognizes common abbreviations and names such as `I/INFO`, `W/WARN`,
-  and `E/ERROR`. Find/Remove use `message`; existing PID/TID/tag filters remain.
-  Other custom fields support display and copy, not generic field filters.
-- Switching platforms reloads the local file or replays the recording preview,
-  resetting row selection, bookmarks and column-value filters. It does not restart
-  device capture or modify the recording. Paged and recording exports retain
-  their parsing-rule snapshot. Invalid rules or columns are reported in the
-  toolbar and kept in the configuration rather than silently discarded.
+  populate the corresponding column; missing captures stay blank. Standard names
+  are `date`, `time`, `pid`, `tid`, `uid`, `level`, `tag`, and `message`;
+  legacy `lv`/`msg` aliases are also accepted. Column names use ASCII letters,
+  digits and underscores, cannot start with a digit, and must be unique. `line`
+  and `bookmark` are viewer-reserved.
+- Patterns run in array order; the first match wins. Keep one regex per line.
+  Unmatched lines remain intact as the message. `level` recognizes common
+  abbreviations and names such as `I/INFO`, `W/WARN`, and `E/ERROR`, plus
+  numeric syslog priorities. Find/Remove use `message`; existing PID/TID/tag
+  filters remain. Other custom fields support display and copy, not generic field
+  filters.
+- **Auto** retains the original column layout and tries configured command rules in
+  HarmonyOS, Android, then other-platform name order. Its connector is selected by
+  `[device].transport`. Selecting an explicit platform and command uses only that
+  command's patterns and columns. Opening a local file uses the selected parser
+  without executing the command or contacting a device.
+- Switching platform or command reloads the local file or replays the recording
+  preview, resetting row selection, bookmarks and column-value filters. It does not
+  restart device capture or modify the recording. Paged and recording exports retain
+  their parsing-rule snapshot. Invalid rules or columns are reported in the toolbar
+  and kept in the configuration rather than silently discarded.
+- Older top-level `[android]`, `[harmonyos]`, and custom platform tables, plus
+  `device.adb_commands`/`device.hdc_commands` and `adb_path`/`hdc_path`, are migrated on load
+  and rewritten in the new shape on save. Missing built-ins are added without
+  overwriting edited commands or patterns.
 
 ## Development
 

@@ -5,9 +5,26 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PlatformConfig {
+    pub name: String,
+    pub transport: String,
+    #[serde(default)]
+    pub commands: Vec<CommandConfig>,
+}
+
+impl PlatformConfig {
+    pub fn command(&self, cmd: &str) -> Option<&CommandConfig> {
+        self.commands.iter().find(|command| command.cmd == cmd)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommandConfig {
+    pub cmd: String,
+    #[serde(default)]
     pub columns: Vec<String>,
+    #[serde(default)]
     pub patterns: Vec<String>,
 }
 
@@ -24,76 +41,67 @@ struct Rule {
     auto: bool,
 }
 impl Parser {
-    /// Empty selection retains automatic detection. Explicit selection tries only
-    /// that platform, in array order. A hint never overrides configured priority.
+    /// Empty platform retains automatic detection across every configured command.
+    /// An explicit platform compiles only the selected command, in array order.
+    /// A hint never overrides configured priority.
     pub fn compile(
         platforms: &BTreeMap<String, PlatformConfig>,
-        selected: &str,
+        selected_platform: &str,
+        selected_command: &str,
     ) -> Result<Self, String> {
-        let builtin_kernel = crate::parser::default_platforms()["kernel"].patterns[0].clone();
+        let defaults = crate::parser::default_platforms();
+        let builtin_kernel = defaults
+            .values()
+            .flat_map(|platform| platform.commands.iter())
+            .find(|command| command.cmd.contains("/kmsg"))
+            .and_then(|command| command.patterns.first())
+            .cloned()
+            .unwrap_or_default();
         let mut rules = Vec::new();
         let mut extra_bytes = 0;
-        let names: Vec<&str> = if selected.is_empty() {
+        if selected_platform.is_empty() {
             // Specific HiLog before the broader Android threadtime pattern.
-            ["harmonyos", "android"]
+            let names: Vec<&str> = ["harmonyos", "android"]
                 .into_iter()
-                .filter(|n| platforms.contains_key(*n))
+                .filter(|name| platforms.contains_key(*name))
                 .chain(
                     platforms
                         .keys()
                         .map(String::as_str)
-                        .filter(|n| !["harmonyos", "android", "kernel"].contains(n)),
+                        .filter(|name| !["harmonyos", "android"].contains(name)),
                 )
-                .chain(platforms.contains_key("kernel").then_some("kernel"))
-                .collect()
+                .collect();
+            for name in names {
+                let platform = &platforms[name];
+                if platform.commands.is_empty() {
+                    return Err(format!("[platform.{name}]: commands must not be empty"));
+                }
+                for command in &platform.commands {
+                    compile_command(
+                        name,
+                        command,
+                        true,
+                        &builtin_kernel,
+                        &mut rules,
+                        &mut extra_bytes,
+                    )?;
+                }
+            }
         } else {
-            if !platforms.contains_key(selected) {
-                return Err(format!("Unknown log platform: {selected}"));
-            }
-            vec![selected]
-        };
-        for name in names {
-            let config = &platforms[name];
-            if config.columns.is_empty() || config.patterns.is_empty() {
-                return Err(format!("[{name}]: columns and patterns must not be empty"));
-            }
-            let mut seen = HashSet::new();
-            for column in &config.columns {
-                if column.is_empty()
-                    || !column.chars().enumerate().all(|(i, c)| {
-                        c == '_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit())
-                    })
-                    || !seen.insert(column)
-                {
-                    return Err(format!("[{name}]: invalid or duplicate column {column:?}"));
-                }
-                if ["line", "bookmark"].contains(&column.as_str()) {
-                    return Err(format!("[{name}]: {column} is reserved for the viewer"));
-                }
-            }
-            for (i, pattern) in config.patterns.iter().enumerate() {
-                let regex = Regex::new(pattern)
-                    .map_err(|e| format!("[{name}].patterns[{}]: {e}", i + 1))?;
-                // Store only nonstandard fields; their names are shared by all rows.
-                let fields: Arc<[String]> = regex
-                    .capture_names()
-                    .flatten()
-                    .filter(|n| {
-                        !["date", "time", "pid", "tid", "uid", "tag", "message"].contains(n)
-                    })
-                    .map(str::to_owned)
-                    .collect();
-                if !fields.is_empty() {
-                    extra_bytes = extra_bytes.max(64 + fields.len() as u64 * 8);
-                }
-                rules.push(Rule {
-                    regex,
-                    fields,
-                    kernel: pattern == &builtin_kernel,
-                    hilog: name == "harmonyos",
-                    auto: selected.is_empty(),
-                });
-            }
+            let platform = platforms
+                .get(selected_platform)
+                .ok_or_else(|| format!("Unknown log platform: {selected_platform}"))?;
+            let command = platform.command(selected_command).ok_or_else(|| {
+                format!("Unknown command {selected_command:?} for log platform {selected_platform}")
+            })?;
+            compile_command(
+                selected_platform,
+                command,
+                false,
+                &builtin_kernel,
+                &mut rules,
+                &mut extra_bytes,
+            )?;
         }
         Ok(Self {
             rules: rules.into(),
@@ -205,22 +213,91 @@ impl Parser {
         )
     }
 }
+
+#[allow(clippy::too_many_arguments)]
+fn compile_command(
+    name: &str,
+    command: &CommandConfig,
+    auto: bool,
+    builtin_kernel: &str,
+    rules: &mut Vec<Rule>,
+    extra_bytes: &mut u64,
+) -> Result<(), String> {
+    let context = format!("platform.{name}.commands({:?})", command.cmd);
+    if command.cmd.trim().is_empty() {
+        return Err(format!("[{context}]: cmd must not be empty"));
+    }
+    if command.columns.is_empty() || command.patterns.is_empty() {
+        return Err(format!(
+            "[{context}]: columns and patterns must not be empty"
+        ));
+    }
+    let mut seen = HashSet::new();
+    for column in &command.columns {
+        if column.is_empty()
+            || !column
+                .chars()
+                .enumerate()
+                .all(|(i, c)| c == '_' || c.is_ascii_alphabetic() || (i > 0 && c.is_ascii_digit()))
+            || !seen.insert(column)
+        {
+            return Err(format!(
+                "[{context}]: invalid or duplicate column {column:?}"
+            ));
+        }
+        if ["line", "bookmark"].contains(&column.as_str()) {
+            return Err(format!("[{context}]: {column} is reserved for the viewer"));
+        }
+    }
+    for (index, pattern) in command.patterns.iter().enumerate() {
+        let regex = Regex::new(pattern)
+            .map_err(|error| format!("[{context}].patterns[{}]: {error}", index + 1))?;
+        // Store only nonstandard fields; their names are shared by all rows.
+        let fields: Arc<[String]> = regex
+            .capture_names()
+            .flatten()
+            .filter(|field| {
+                !["date", "time", "pid", "tid", "uid", "tag", "message"].contains(field)
+            })
+            .map(str::to_owned)
+            .collect();
+        if !fields.is_empty() {
+            *extra_bytes = (*extra_bytes).max(64 + fields.len() as u64 * 8);
+        }
+        let hilog = auto && regex.capture_names().flatten().any(|name| name == "domain");
+        rules.push(Rule {
+            regex,
+            fields,
+            kernel: pattern == builtin_kernel,
+            hilog,
+            auto,
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub fn test_parser() -> Parser {
     Parser::compile(
         &BTreeMap::from([(
             "server".into(),
             PlatformConfig {
-                columns: vec![
-                    "host".into(),
-                    "level".into(),
-                    "message".into(),
-                    "missing".into(),
-                ],
-                patterns: vec![r"^(?P<host>\S+) (?P<level>\w+) (?P<message>.*)$".into()],
+                name: "Server".into(),
+                transport: "adb".into(),
+                commands: vec![CommandConfig {
+                    cmd: "server-log".into(),
+                    columns: vec![
+                        "host".into(),
+                        "level".into(),
+                        "message".into(),
+                        "missing".into(),
+                    ],
+                    patterns: vec![r"^(?P<host>\S+) (?P<level>\w+) (?P<message>.*)$".into()],
+                }],
             },
         )]),
         "server",
+        "server-log",
     )
     .unwrap()
 }
@@ -242,6 +319,20 @@ fn parse_level(text: &str) -> Option<LevelMask> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn platform(commands: Vec<CommandConfig>) -> PlatformConfig {
+        PlatformConfig {
+            name: "Test".into(),
+            transport: "adb".into(),
+            commands,
+        }
+    }
+    fn command(cmd: &str, columns: &[&str], patterns: &[&str]) -> CommandConfig {
+        CommandConfig {
+            cmd: cmd.into(),
+            columns: columns.iter().map(|value| (*value).into()).collect(),
+            patterns: patterns.iter().map(|value| (*value).into()).collect(),
+        }
+    }
     #[test]
     fn platform_columns_capture_unicode_and_preserve_raw_and_memory_accounting() {
         let parser = test_parser();
@@ -267,36 +358,80 @@ mod tests {
     fn platform_rules_respect_array_priority_even_with_a_conflicting_hint() {
         let config = BTreeMap::from([(
             "custom".into(),
-            PlatformConfig {
-                columns: vec!["tag".into(), "message".into()],
-                patterns: vec![
-                    r"^(?P<tag>first) (?P<message>.*)$".into(),
-                    r"^(?P<message>.*)$".into(),
-                ],
-            },
+            platform(vec![command(
+                "custom-log",
+                &["tag", "message"],
+                &[r"^(?P<tag>first) (?P<message>.*)$", r"^(?P<message>.*)$"],
+            )]),
         )]);
-        let parser = Parser::compile(&config, "custom").unwrap();
+        let parser = Parser::compile(&config, "custom", "custom-log").unwrap();
         for hint in [LogFormat::Kernel, LogFormat::HiLog, LogFormat::Unknown] {
             let (entry, _) = parser.parse("first hello".into(), hint);
             assert_eq!(entry.tag(), "first");
             assert_eq!(entry.message(), "hello");
         }
         assert_eq!(
-            Parser::compile(&config, "absent").err().unwrap(),
+            Parser::compile(&config, "absent", "custom-log")
+                .err()
+                .unwrap(),
             "Unknown log platform: absent"
         );
+        assert!(Parser::compile(&config, "custom", "absent")
+            .err()
+            .unwrap()
+            .contains("Unknown command"));
     }
-
+    #[test]
+    fn commands_on_one_platform_keep_columns_and_patterns_independent() {
+        let config = BTreeMap::from([(
+            "android".into(),
+            platform(vec![
+                command(
+                    "logcat -v threadtime",
+                    &["pid", "message"],
+                    &[r"^(?P<pid>\d+) (?P<message>threadtime.*)$"],
+                ),
+                command(
+                    "logcat -v brief",
+                    &["tag", "message"],
+                    &[r"^(?P<tag>\S+) (?P<message>brief.*)$"],
+                ),
+            ]),
+        )]);
+        let threadtime = Parser::compile(&config, "android", "logcat -v threadtime").unwrap();
+        let brief = Parser::compile(&config, "android", "logcat -v brief").unwrap();
+        let (entry, _) = threadtime.parse("42 threadtime hello".into(), LogFormat::Unknown);
+        assert_eq!(entry.pid(), "42");
+        assert_eq!(entry.message(), "threadtime hello");
+        assert_eq!(entry.tag(), "");
+        let (entry, _) = brief.parse("MyTag brief hello".into(), LogFormat::Unknown);
+        assert_eq!(entry.tag(), "MyTag");
+        assert_eq!(entry.message(), "brief hello");
+        assert_eq!(entry.pid(), "");
+        assert!(
+            threadtime
+                .parse("MyTag brief hello".into(), LogFormat::Unknown)
+                .1
+                == LogFormat::Unknown
+        );
+        assert!(
+            brief
+                .parse("42 threadtime hello".into(), LogFormat::Unknown)
+                .1
+                == LogFormat::Unknown
+        );
+    }
     #[test]
     fn platform_named_alias_columns_and_edited_kernel_rules_remain_configurable() {
         let config = BTreeMap::from([(
             "kernel".into(),
-            PlatformConfig {
-                columns: vec!["lv".into(), "msg".into()],
-                patterns: vec![r"^(?P<lv>\w+) (?P<msg>.*)$".into()],
-            },
+            platform(vec![command(
+                "shell cat /proc/kmsg",
+                &["lv", "msg"],
+                &[r"^(?P<lv>\w+) (?P<msg>.*)$"],
+            )]),
         )]);
-        let entry = Parser::compile(&config, "kernel")
+        let entry = Parser::compile(&config, "kernel", "shell cat /proc/kmsg")
             .unwrap()
             .parse("ERROR text".into(), LogFormat::Unknown)
             .0;
@@ -305,13 +440,14 @@ mod tests {
         assert_eq!(entry.level, LevelMask::E);
         let config = BTreeMap::from([(
             "kernel".into(),
-            PlatformConfig {
-                columns: vec!["message".into()],
-                patterns: vec![r"^(?P<message>.*)$".into()],
-            },
+            platform(vec![command(
+                "shell cat /proc/kmsg",
+                &["message"],
+                &[r"^(?P<message>.*)$"],
+            )]),
         )]);
         assert_ne!(
-            Parser::compile(&config, "kernel")
+            Parser::compile(&config, "kernel", "shell cat /proc/kmsg")
                 .unwrap()
                 .parse("no kernel prefix".into(), LogFormat::Unknown)
                 .1,
@@ -322,16 +458,13 @@ mod tests {
     fn platform_validation_names_the_section_pattern_and_column() {
         let mut config = BTreeMap::from([(
             "broken".into(),
-            PlatformConfig {
-                columns: vec!["host".into()],
-                patterns: vec!["(".into()],
-            },
+            platform(vec![command("broken-log", &["host"], &["("])]),
         )]);
-        assert!(Parser::compile(&config, "broken")
+        assert!(Parser::compile(&config, "broken", "broken-log")
             .err()
             .unwrap()
-            .contains("[broken].patterns[1]"));
-        config.get_mut("broken").unwrap().patterns = vec![".*".into()];
+            .contains("[platform.broken.commands(\"broken-log\")].patterns[1]"));
+        config.get_mut("broken").unwrap().commands[0].patterns = vec![".*".into()];
         for columns in [
             vec!["host", "host"],
             vec!["line"],
@@ -339,14 +472,14 @@ mod tests {
             vec!["bad name"],
             vec![],
         ] {
-            config.get_mut("broken").unwrap().columns =
+            config.get_mut("broken").unwrap().commands[0].columns =
                 columns.into_iter().map(str::to_owned).collect();
-            assert!(Parser::compile(&config, "broken").is_err());
+            assert!(Parser::compile(&config, "broken", "broken-log").is_err());
         }
     }
     #[test]
     fn platform_defaults_preserve_existing_parsed_fields() {
-        let parser = Parser::compile(&crate::parser::default_platforms(), "").unwrap();
+        let parser = Parser::compile(&crate::parser::default_platforms(), "", "").unwrap();
         for text in [
             "01-01 12:34:56.789  1234  5678 I ActivityManager: Start proc",
             "01-01 12:34:56.789  1234  5678 E A06666/MyTag: hello",
@@ -389,7 +522,12 @@ mod tests {
     }
     #[test]
     fn platform_harmonyos_columns_split_domain_from_tag() {
-        let parser = Parser::compile(&crate::parser::default_platforms(), "harmonyos").unwrap();
+        let parser = Parser::compile(
+            &crate::parser::default_platforms(),
+            "harmonyos",
+            "shell hilog",
+        )
+        .unwrap();
         let entry = parser
             .parse(
                 "12-05 10:30:00.123 1234 5678 I A06666/MyApp: hello".into(),
@@ -401,11 +539,12 @@ mod tests {
         let config = BTreeMap::from([(
             "harmonyos".into(),
             PlatformConfig {
-                columns: vec!["domain".into()],
-                patterns: vec![r"^prefix (?P<domain>.*)$".into()],
+                transport: "hdc".into(),
+                commands: vec![command("hilog", &["domain"], &[r"^prefix (?P<domain>.*)$"])],
+                ..PlatformConfig::default()
             },
         )]);
-        let entry = Parser::compile(&config, "")
+        let entry = Parser::compile(&config, "", "")
             .unwrap()
             .parse("prefix domain".into(), LogFormat::Unknown)
             .0;
