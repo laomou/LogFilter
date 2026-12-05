@@ -70,7 +70,8 @@ impl Default for WindowConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViewConfig {
-    /// Empty means automatic format detection.
+    /// Selected log platform. Loading a config always resolves this to a
+    /// concrete platform with a concrete command.
     pub platform: String,
     pub font_size: f32,
     pub columns: [f32; 10],
@@ -197,10 +198,10 @@ pub struct DeviceConfig {
     pub adb_path: Option<String>,
     #[serde(default, skip_serializing)]
     pub hdc_path: Option<String>,
-    /// Selected transport key; explicit platforms override this at runtime.
+    /// Selected transport key, derived from the selected platform at load time.
     pub transport: String,
-    /// Last-used adb command and device, restored on the next launch. Empty =
-    /// fall back to the first command / "(any)" device.
+    /// Last-used command and device, restored on the next launch. Empty command
+    /// falls back to the first command of the selected platform.
     pub selected_cmd: String,
     pub selected_device: String,
 }
@@ -224,22 +225,12 @@ impl Config {
         self.transports.get(key)
     }
 
-    /// Commands shown for an explicit platform, or all commands belonging to
-    /// the selected transport in automatic platform mode.
-    pub fn commands_for(&self, platform: &str, transport: &str) -> Vec<String> {
+    /// Commands shown for a platform, in configuration order and without
+    /// duplicates. There is no cross-platform fallback: the toolbar always
+    /// selects one concrete platform and one of its commands.
+    pub fn commands_for(&self, platform: &str) -> Vec<String> {
         let mut commands = Vec::new();
         if let Some(platform) = self.platforms.get(platform) {
-            for command in &platform.commands {
-                if !commands.contains(&command.cmd) {
-                    commands.push(command.cmd.clone());
-                }
-            }
-            return commands;
-        }
-        for platform in self.platforms.values() {
-            if platform.transport != transport {
-                continue;
-            }
             for command in &platform.commands {
                 if !commands.contains(&command.cmd) {
                     commands.push(command.cmd.clone());
@@ -337,6 +328,31 @@ pub fn ensure_platforms(cfg: &mut Config) {
     }
 }
 
+/// Resolve the saved platform and command to a concrete selection.
+///
+/// There is no automatic mode: a config with no platform, or with a platform
+/// that no longer exists, falls back to Android when it is available and to the
+/// first configured platform otherwise. The saved command is preserved only
+/// when it still belongs to that platform.
+pub fn ensure_selection(cfg: &mut Config) {
+    let platform = if cfg.platforms.contains_key(&cfg.view.platform) {
+        cfg.view.platform.clone()
+    } else if cfg.platforms.contains_key("android") {
+        "android".to_owned()
+    } else {
+        cfg.platforms.keys().next().cloned().unwrap_or_default()
+    };
+    cfg.view.platform = platform.clone();
+    let Some(selected) = cfg.platforms.get(&platform) else {
+        return;
+    };
+    cfg.device.transport = selected.transport.clone();
+    let commands = cfg.commands_for(&platform);
+    if !commands.contains(&cfg.device.selected_cmd) {
+        cfg.device.selected_cmd = commands.first().cloned().unwrap_or_default();
+    }
+}
+
 fn parse_config(text: &str) -> Result<Config, toml::de::Error> {
     toml::from_str(text)
 }
@@ -347,6 +363,7 @@ pub fn load() -> Config {
     // Install the bundled command order first; legacy custom commands append to it.
     ensure_platforms(&mut cfg);
     ensure_builtin_commands(&mut cfg);
+    ensure_selection(&mut cfg);
     sanitize_view(&mut cfg.view);
     cfg
 }
@@ -680,13 +697,41 @@ mod platform_tests {
         assert_eq!(cfg.platforms["android"].commands.len(), 8);
         assert_eq!(cfg.platforms["harmonyos"].commands.len(), 5);
         assert!(!cfg.platforms.contains_key("kernel"));
-        crate::platform::Parser::compile(&cfg.platforms, "", "").unwrap();
         for (platform, command) in [
             ("android", "logcat -v threadtime"),
             ("harmonyos", "shell hilog -v time"),
         ] {
             crate::platform::Parser::compile(&cfg.platforms, platform, command).unwrap();
         }
+    }
+    #[test]
+    fn loading_resolves_empty_or_unknown_platforms_to_a_concrete_selection() {
+        let mut cfg: Config = toml::from_str("[view]\nplatform = \"server\"\n").unwrap();
+        ensure_platforms(&mut cfg);
+        ensure_selection(&mut cfg);
+        assert_eq!(cfg.view.platform, "android");
+        assert_eq!(cfg.device.transport, "adb");
+        assert_eq!(cfg.device.selected_cmd, "logcat -v threadtime");
+
+        cfg.view.platform = "harmonyos".into();
+        cfg.device.selected_cmd = "shell hilog".into();
+        ensure_selection(&mut cfg);
+        assert_eq!(cfg.view.platform, "harmonyos");
+        assert_eq!(cfg.device.transport, "hdc");
+        assert_eq!(cfg.device.selected_cmd, "shell hilog");
+
+        cfg.device.selected_cmd = "logcat -v threadtime".into();
+        ensure_selection(&mut cfg);
+        assert_eq!(cfg.view.platform, "harmonyos");
+        assert_eq!(cfg.device.selected_cmd, "shell hilog");
+
+        cfg.platforms.remove("android");
+        cfg.view.platform.clear();
+        cfg.device.selected_cmd.clear();
+        ensure_selection(&mut cfg);
+        assert_eq!(cfg.view.platform, "harmonyos");
+        assert_eq!(cfg.device.transport, "hdc");
+        assert_eq!(cfg.device.selected_cmd, "shell hilog");
     }
     #[test]
     fn fresh_defaults_keep_the_bundled_command_order() {

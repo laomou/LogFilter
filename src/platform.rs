@@ -32,21 +32,16 @@ pub struct CommandConfig {
 pub struct Parser {
     rules: Arc<[Rule]>,
     extra_bytes: u64,
-    /// Configuration errors from automatic mode. Those platforms or commands
-    /// are skipped so one bad entry cannot disable every other rule.
-    errors: Vec<String>,
 }
 struct Rule {
     regex: Regex,
     fields: Arc<[String]>,
     kernel: bool,
     hilog: bool,
-    auto: bool,
 }
 impl Parser {
-    /// Empty platform retains automatic detection across every configured command.
-    /// An explicit platform compiles only the selected command, in array order.
-    /// A hint never overrides configured priority.
+    /// Compile the selected platform and command only, in pattern array order.
+    /// A format hint never overrides that priority.
     pub fn compile(
         platforms: &BTreeMap<String, PlatformConfig>,
         selected_platform: &str,
@@ -60,76 +55,25 @@ impl Parser {
             .and_then(|command| command.patterns.first())
             .cloned()
             .unwrap_or_default();
+        let platform = platforms
+            .get(selected_platform)
+            .ok_or_else(|| format!("Unknown log platform: {selected_platform}"))?;
+        let command = platform.command(selected_command).ok_or_else(|| {
+            format!("Unknown command {selected_command:?} for log platform {selected_platform}")
+        })?;
         let mut rules = Vec::new();
         let mut extra_bytes = 0;
-        let mut errors = Vec::new();
-        if selected_platform.is_empty() {
-            // Specific HiLog before the broader Android threadtime pattern.
-            let names: Vec<&str> = ["harmonyos", "android"]
-                .into_iter()
-                .filter(|name| platforms.contains_key(*name))
-                .chain(
-                    platforms
-                        .keys()
-                        .map(String::as_str)
-                        .filter(|name| !["harmonyos", "android"].contains(name)),
-                )
-                .collect();
-            for name in names {
-                let platform = &platforms[name];
-                if platform.commands.is_empty() {
-                    errors.push(format!("[platform.{name}]: commands must not be empty"));
-                    continue;
-                }
-                for command in &platform.commands {
-                    // compile_command appends one rule per pattern. Restore the
-                    // checkpoints on failure so a malformed later pattern does
-                    // not leave half a command's rules in automatic mode.
-                    let rule_start = rules.len();
-                    let extra_start = extra_bytes;
-                    if let Err(error) = compile_command(
-                        name,
-                        command,
-                        true,
-                        &builtin_kernel,
-                        &mut rules,
-                        &mut extra_bytes,
-                    ) {
-                        rules.truncate(rule_start);
-                        extra_bytes = extra_start;
-                        errors.push(error);
-                    }
-                }
-            }
-            if rules.is_empty() && !errors.is_empty() {
-                return Err(errors.join("\n"));
-            }
-        } else {
-            let platform = platforms
-                .get(selected_platform)
-                .ok_or_else(|| format!("Unknown log platform: {selected_platform}"))?;
-            let command = platform.command(selected_command).ok_or_else(|| {
-                format!("Unknown command {selected_command:?} for log platform {selected_platform}")
-            })?;
-            compile_command(
-                selected_platform,
-                command,
-                false,
-                &builtin_kernel,
-                &mut rules,
-                &mut extra_bytes,
-            )?;
-        }
+        compile_command(
+            selected_platform,
+            command,
+            &builtin_kernel,
+            &mut rules,
+            &mut extra_bytes,
+        )?;
         Ok(Self {
             rules: rules.into(),
             extra_bytes,
-            errors,
         })
-    }
-    /// Configuration errors skipped while compiling automatic mode. Explicit
-    /// platform/command selection reports errors through the Err return.
-    pub fn errors(&self) -> &[String] {
-        &self.errors
     }
     pub fn extra_bytes(&self) -> u64 {
         self.extra_bytes
@@ -168,13 +112,6 @@ impl Parser {
                 }
             });
             let mut tag = get("tag");
-            if rule.hilog && rule.auto {
-                if let (Some(domain), Some(tag_match)) = (c.name("domain"), c.name("tag")) {
-                    if domain.start() <= tag_match.start() {
-                        tag.0 = domain.start() as u32;
-                    }
-                }
-            }
             let trimmed = line[tag.0 as usize..tag.1 as usize].trim();
             if !trimmed.is_empty() {
                 tag = (
@@ -241,7 +178,6 @@ impl Parser {
 fn compile_command(
     name: &str,
     command: &CommandConfig,
-    auto: bool,
     builtin_kernel: &str,
     rules: &mut Vec<Rule>,
     extra_bytes: &mut u64,
@@ -287,13 +223,12 @@ fn compile_command(
         if !fields.is_empty() {
             *extra_bytes = (*extra_bytes).max(64 + fields.len() as u64 * 8);
         }
-        let hilog = auto && regex.capture_names().flatten().any(|name| name == "domain");
+        let hilog = regex.capture_names().flatten().any(|name| name == "domain");
         rules.push(Rule {
             regex,
             fields,
             kernel: pattern == builtin_kernel,
             hilog,
-            auto,
         });
     }
     Ok(())
@@ -502,52 +437,65 @@ mod tests {
         }
     }
     #[test]
-    fn automatic_mode_skips_broken_platforms_and_keeps_valid_rules() {
-        let config = BTreeMap::from([
-            (
-                "android".to_owned(),
-                platform(vec![command(
-                    "good-log",
-                    &["message"],
-                    &[r"^(?P<message>.*)$"],
-                )]),
-            ),
-            (
-                "broken".to_owned(),
-                platform(vec![command("bad-log", &["message"], &["("])]),
-            ),
-            ("empty".to_owned(), platform(vec![])),
-        ]);
-        let parser = Parser::compile(&config, "", "").unwrap();
-        assert!(parser
-            .errors()
-            .iter()
-            .any(|error| error.contains("[platform.broken")));
-        assert!(parser
-            .errors()
-            .iter()
-            .any(|error| error.contains("[platform.empty")));
-        let entry = parser.parse("still parsed".into(), LogFormat::Unknown).0;
+    fn platform_selection_requires_an_existing_platform_and_command() {
+        let config = BTreeMap::from([(
+            "android".to_owned(),
+            platform(vec![command(
+                "good-log",
+                &["message"],
+                &[r"^(?P<message>.*)$"],
+            )]),
+        )]);
+        assert_eq!(
+            Parser::compile(&config, "", "").err().unwrap(),
+            "Unknown log platform: "
+        );
+        assert!(Parser::compile(&config, "android", "absent").is_err());
+        let entry = Parser::compile(&config, "android", "good-log")
+            .unwrap()
+            .parse("still parsed".into(), LogFormat::Unknown)
+            .0;
         assert_eq!(entry.message(), "still parsed");
-        assert!(Parser::compile(&config, "broken", "bad-log").is_err());
     }
 
     #[test]
     fn platform_defaults_preserve_existing_parsed_fields() {
-        let parser = Parser::compile(&crate::parser::default_platforms(), "", "").unwrap();
-        for text in [
-            "01-01 12:34:56.789  1234  5678 I ActivityManager: Start proc",
-            "01-01 12:34:56.789  1234  5678 E A06666/MyTag: hello",
-            "I/MyTag( 1234): hello",
-            "01-01 12:34:56.789 I/MyTag( 1234): hello",
-            "[ 01-01 12:34:56.789  1234: 5678 I/MyTag ]",
-            "1735689600.123  1234  5678 W MyTag: hello",
-            "<3>[ 12.345] failure",
-            "[ 12.345] Kernel panic - fatal",
-            "<6>hello",
-            "plain text",
-            "",
+        let platforms = crate::parser::default_platforms();
+        for (selected_platform, selected_command, text) in [
+            (
+                "android",
+                "logcat -v threadtime",
+                "01-01 12:34:56.789  1234  5678 I ActivityManager: Start proc",
+            ),
+            (
+                "harmonyos",
+                "shell hilog",
+                "01-01 12:34:56.789  1234  5678 E A06666/MyTag: hello",
+            ),
+            ("android", "logcat -v brief", "I/MyTag( 1234): hello"),
+            (
+                "android",
+                "logcat -v time",
+                "01-01 12:34:56.789 I/MyTag( 1234): hello",
+            ),
+            (
+                "android",
+                "logcat -v long",
+                "[ 01-01 12:34:56.789  1234: 5678 I/MyTag ]",
+            ),
+            (
+                "android",
+                "logcat -v epoch",
+                "1735689600.123  1234  5678 W MyTag: hello",
+            ),
+            ("android", "shell cat /proc/kmsg", "<3>[ 12.345] failure"),
+            (
+                "android",
+                "shell cat /proc/kmsg",
+                "[ 12.345] Kernel panic - fatal",
+            ),
         ] {
+            let parser = Parser::compile(&platforms, selected_platform, selected_command).unwrap();
             let old = crate::parser::parse_line(text.into()).0;
             let new = parser.parse(text.into(), LogFormat::Unknown).0;
             assert_eq!(
@@ -557,7 +505,6 @@ mod tests {
                     new.pid(),
                     new.tid(),
                     new.uid(),
-                    new.tag(),
                     new.message(),
                     new.level
                 ),
@@ -567,12 +514,19 @@ mod tests {
                     old.pid(),
                     old.tid(),
                     old.uid(),
-                    old.tag(),
                     old.message(),
                     old.level
                 ),
                 "{text}"
             );
+            // HiLog exposes the domain as its own column, so the tag is split out.
+            // Recombine it to compare against the legacy parser's combined tag.
+            let tag = if new.field("domain").is_empty() {
+                new.tag().to_owned()
+            } else {
+                format!("{}/{}", new.field("domain"), new.tag())
+            };
+            assert_eq!(tag, old.tag(), "{text}");
         }
     }
     #[test]
@@ -599,7 +553,7 @@ mod tests {
                 ..PlatformConfig::default()
             },
         )]);
-        let entry = Parser::compile(&config, "", "")
+        let entry = Parser::compile(&config, "harmonyos", "hilog")
             .unwrap()
             .parse("prefix domain".into(), LogFormat::Unknown)
             .0;
