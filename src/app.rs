@@ -412,7 +412,12 @@ impl App {
         cfg.device.selected_cmd = selected_cmd.clone();
         let compiled =
             crate::platform::Parser::compile(&cfg.platforms, &cfg.view.platform, &selected_cmd);
-        let platform_error = compiled.as_ref().err().cloned().or_else(|| {
+        let compile_error = compiled.as_ref().err().cloned();
+        let skipped_rules = compiled
+            .as_ref()
+            .ok()
+            .and_then(|parser| (!parser.errors().is_empty()).then(|| parser.errors().join("\n")));
+        let platform_error = compile_error.or(skipped_rules).or_else(|| {
             (!cfg.transports.contains_key(&transport)).then(|| missing_transport_error(&transport))
         });
         let ui = UiState::from_config(&cfg);
@@ -1275,6 +1280,7 @@ impl App {
         }
         let parser = crate::platform::Parser::compile(&self.cfg.platforms, &platform, &command)
             .map_err(|e| anyhow!(e))?;
+        let skipped_rules = (!parser.errors().is_empty()).then(|| parser.errors().join("\n"));
         let path = self.model.read_recover().file_path.clone();
         self.capture.reparse(&self.model, parser)?;
         // A failed reopen must not later publish pages parsed with the old rules.
@@ -1285,10 +1291,11 @@ impl App {
         self.cfg.device.selected_cmd = command.clone();
         self.transport = transport;
         self.selected_cmd = command;
-        self.platform_error = self
-            .transport_config()
-            .is_none()
-            .then(|| missing_transport_error(&self.transport));
+        self.platform_error = skipped_rules.or_else(|| {
+            self.transport_config()
+                .is_none()
+                .then(|| missing_transport_error(&self.transport))
+        });
         self.hidden_fields.clear();
         self.reset_row_view();
         self.reset_column_filters();
@@ -1372,11 +1379,21 @@ impl App {
         .position(|k| *k == key)
     }
     fn column_title(&self, key: &str) -> String {
-        // Only viewer-owned columns have translated labels. Log-field titles
-        // are their configured names, including in automatic format mode.
+        // Automatic mode presents the historical column layout, so its standard
+        // fields keep their translated labels. An explicit platform shows the
+        // configured field names verbatim, including custom fields.
+        let automatic = self.cfg.view.platform.is_empty();
         match key {
             "line" => tr!("col_line"),
             "bookmark" => tr!("col_mark"),
+            "date" if automatic => tr!("col_date"),
+            "time" if automatic => tr!("col_time"),
+            "level" if automatic => tr!("col_lv"),
+            "pid" if automatic => tr!("col_pid"),
+            "tid" if automatic => tr!("col_thread"),
+            "uid" if automatic => tr!("col_uid"),
+            "tag" if automatic => tr!("col_tag"),
+            "message" if automatic => tr!("col_message"),
             _ => key.to_owned(),
         }
     }
@@ -5165,9 +5182,26 @@ mod ui_tests {
     }
 
     #[test]
-    fn platform_column_titles_use_field_names_in_every_mode() {
+    fn platform_column_titles_follow_automatic_and_explicit_modes() {
         let mut app = App::new_for_test(&egui::Context::default());
-        for selected in ["", "android", "harmonyos"] {
+        app.cfg.view.platform.clear();
+        for (key, title) in [
+            ("date", tr!("col_date")),
+            ("time", tr!("col_time")),
+            ("level", tr!("col_lv")),
+            ("pid", tr!("col_pid")),
+            ("tid", tr!("col_thread")),
+            ("uid", tr!("col_uid")),
+            ("tag", tr!("col_tag")),
+            ("message", tr!("col_message")),
+        ] {
+            assert_eq!(app.column_title(key), title);
+        }
+        assert_eq!(app.column_title("host"), "host");
+        assert_eq!(app.column_title("line"), tr!("col_line"));
+        assert_eq!(app.column_title("bookmark"), tr!("col_mark"));
+
+        for selected in ["android", "harmonyos"] {
             app.cfg.view.platform = selected.into();
             for key in [
                 "date", "time", "level", "pid", "tid", "uid", "tag", "message", "host",

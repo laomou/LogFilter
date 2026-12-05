@@ -225,8 +225,8 @@ patterns = [
 - 切换平台或命令会重新读取本地文件或重新播放录制预览，重置行选择、书签和列值过滤；
   不会重启设备采集，也不会修改录制文件。分页和录制导出保留本次解析规则快照。
 - 正则或列配置错误会在工具栏显示具体平台和原因，不会静默删除配置中的规则。
-- 加载时会迁移旧版顶层 `[android]`、`[harmonyos]` 和自定义平台表，以及
-  `device.adb_commands`/`device.hdc_commands` 与 `adb_path`/`hdc_path`，保存时改写为新结构。
+- 旧版顶层平台表不再迁移，请改用 `[platform.NAME]`。`device.adb_commands`/
+  `device.hdc_commands` 与 `adb_path`/`hdc_path` 仍会在加载时迁移，保存时改写为新结构。
   缺失的内置项会自动补齐，不覆盖已编辑的命令或正则。
 
 ## 开发

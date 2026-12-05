@@ -32,6 +32,9 @@ pub struct CommandConfig {
 pub struct Parser {
     rules: Arc<[Rule]>,
     extra_bytes: u64,
+    /// Configuration errors from automatic mode. Those platforms or commands
+    /// are skipped so one bad entry cannot disable every other rule.
+    errors: Vec<String>,
 }
 struct Rule {
     regex: Regex,
@@ -59,6 +62,7 @@ impl Parser {
             .unwrap_or_default();
         let mut rules = Vec::new();
         let mut extra_bytes = 0;
+        let mut errors = Vec::new();
         if selected_platform.is_empty() {
             // Specific HiLog before the broader Android threadtime pattern.
             let names: Vec<&str> = ["harmonyos", "android"]
@@ -74,18 +78,31 @@ impl Parser {
             for name in names {
                 let platform = &platforms[name];
                 if platform.commands.is_empty() {
-                    return Err(format!("[platform.{name}]: commands must not be empty"));
+                    errors.push(format!("[platform.{name}]: commands must not be empty"));
+                    continue;
                 }
                 for command in &platform.commands {
-                    compile_command(
+                    // compile_command appends one rule per pattern. Restore the
+                    // checkpoints on failure so a malformed later pattern does
+                    // not leave half a command's rules in automatic mode.
+                    let rule_start = rules.len();
+                    let extra_start = extra_bytes;
+                    if let Err(error) = compile_command(
                         name,
                         command,
                         true,
                         &builtin_kernel,
                         &mut rules,
                         &mut extra_bytes,
-                    )?;
+                    ) {
+                        rules.truncate(rule_start);
+                        extra_bytes = extra_start;
+                        errors.push(error);
+                    }
                 }
+            }
+            if rules.is_empty() && !errors.is_empty() {
+                return Err(errors.join("\n"));
             }
         } else {
             let platform = platforms
@@ -106,7 +123,13 @@ impl Parser {
         Ok(Self {
             rules: rules.into(),
             extra_bytes,
+            errors,
         })
+    }
+    /// Configuration errors skipped while compiling automatic mode. Explicit
+    /// platform/command selection reports errors through the Err return.
+    pub fn errors(&self) -> &[String] {
+        &self.errors
     }
     pub fn extra_bytes(&self) -> u64 {
         self.extra_bytes
@@ -436,6 +459,7 @@ mod tests {
             .parse("ERROR text".into(), LogFormat::Unknown)
             .0;
         assert_eq!(entry.field("lv"), "ERROR");
+        assert_eq!(entry.field("level"), "ERROR");
         assert_eq!(entry.field("msg"), "text");
         assert_eq!(entry.level, LevelMask::E);
         let config = BTreeMap::from([(
@@ -477,6 +501,37 @@ mod tests {
             assert!(Parser::compile(&config, "broken", "broken-log").is_err());
         }
     }
+    #[test]
+    fn automatic_mode_skips_broken_platforms_and_keeps_valid_rules() {
+        let config = BTreeMap::from([
+            (
+                "android".to_owned(),
+                platform(vec![command(
+                    "good-log",
+                    &["message"],
+                    &[r"^(?P<message>.*)$"],
+                )]),
+            ),
+            (
+                "broken".to_owned(),
+                platform(vec![command("bad-log", &["message"], &["("])]),
+            ),
+            ("empty".to_owned(), platform(vec![])),
+        ]);
+        let parser = Parser::compile(&config, "", "").unwrap();
+        assert!(parser
+            .errors()
+            .iter()
+            .any(|error| error.contains("[platform.broken")));
+        assert!(parser
+            .errors()
+            .iter()
+            .any(|error| error.contains("[platform.empty")));
+        let entry = parser.parse("still parsed".into(), LogFormat::Unknown).0;
+        assert_eq!(entry.message(), "still parsed");
+        assert!(Parser::compile(&config, "broken", "bad-log").is_err());
+    }
+
     #[test]
     fn platform_defaults_preserve_existing_parsed_fields() {
         let parser = Parser::compile(&crate::parser::default_platforms(), "", "").unwrap();

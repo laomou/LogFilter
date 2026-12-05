@@ -269,10 +269,10 @@ patterns = [
   restart device capture or modify the recording. Paged and recording exports retain
   their parsing-rule snapshot. Invalid rules or columns are reported in the toolbar
   and kept in the configuration rather than silently discarded.
-- Older top-level `[android]`, `[harmonyos]`, and custom platform tables, plus
-  `device.adb_commands`/`device.hdc_commands` and `adb_path`/`hdc_path`, are migrated on load
-  and rewritten in the new shape on save. Missing built-ins are added without
-  overwriting edited commands or patterns.
+- Older top-level platform tables are no longer migrated; move them under
+  `[platform.NAME]`. Legacy `device.adb_commands`/`device.hdc_commands` and
+  `adb_path`/`hdc_path` are still migrated on load and rewritten in the new shape.
+  Missing built-ins are added without overwriting edited commands or patterns.
 
 ## Development
 
