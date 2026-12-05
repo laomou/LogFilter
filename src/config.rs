@@ -14,6 +14,8 @@ pub struct Config {
     pub device: DeviceConfig,
     pub recent: RecentConfig,
     pub recording: RecordingConfig,
+    #[serde(flatten)]
+    pub platforms: std::collections::BTreeMap<String, crate::platform::PlatformConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +68,8 @@ impl Default for WindowConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViewConfig {
+    /// Empty means automatic format detection.
+    pub platform: String,
     pub font_size: f32,
     pub columns: [f32; 10],
     /// Per-column visibility, same order as `columns`:
@@ -86,6 +90,7 @@ pub struct ViewConfig {
 impl Default for ViewConfig {
     fn default() -> Self {
         Self {
+            platform: String::new(),
             font_size: 13.0,
             columns: [50.0, 50.0, 100.0, 20.0, 50.0, 50.0, 50.0, 100.0, 0.0, 600.0],
             // line, date, time, level, pid, thread, uid, tag, bookmark, message —
@@ -256,9 +261,16 @@ pub fn fonts_dir() -> Option<PathBuf> {
     Some(config_dir()?.join("fonts"))
 }
 
+pub fn ensure_platforms(cfg: &mut Config) {
+    for (name, platform) in crate::parser::default_platforms() {
+        cfg.platforms.entry(name).or_insert(platform);
+    }
+}
+
 pub fn load() -> Config {
     let mut cfg = load_raw();
     ensure_builtin_commands(&mut cfg);
+    ensure_platforms(&mut cfg);
     sanitize_view(&mut cfg.view);
     cfg
 }
@@ -436,6 +448,23 @@ fn recover_config(text: &str) -> Config {
     section!("device", device);
     section!("recent", recent);
     section!("recording", recording);
+    for (name, value) in &table {
+        if ![
+            "window",
+            "view",
+            "filters",
+            "colors",
+            "device",
+            "recent",
+            "recording",
+        ]
+        .contains(&name.as_str())
+        {
+            if let Ok(platform) = value.clone().try_into() {
+                cfg.platforms.insert(name.clone(), platform);
+            }
+        }
+    }
     cfg
 }
 
@@ -545,6 +574,73 @@ fn write_config(path: &std::path::Path, cfg: &Config) -> Result<()> {
     output.write_all(text.as_bytes())?;
     output.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod platform_tests {
+    use super::*;
+    #[test]
+    fn bundled_defaults_are_directly_usable_as_user_configuration() {
+        let cfg: Config = toml::from_str(include_str!("../config.default.toml")).unwrap();
+        assert_eq!(cfg.platforms, crate::parser::default_platforms());
+        assert_eq!(cfg.platforms["android"].patterns.len(), 5);
+        assert_eq!(cfg.platforms["harmonyos"].patterns.len(), 1);
+        assert_eq!(cfg.platforms["kernel"].patterns.len(), 1);
+        for selected in ["", "android", "harmonyos", "kernel"] {
+            crate::platform::Parser::compile(&cfg.platforms, selected).unwrap();
+        }
+    }
+    #[test]
+    fn platform_config_roundtrips_top_level_tables_and_single_line_patterns() {
+        let text = r#"
+[view]
+platform = "server"
+[server]
+columns = ["host", "level", "message"]
+patterns = ['^(?P<host>\S+) (?P<level>\w+) (?P<message>.*)$']
+"#;
+        let mut cfg: Config = toml::from_str(text).unwrap();
+        let custom = cfg.platforms["server"].clone();
+        ensure_platforms(&mut cfg);
+        assert_eq!(cfg.platforms["server"], custom);
+        assert!(cfg.platforms.contains_key("android"));
+        let encoded = toml::to_string_pretty(&cfg).unwrap();
+        assert!(encoded.contains("[server]"));
+        assert!(!encoded.contains("[platforms"));
+        let restored: Config = toml::from_str(&encoded).unwrap();
+        assert_eq!(restored.platforms, cfg.platforms);
+        assert_eq!(restored.view.platform, "server");
+        crate::platform::Parser::compile(&restored.platforms, "server").unwrap();
+        for platform in restored.platforms.values() {
+            assert!(platform
+                .patterns
+                .iter()
+                .all(|pattern| !pattern.contains('\n')));
+        }
+    }
+    #[test]
+    fn platform_defaults_do_not_overwrite_edits_and_recovery_preserves_custom_rules() {
+        let text = r#"
+[window]
+width = "invalid"
+[android]
+columns = ["message"]
+patterns = ['^(?P<message>.*)$']
+[server]
+columns = ["host"]
+patterns = ['(']
+"#;
+        let mut cfg = recover_config(text);
+        ensure_platforms(&mut cfg);
+        assert_eq!(cfg.platforms["android"].columns, ["message"]);
+        assert_eq!(cfg.platforms["server"].patterns, ["("]);
+        assert!(crate::platform::Parser::compile(&cfg.platforms, "server").is_err());
+        let saved = toml::to_string_pretty(&cfg).unwrap();
+        assert_eq!(
+            toml::from_str::<Config>(&saved).unwrap().platforms,
+            cfg.platforms
+        );
+    }
 }
 
 pub fn parse_color(s: &str) -> egui::Color32 {

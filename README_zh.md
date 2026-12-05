@@ -183,6 +183,49 @@ hdc 遇到协议错误（目标不匹配、设备掉线）时，会在 **stdout*
 
 自定义字体可以放入配置目录下的 `fonts` 子目录。应用在启动时加载 `.ttf`、`.otf`、`.ttc` 和 `.otc` 文件，并在 格式 > 字体 菜单中列出。
 
+### 平台列与正则
+
+完整默认规则见仓库根目录的 [config.default.toml](config.default.toml)，它也是程序内置默认规则的来源。
+首次使用可将它复制到上述配置目录并命名为 `config.toml`；已有配置只合并或编辑平台段，勿覆盖其他设置。
+
+直接在同一个 `config.toml` 中按平台定义 `columns` 和 `patterns`，一行一条正则。
+首次运行后正常退出，配置中会保存完整的 Android、HarmonyOS 和 kernel 默认规则；
+已有配置自动补齐缺少的平台，不覆盖已编辑的平台规则。**退出程序后编辑，重启生效**，
+避免运行中的自动保存覆盖外部修改。以下是缩减示例（编辑已有段，不要重复声明同名段）：
+
+```toml
+[android]
+columns = ["date", "time", "pid", "tid", "level", "tag", "message"]
+patterns = [
+    '^(?P<date>\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2}:\d{2}\.\d+)\s+(?P<pid>\d+)\s+(?P<tid>\d+)\s+(?P<level>[VDIWEFA])\s+(?P<tag>[^:]+):\s?(?P<message>.*)$',
+    '^(?P<level>[VDIWEFA])/(?P<tag>[^()]+)\(\s*(?P<pid>\d+)\s*\):\s?(?P<message>.*)$',
+]
+
+[harmonyos]
+columns = ["date", "time", "pid", "tid", "level", "domain", "tag", "message"]
+patterns = [
+    '^(?P<date>\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2}:\d{2}\.\d+)\s+(?P<pid>\d+)\s+(?P<tid>\d+)\s+(?P<level>[VDIWEFA])\s+(?P<domain>[^/\s]+)/(?P<tag>[^:]+):\s?(?P<message>.*)$',
+]
+
+[server]
+columns = ["host", "level", "message"]
+patterns = [
+    '^(?P<host>\S+) (?P<level>\w+) (?P<message>.*)$',
+]
+```
+
+- `columns` 是列名及显示顺序，`(?P<host>...)` 的捕获结果填入 `host` 列；未捕获的列留空。
+- `patterns` 按数组顺序匹配，第一条成功即停止；都不匹配时保留整行原文作为消息。
+- 列名使用英文字母、数字和下划线，不能以数字开头，不能重复；`line`、`bookmark` 留给查看器。
+- 工具栏中选择平台后应用其列和规则；这与 adb/hdc 设备连接方式无关，不会新增设备连接器。
+- “自动格式”保留原有列布局，依次尝试 HarmonyOS、Android、按名称排序的自定义平台、kernel。
+  要查看 `host` 等自定义列，请显式选择对应平台。
+- `level` 识别 `V/D/I/W/E/F/A`、`INFO/WARN/ERROR` 等常见名称；`message` 用于查找和排除，
+  `pid/tid/tag` 沿用现有列过滤。其他自定义列支持显示与复制，暂不增加通用字段过滤器。
+- 切换平台会重新读取本地文件或重新播放录制预览，重置行选择、书签和列值过滤；
+  不重启设备采集，不修改录制文件。分页和录制导出固定本次解析规则快照。
+- 正则或列配置错误会在工具栏显示具体平台和原因，不会静默删除配置中的规则。
+
 ## 开发
 
 运行测试套件：

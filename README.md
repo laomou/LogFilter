@@ -208,6 +208,60 @@ Configuration is stored using the platform config directory:
 
 Custom fonts can be dropped into the `fonts` subdirectory under the same config directory. The app loads `.ttf`, `.otf`, `.ttc`, and `.otc` files at startup and exposes them in the Format > Font menu.
 
+### Platform columns and patterns
+
+The complete defaults are in [config.default.toml](config.default.toml) at the repository root;
+the application embeds this file as its default rule source. For a new setup, copy it
+to the config directory above as `config.toml`. For an existing setup, merge or edit
+only the platform sections rather than replacing your other settings.
+
+Define each platform directly in the same `config.toml`, using only `columns` and
+`patterns`, one regex per line. Run and exit once to save the full Android,
+HarmonyOS and kernel defaults. Missing built-in platforms are added to older
+configs without overwriting edited rules. **Exit before editing, then restart**;
+there is no live reload, and autosave may overwrite external edits while running.
+This abbreviated example replaces existing sections; do not declare a section twice:
+
+```toml
+[android]
+columns = ["date", "time", "pid", "tid", "level", "tag", "message"]
+patterns = [
+    '^(?P<date>\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2}:\d{2}\.\d+)\s+(?P<pid>\d+)\s+(?P<tid>\d+)\s+(?P<level>[VDIWEFA])\s+(?P<tag>[^:]+):\s?(?P<message>.*)$',
+    '^(?P<level>[VDIWEFA])/(?P<tag>[^()]+)\(\s*(?P<pid>\d+)\s*\):\s?(?P<message>.*)$',
+]
+
+[harmonyos]
+columns = ["date", "time", "pid", "tid", "level", "domain", "tag", "message"]
+patterns = [
+    '^(?P<date>\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2}:\d{2}\.\d+)\s+(?P<pid>\d+)\s+(?P<tid>\d+)\s+(?P<level>[VDIWEFA])\s+(?P<domain>[^/\s]+)/(?P<tag>[^:]+):\s?(?P<message>.*)$',
+]
+
+[server]
+columns = ["host", "level", "message"]
+patterns = [
+    '^(?P<host>\S+) (?P<level>\w+) (?P<message>.*)$',
+]
+```
+
+- `columns` specifies names and display order. Named captures such as `(?P<host>...)`
+  populate the corresponding column; missing captures stay blank.
+- Patterns run in array order; the first match wins. Unmatched lines remain intact
+  as the message. Column names use ASCII letters, digits and underscores, cannot
+  start with a digit, and must be unique. `line` and `bookmark` are viewer-reserved.
+- Select a platform in the toolbar to use its columns and rules. This selection is
+  independent of adb/hdc and does not add a new device connector.
+- Auto format retains the original column layout and tries HarmonyOS, Android,
+  custom platforms in name order, then kernel. Select a platform explicitly to
+  display custom columns such as `host`.
+- `level` recognizes common abbreviations and names such as `I/INFO`, `W/WARN`,
+  and `E/ERROR`. Find/Remove use `message`; existing PID/TID/tag filters remain.
+  Other custom fields support display and copy, not generic field filters.
+- Switching platforms reloads the local file or replays the recording preview,
+  resetting row selection, bookmarks and column-value filters. It does not restart
+  device capture or modify the recording. Paged and recording exports retain
+  their parsing-rule snapshot. Invalid rules or columns are reported in the
+  toolbar and kept in the configuration rather than silently discarded.
+
 ## Development
 
 Run the test suite:

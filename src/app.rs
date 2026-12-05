@@ -59,6 +59,9 @@ pub struct App {
     pub cfg: Config,
     pub model: LogView,
     pub status: String,
+    platform_error: Option<String>,
+    hidden_fields: HashSet<String>,
+    field_widths: std::collections::HashMap<String, f32>,
     pub ui: UiState,
 
     pub selected_rows: HashSet<usize>,
@@ -252,6 +255,7 @@ pub struct PickerState {
 impl UiState {
     /// Number of currently-visible table columns. Used to forbid hiding the last
     /// one, which would leave an empty, unusable table.
+    #[cfg(test)]
     fn visible_column_count(&self) -> usize {
         [
             self.col_bookmark,
@@ -374,7 +378,7 @@ impl App {
     /// Takes an `egui::Context` (not the eframe `CreationContext`) and an
     /// already-loaded `Config` so tests can inject a default config without
     /// touching the user's real config file or spawning a device probe.
-    fn from_ctx(ctx: &egui::Context, cfg: Config, initial_file: Option<PathBuf>) -> Self {
+    fn from_ctx(ctx: &egui::Context, mut cfg: Config, initial_file: Option<PathBuf>) -> Self {
         apply_theme(ctx, &cfg.view.theme);
         tune_table_visuals(ctx);
         init_i18n();
@@ -388,6 +392,9 @@ impl App {
         // shortcuts to change the table font size, so disable egui's handler and
         // implement our own in `update()`.
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        config::ensure_platforms(&mut cfg);
+        let compiled = crate::platform::Parser::compile(&cfg.platforms, &cfg.view.platform);
+        let platform_error = compiled.as_ref().err().cloned();
         let ui = UiState::from_config(&cfg);
         // Local-file loaders use this throttled channel. Device output is written
         // directly to disk and has a separate, single-slot preview channel.
@@ -435,7 +442,13 @@ impl App {
         let model = LogView::new(ui.to_filter_spec(), log_budget, line_rx, move || {
             notify.request_repaint()
         });
+        if let Ok(parser) = compiled {
+            model.set_parser(parser);
+        }
         let mut app = Self {
+            platform_error,
+            hidden_fields: HashSet::new(),
+            field_widths: std::collections::HashMap::new(),
             cfg,
             model,
             status: String::new(),
@@ -553,7 +566,13 @@ impl App {
         // background load — avoids TOCTOU (open-to-use race) and eliminates the
         // duplicate open in the reader thread.
         let file = std::fs::File::open(path)?;
-        if allow_paged && paged_file::should_page(path, self.log_budget)? {
+        if allow_paged
+            && paged_file::should_page_with_fields(
+                path,
+                self.log_budget,
+                self.model.parser().extra_bytes(),
+            )?
+        {
             if self.encoding_choice() != EncodingChoice::Utf8 {
                 return Err(anyhow!(tr!("paged_utf8_only")));
             }
@@ -665,10 +684,11 @@ impl App {
 
     fn open_paged_file(&mut self, path: &Path) -> Result<()> {
         let ctx = self.ctx.clone();
-        let document = PagedDocument::open(
+        let document = PagedDocument::open_with_parser(
             path,
             self.paged_file_budget,
             paged_file::Notify::new(move || ctx.request_repaint()),
+            self.model.parser(),
         )?;
         self.stop_session();
         self.retire_recording();
@@ -1204,40 +1224,123 @@ impl App {
         self.cached_picker_col = None;
     }
 
+    fn select_platform(&mut self, selected: String) -> Result<()> {
+        let parser = crate::platform::Parser::compile(&self.cfg.platforms, &selected)
+            .map_err(|e| anyhow!(e))?;
+        let path = self.model.read_recover().file_path.clone();
+        self.capture.reparse(&self.model, parser)?;
+        // A failed reopen must not later publish pages parsed with the old rules.
+        self.paged = None;
+        self.cfg.view.platform = selected;
+        self.platform_error = None;
+        self.hidden_fields.clear();
+        self.reset_row_view();
+        self.reset_column_filters();
+        if let Some(path) = path {
+            self.open_file(&path)?;
+        }
+        self.notify_filter();
+        Ok(())
+    }
+    fn column_keys(&self) -> Vec<String> {
+        if let Some(platform) = self.cfg.platforms.get(&self.cfg.view.platform) {
+            std::iter::once("line".to_owned())
+                .chain(std::iter::once("bookmark".to_owned()))
+                .chain(platform.columns.iter().cloned())
+                .collect()
+        } else {
+            [
+                "line", "date", "time", "level", "pid", "tid", "uid", "tag", "bookmark", "message",
+            ]
+            .map(str::to_owned)
+            .to_vec()
+        }
+    }
+    fn column_visible(&self, key: &str) -> bool {
+        if !self.cfg.view.platform.is_empty() && !["line", "bookmark"].contains(&key) {
+            return !self.hidden_fields.contains(key);
+        }
+        match key {
+            "line" => self.ui.col_line,
+            "date" => self.ui.col_date,
+            "time" => self.ui.col_time,
+            "level" => self.ui.col_loglv,
+            "pid" => self.ui.col_pid,
+            "tid" => self.ui.col_thread,
+            "uid" => self.ui.col_uid,
+            "tag" => self.ui.col_tag,
+            "bookmark" => self.ui.col_bookmark,
+            "message" => self.ui.col_message,
+            _ => !self.hidden_fields.contains(key),
+        }
+    }
+    fn set_column_visible(&mut self, key: &str, visible: bool) {
+        if !self.cfg.view.platform.is_empty() && !["line", "bookmark"].contains(&key) {
+            if visible {
+                self.hidden_fields.remove(key);
+            } else {
+                self.hidden_fields.insert(key.to_owned());
+            }
+            return;
+        }
+        match key {
+            "line" => self.ui.col_line = visible,
+            "date" => self.ui.col_date = visible,
+            "time" => self.ui.col_time = visible,
+            "level" => self.ui.col_loglv = visible,
+            "pid" => self.ui.col_pid = visible,
+            "tid" => self.ui.col_thread = visible,
+            "uid" => self.ui.col_uid = visible,
+            "tag" => self.ui.col_tag = visible,
+            "bookmark" => self.ui.col_bookmark = visible,
+            "message" => self.ui.col_message = visible,
+            _ => {}
+        }
+    }
+    fn column_slot(key: &str) -> Option<usize> {
+        [
+            "line", "date", "time", "level", "pid", "tid", "uid", "tag", "bookmark", "message",
+        ]
+        .iter()
+        .position(|k| *k == key)
+    }
+    fn column_title(&self, key: &str) -> String {
+        if !self.cfg.view.platform.is_empty() && !["line", "bookmark"].contains(&key) {
+            return key.to_owned();
+        }
+        match key {
+            "line" => tr!("col_line"),
+            "date" => tr!("col_date"),
+            "time" => tr!("col_time"),
+            "level" => tr!("col_lv"),
+            "pid" => tr!("col_pid"),
+            "tid" => tr!("col_thread"),
+            "uid" => tr!("col_uid"),
+            "tag" => tr!("col_tag"),
+            "bookmark" => tr!("col_mark"),
+            "message" => tr!("col_message"),
+            _ => key.to_owned(),
+        }
+    }
+    fn cell_text(&self, entry: &crate::model::LogEntry, key: &str) -> String {
+        match key {
+            "line" => entry.line_no.to_string(),
+            "level" if self.cfg.view.platform.is_empty() => entry.level.as_char().to_string(),
+            _ => entry.field(key).to_owned(),
+        }
+    }
+
     /// Tab-separated text of an entry's *visible* columns, in display order, so a
     /// copied row matches what the table shows. Notably this omits a hidden column
     /// (e.g. the UID column, off by default) instead of emitting an empty field —
     /// otherwise a normal log copies as `…tid\t\ttag…` with a phantom column.
     fn visible_row_text(&self, e: &crate::model::LogEntry) -> String {
-        let mut fields: Vec<String> = Vec::with_capacity(9);
-        if self.ui.col_line {
-            fields.push(e.line_no.to_string());
-        }
-        if self.ui.col_date {
-            fields.push(e.date().to_string());
-        }
-        if self.ui.col_time {
-            fields.push(e.time().to_string());
-        }
-        if self.ui.col_loglv {
-            fields.push(e.level.as_char().to_string());
-        }
-        if self.ui.col_pid {
-            fields.push(e.pid().to_string());
-        }
-        if self.ui.col_thread {
-            fields.push(e.tid().to_string());
-        }
-        if self.ui.col_uid {
-            fields.push(e.uid().to_string());
-        }
-        if self.ui.col_tag {
-            fields.push(e.tag().to_string());
-        }
-        if self.ui.col_message {
-            fields.push(e.message().to_string());
-        }
-        fields.join("\t")
+        self.column_keys()
+            .iter()
+            .filter(|name| self.column_visible(name) && *name != "bookmark")
+            .map(|name| self.cell_text(e, name))
+            .collect::<Vec<_>>()
+            .join("\t")
     }
 
     fn copy_selected_rows_text(&self) -> String {
@@ -2969,63 +3072,25 @@ impl App {
 
                 ui.menu_button(tr!("m_view"), |ui| {
                     ui.menu_button(tr!("columns"), |ui| {
-                        // Keep at least one column visible: when only one remains,
-                        // disable its checkbox so it can't be unchecked (hiding
-                        // every column leaves an empty, dead-looking table).
-                        let only_one = self.ui.visible_column_count() == 1;
-                        ui.add_enabled(
-                            !(only_one && self.ui.col_bookmark),
-                            egui::Checkbox::new(&mut self.ui.col_bookmark, tr!("col_mark")),
-                        )
-                        .on_hover_text(tr!("col_mark_hover"));
-                        ui.add_enabled(
-                            !(only_one && self.ui.col_line),
-                            egui::Checkbox::new(&mut self.ui.col_line, tr!("col_line")),
-                        );
-                        ui.add_enabled(
-                            !(only_one && self.ui.col_date),
-                            egui::Checkbox::new(&mut self.ui.col_date, tr!("col_date")),
-                        );
-                        ui.add_enabled(
-                            !(only_one && self.ui.col_time),
-                            egui::Checkbox::new(&mut self.ui.col_time, tr!("col_time")),
-                        );
-                        ui.add_enabled(
-                            !(only_one && self.ui.col_loglv),
-                            egui::Checkbox::new(&mut self.ui.col_loglv, tr!("col_lv")),
-                        );
-                        ui.add_enabled(
-                            !(only_one && self.ui.col_pid),
-                            egui::Checkbox::new(&mut self.ui.col_pid, tr!("col_pid")),
-                        );
-                        ui.add_enabled(
-                            !(only_one && self.ui.col_thread),
-                            egui::Checkbox::new(&mut self.ui.col_thread, tr!("col_thread")),
-                        );
-                        ui.add_enabled(
-                            !(only_one && self.ui.col_uid),
-                            egui::Checkbox::new(&mut self.ui.col_uid, tr!("col_uid")),
-                        );
-                        ui.add_enabled(
-                            !(only_one && self.ui.col_tag),
-                            egui::Checkbox::new(&mut self.ui.col_tag, tr!("col_tag")),
-                        );
-                        ui.add_enabled(
-                            !(only_one && self.ui.col_message),
-                            egui::Checkbox::new(&mut self.ui.col_message, tr!("col_msg")),
-                        );
+                        let keys = self.column_keys();
+                        let count = keys.iter().filter(|key| self.column_visible(key)).count();
+                        for key in &keys {
+                            let mut visible = self.column_visible(key);
+                            if ui
+                                .add_enabled(
+                                    !(count == 1 && visible),
+                                    egui::Checkbox::new(&mut visible, self.column_title(key)),
+                                )
+                                .changed()
+                            {
+                                self.set_column_visible(key, visible);
+                            }
+                        }
                         ui.separator();
                         if ui.button(tr!("show_all")).clicked() {
-                            self.ui.col_bookmark = true;
-                            self.ui.col_line = true;
-                            self.ui.col_date = true;
-                            self.ui.col_time = true;
-                            self.ui.col_loglv = true;
-                            self.ui.col_pid = true;
-                            self.ui.col_thread = true;
-                            self.ui.col_uid = true;
-                            self.ui.col_tag = true;
-                            self.ui.col_message = true;
+                            for key in &keys {
+                                self.set_column_visible(key, true);
+                            }
                             ui.close();
                         }
                     });
@@ -3162,6 +3227,27 @@ impl App {
 
             // Row 3: transport + adb/hdc toolbar + Goto + Auto-scroll
             ui.horizontal_wrapped(|ui| {
+                if let Some(error) = &self.platform_error {
+                    ui.colored_label(Color32::RED, error);
+                }
+                let mut selected = self.cfg.view.platform.clone();
+                egui::ComboBox::from_id_salt("log_platform")
+                    .selected_text(if selected.is_empty() {
+                        tr!("platform_auto")
+                    } else {
+                        selected.clone()
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut selected, String::new(), tr!("platform_auto"));
+                        for name in self.cfg.platforms.keys() {
+                            ui.selectable_value(&mut selected, name.clone(), name);
+                        }
+                    });
+                if selected != self.cfg.view.platform {
+                    if let Err(error) = self.select_platform(selected) {
+                        self.platform_error = Some(error.to_string());
+                    }
+                }
                 let running = self.capture.status().running;
                 // Transport picker: adb (Android) vs hdc (HarmonyOS). Switching
                 // changes the binary, the device-list command, and the -s/-t flag.
@@ -3576,30 +3662,19 @@ impl App {
             let highlight_tokens: &[String] = &self.cached_highlight_tokens;
             let find_tokens: &[String] = &self.cached_find_tokens;
 
-            let (cl, cd, ct, clv, cpi, cth, cui, cta, cmk, cms) = (
-                tr!("col_line"),
-                tr!("col_date"),
-                tr!("col_time"),
-                tr!("col_lv"),
-                tr!("col_pid"),
-                tr!("col_thread"),
-                tr!("col_uid"),
-                tr!("col_tag"),
-                tr!("col_mark"),
-                tr!("col_message"),
-            );
-            let cols_show: [(bool, &str, f32); 10] = [
-                (self.ui.col_line, &cl, self.cached_col_widths[0]),
-                (self.ui.col_date, &cd, self.cached_col_widths[1]),
-                (self.ui.col_time, &ct, self.cached_col_widths[2]),
-                (self.ui.col_loglv, &clv, self.cached_col_widths[3]),
-                (self.ui.col_pid, &cpi, self.cached_col_widths[4]),
-                (self.ui.col_thread, &cth, self.cached_col_widths[5]),
-                (self.ui.col_uid, &cui, self.cached_col_widths[6]),
-                (self.ui.col_tag, &cta, self.cached_col_widths[7]),
-                (self.ui.col_bookmark, &cmk, self.cached_col_widths[8]),
-                (self.ui.col_message, &cms, self.cached_col_widths[9]),
-            ];
+            let column_keys = self.column_keys();
+            let cols_show: Vec<(bool, String, f32)> = column_keys
+                .iter()
+                .map(|key| {
+                    (
+                        self.column_visible(key),
+                        self.column_title(key),
+                        Self::column_slot(key)
+                            .map(|i| self.cached_col_widths[i])
+                            .unwrap_or_else(|| *self.field_widths.get(key).unwrap_or(&120.0)),
+                    )
+                })
+                .collect();
             let last_visible = cols_show.iter().rposition(|(v, _, _)| *v);
             let table_available_height = ui.available_height();
             let mut table = TableBuilder::new(ui)
@@ -3655,38 +3730,12 @@ impl App {
             // 10-slot cached_col_widths array below (visible columns only).
             let mut new_col_widths: Option<Vec<f32>> = None;
 
-            // Column meta for header interactions
-            #[derive(Clone, Copy)]
-            enum ColKind {
-                Line,
-                Date,
-                Time,
-                Lv,
-                Pid,
-                Thread,
-                Uid,
-                Tag,
-                Bookmark,
-                Message,
-            }
-            let col_kinds: [ColKind; 10] = [
-                ColKind::Line,
-                ColKind::Date,
-                ColKind::Time,
-                ColKind::Lv,
-                ColKind::Pid,
-                ColKind::Thread,
-                ColKind::Uid,
-                ColKind::Tag,
-                ColKind::Bookmark,
-                ColKind::Message,
-            ];
-            let picker_of = |k: ColKind| -> Option<PickerCol> {
-                match k {
-                    ColKind::Lv => Some(PickerCol::Level),
-                    ColKind::Pid => Some(PickerCol::Pid),
-                    ColKind::Thread => Some(PickerCol::Tid),
-                    ColKind::Tag => Some(PickerCol::Tag),
+            let picker_of = |key: &str| -> Option<PickerCol> {
+                match key {
+                    "level" => Some(PickerCol::Level),
+                    "pid" => Some(PickerCol::Pid),
+                    "tid" => Some(PickerCol::Tid),
+                    "tag" => Some(PickerCol::Tag),
                     _ => None,
                 }
             };
@@ -3705,8 +3754,7 @@ impl App {
                         if !*visible {
                             continue;
                         }
-                        let kind = col_kinds[i];
-                        let pk = picker_of(kind);
+                        let pk = picker_of(&column_keys[i]);
                         // Dropdown marker: use ▼ (U+25BC) — a universally recognized
                         // "click for menu" symbol rendered from the Proportional
                         // font fallback chain (Monospace now mirrors Proportional).
@@ -3777,40 +3825,18 @@ impl App {
                                     .font(font.clone())
                                     .color(Color32::DARK_GRAY)
                             };
-                            if self.ui.col_line {
-                                row.col(|_| {});
-                            }
-                            if self.ui.col_date {
-                                row.col(|_| {});
-                            }
-                            if self.ui.col_time {
-                                row.col(|_| {});
-                            }
-                            if self.ui.col_loglv {
+                            for (key, (visible, _, _)) in column_keys.iter().zip(&cols_show) {
+                                if !visible {
+                                    continue;
+                                }
                                 row.col(|ui| {
-                                    ui.add(egui::Label::new(text("I")).truncate());
-                                });
-                            }
-                            if self.ui.col_pid {
-                                row.col(|_| {});
-                            }
-                            if self.ui.col_thread {
-                                row.col(|_| {});
-                            }
-                            if self.ui.col_uid {
-                                row.col(|_| {});
-                            }
-                            if self.ui.col_tag {
-                                row.col(|ui| {
-                                    ui.add(egui::Label::new(text(&shortcut.tag)).truncate());
-                                });
-                            }
-                            if self.ui.col_bookmark {
-                                row.col(|_| {});
-                            }
-                            if self.ui.col_message {
-                                row.col(|ui| {
-                                    ui.add(egui::Label::new(text(&shortcut.message)).truncate());
+                                    let value = match key.as_str() {
+                                        "level" => "I",
+                                        "tag" => &shortcut.tag,
+                                        "message" => &shortcut.message,
+                                        _ => "",
+                                    };
+                                    ui.add(egui::Label::new(text(value)).truncate());
                                 });
                             }
                         });
@@ -3837,131 +3863,149 @@ impl App {
                             );
                         };
 
-                        if self.ui.col_line {
-                            row.col(|ui| {
-                                render(ui, &e.line_no.to_string());
-                            });
-                        }
-                        if self.ui.col_date {
-                            row.col(|ui| {
-                                render(ui, e.date());
-                            });
-                        }
-                        if self.ui.col_time {
-                            row.col(|ui| {
-                                render(ui, e.time());
-                            });
-                        }
-                        if self.ui.col_loglv {
-                            row.col(|ui| {
-                                render(ui, &e.level.as_char().to_string());
-                            });
-                        }
-                        if self.ui.col_pid {
-                            row.col(|ui| {
-                                render(ui, e.pid());
-                            });
-                        }
-                        if self.ui.col_thread {
-                            row.col(|ui| {
-                                render(ui, e.tid());
-                            });
-                        }
-                        if self.ui.col_uid {
-                            row.col(|ui| {
-                                render(ui, e.uid());
-                            });
-                        }
-                        if self.ui.col_tag {
-                            // Render a plain (non-interactive) label so the *cell*
-                            // keeps the pointer hover — an inner Sense::click label
-                            // would steal it and kill the row-hover highlight.
-                            let (_, resp) = row.col(|ui| {
-                                if use_highlight {
-                                    let job = build_highlighted(
-                                        e.tag(),
-                                        highlight_tokens,
-                                        find_tokens,
-                                        col,
-                                        font.clone(),
-                                        highlight_palette,
-                                    );
-                                    ui.add(egui::Label::new(job).truncate());
-                                } else {
-                                    render(ui, e.tag());
+                        for (key, (visible, _, _)) in column_keys.iter().zip(&cols_show) {
+                            if !visible {
+                                continue;
+                            }
+                            match key.as_str() {
+                                "line" => {
+                                    row.col(|ui| {
+                                        render(ui, &e.line_no.to_string());
+                                    });
                                 }
-                            });
-                            if alt && resp.clicked() {
-                                alt_left_tag = Some(e.tag().to_string());
-                            } else if resp.clicked() {
-                                // Plain click on the Tag cell selects the row.
-                                clicked_row = Some(row_idx);
-                            }
-                            if resp.double_clicked() {
-                                double_clicked_row = Some(row_idx);
-                            }
-                            if alt && resp.secondary_clicked() {
-                                alt_right_tag = Some(e.tag().to_string());
-                            }
-                        }
-                        if self.ui.col_bookmark {
-                            row.col(|ui| {
-                                if is_bookmarked {
-                                    ui.add(egui::Label::new(
-                                        egui::RichText::new("★")
-                                            .font(font.clone())
-                                            .color(Color32::from_rgb(80, 140, 255)),
-                                    ));
+                                "date" => {
+                                    row.col(|ui| {
+                                        render(ui, e.date());
+                                    });
                                 }
-                            });
-                        }
-                        if self.ui.col_message {
-                            let (_, resp) = row.col(|ui| {
-                                if use_highlight {
-                                    let job = build_highlighted(
-                                        e.message(),
-                                        highlight_tokens,
-                                        find_tokens,
-                                        col,
-                                        font.clone(),
-                                        highlight_palette,
-                                    );
-                                    ui.add(egui::Label::new(job).truncate());
-                                } else {
-                                    render(ui, e.message());
+                                "time" => {
+                                    row.col(|ui| {
+                                        render(ui, e.time());
+                                    });
                                 }
-                            });
-                            // The cell senses clicks (table Sense::click); a plain
-                            // left-click selects the row.
-                            if resp.clicked() {
-                                clicked_row = Some(row_idx);
-                            }
-                            if resp.double_clicked() {
-                                double_clicked_row = Some(row_idx);
-                            }
-                            resp.context_menu(|ui| {
-                                if ui.button(tr!("copy_message")).clicked() {
-                                    if self.selected_rows.len() > 1 {
-                                        copy_cell_text = Some(Self::copy_selected_column_text(
-                                            entries,
-                                            filtered,
-                                            &self.selected_rows,
-                                            |e| e.message(),
-                                        ));
-                                    } else {
-                                        copy_cell_text = Some(e.message().to_string());
+                                "level" => {
+                                    row.col(|ui| {
+                                        render(ui, &self.cell_text(e, "level"));
+                                    });
+                                }
+                                "pid" => {
+                                    row.col(|ui| {
+                                        render(ui, e.pid());
+                                    });
+                                }
+                                "tid" => {
+                                    row.col(|ui| {
+                                        render(ui, e.tid());
+                                    });
+                                }
+                                "uid" => {
+                                    row.col(|ui| {
+                                        render(ui, e.uid());
+                                    });
+                                }
+                                "tag" => {
+                                    // Render a plain (non-interactive) label so the *cell*
+                                    // keeps the pointer hover — an inner Sense::click label
+                                    // would steal it and kill the row-hover highlight.
+                                    let (_, resp) = row.col(|ui| {
+                                        if use_highlight {
+                                            let job = build_highlighted(
+                                                e.tag(),
+                                                highlight_tokens,
+                                                find_tokens,
+                                                col,
+                                                font.clone(),
+                                                highlight_palette,
+                                            );
+                                            ui.add(egui::Label::new(job).truncate());
+                                        } else {
+                                            render(ui, e.tag());
+                                        }
+                                    });
+                                    if alt && resp.clicked() {
+                                        alt_left_tag = Some(e.tag().to_string());
+                                    } else if resp.clicked() {
+                                        // Plain click on the Tag cell selects the row.
+                                        clicked_row = Some(row_idx);
                                     }
-                                    ui.close();
-                                }
-                                if ui.button(tr!("copy_row")).clicked() {
-                                    if self.selected_rows.len() > 1 {
-                                        copy_cell_text = Some(self.selected_rows_text(&model));
-                                    } else {
-                                        copy_cell_text = Some(self.visible_row_text(e));
+                                    if resp.double_clicked() {
+                                        double_clicked_row = Some(row_idx);
                                     }
-                                    ui.close();
+                                    if alt && resp.secondary_clicked() {
+                                        alt_right_tag = Some(e.tag().to_string());
+                                    }
                                 }
-                            });
+                                "bookmark" => {
+                                    row.col(|ui| {
+                                        if is_bookmarked {
+                                            ui.add(egui::Label::new(
+                                                egui::RichText::new("★")
+                                                    .font(font.clone())
+                                                    .color(Color32::from_rgb(80, 140, 255)),
+                                            ));
+                                        }
+                                    });
+                                }
+                                "message" => {
+                                    let (_, resp) = row.col(|ui| {
+                                        if use_highlight {
+                                            let job = build_highlighted(
+                                                e.message(),
+                                                highlight_tokens,
+                                                find_tokens,
+                                                col,
+                                                font.clone(),
+                                                highlight_palette,
+                                            );
+                                            ui.add(egui::Label::new(job).truncate());
+                                        } else {
+                                            render(ui, e.message());
+                                        }
+                                    });
+                                    // The cell senses clicks (table Sense::click); a plain
+                                    // left-click selects the row.
+                                    if resp.clicked() {
+                                        clicked_row = Some(row_idx);
+                                    }
+                                    if resp.double_clicked() {
+                                        double_clicked_row = Some(row_idx);
+                                    }
+                                    resp.context_menu(|ui| {
+                                        if ui.button(tr!("copy_message")).clicked() {
+                                            if self.selected_rows.len() > 1 {
+                                                copy_cell_text =
+                                                    Some(Self::copy_selected_column_text(
+                                                        entries,
+                                                        filtered,
+                                                        &self.selected_rows,
+                                                        |e| e.message(),
+                                                    ));
+                                            } else {
+                                                copy_cell_text = Some(e.message().to_string());
+                                            }
+                                            ui.close();
+                                        }
+                                        if ui.button(tr!("copy_row")).clicked() {
+                                            if self.selected_rows.len() > 1 {
+                                                copy_cell_text =
+                                                    Some(self.selected_rows_text(&model));
+                                            } else {
+                                                copy_cell_text = Some(self.visible_row_text(e));
+                                            }
+                                            ui.close();
+                                        }
+                                    });
+                                }
+                                _ => {
+                                    let (_, response) = row.col(|ui| render(ui, e.field(key)));
+                                    response.context_menu(|ui| {
+                                        if ui.button(tr!("copy_cell")).clicked() {
+                                            copy_cell_text = Some(e.field(key).to_owned());
+                                            ui.close();
+                                        }
+                                    });
+                                }
+                            }
                         }
 
                         let response = row.response();
@@ -3983,7 +4027,11 @@ impl App {
                 for (i, (visible, _, _)) in cols_show.iter().enumerate() {
                     if *visible {
                         if let Some(&w) = widths.get(wi) {
-                            self.cached_col_widths[i] = w;
+                            if let Some(slot) = Self::column_slot(&column_keys[i]) {
+                                self.cached_col_widths[slot] = w;
+                            } else {
+                                self.field_widths.insert(column_keys[i].clone(), w);
+                            }
                         }
                         wi += 1;
                     }
@@ -4040,19 +4088,7 @@ impl App {
 
             // Hide column requested from column-header context menu.
             if let Some(idx) = hide_col_idx {
-                match idx {
-                    0 => self.ui.col_line = false,
-                    1 => self.ui.col_date = false,
-                    2 => self.ui.col_time = false,
-                    3 => self.ui.col_loglv = false,
-                    4 => self.ui.col_pid = false,
-                    5 => self.ui.col_thread = false,
-                    6 => self.ui.col_uid = false,
-                    7 => self.ui.col_tag = false,
-                    8 => self.ui.col_bookmark = false,
-                    9 => self.ui.col_message = false,
-                    _ => {}
-                }
+                self.set_column_visible(&column_keys[idx], false);
             }
             // Open picker requested from column-header click or context menu.
             if let Some((col, anchor)) = open_picker {
@@ -4188,7 +4224,8 @@ mod tests {
 
         let ctx = egui::Context::default();
         let mut app = App::new_for_test(&ctx);
-        app.paged_file_budget = 6 * 1024 * 1024;
+        // Include configured capture spans while retaining one checkpoint per page.
+        app.paged_file_budget = 8 * 1024 * 1024;
         app.open_paged_file(&path).unwrap();
         wait_until(|| {
             app.poll_paged();
@@ -4265,7 +4302,8 @@ mod tests {
         drop(file);
 
         let mut app = App::new_for_test(&egui::Context::default());
-        app.paged_file_budget = 6 * 1024 * 1024;
+        // Include configured capture spans while retaining one checkpoint per page.
+        app.paged_file_budget = 8 * 1024 * 1024;
         app.open_paged_file(&path).unwrap();
         wait_paged_page(&mut app);
 
@@ -4325,7 +4363,8 @@ mod tests {
         drop(file);
 
         let mut app = App::new_for_test(&egui::Context::default());
-        app.paged_file_budget = 6 * 1024 * 1024;
+        // Include configured capture spans while retaining one checkpoint per page.
+        app.paged_file_budget = 8 * 1024 * 1024;
         app.open_paged_file(&path).unwrap();
         wait_paged_page(&mut app);
 
@@ -4425,7 +4464,8 @@ mod tests {
         drop(file);
 
         let mut app = App::new_for_test(&egui::Context::default());
-        app.paged_file_budget = 6 * 1024 * 1024; // max line ≈ 2 MiB < 3 MiB
+        // Include configured capture spans while retaining one checkpoint per page.
+        app.paged_file_budget = 8 * 1024 * 1024; // max line ≈ 2 MiB < 3 MiB
         app.open_paged_file(&path).unwrap();
         wait_until(|| {
             app.poll_paged();
@@ -5025,6 +5065,64 @@ mod ui_tests {
             .build_eframe(|cc| App::new_for_test(&cc.egui_ctx))
     }
 
+    #[test]
+    fn platform_columns_render_in_configured_order_and_copy_named_fields() {
+        let mut h = harness();
+        h.step();
+        let app = h.state_mut();
+        app.cfg.platforms.insert(
+            "server".into(),
+            crate::platform::PlatformConfig {
+                columns: vec![
+                    "message".into(),
+                    "host".into(),
+                    "level".into(),
+                    "missing".into(),
+                ],
+                patterns: vec![r"^(?P<host>\S+) (?P<level>\w+) (?P<message>.*)$".into()],
+            },
+        );
+        app.select_platform("server".into()).unwrap();
+        app.ui.col_line = false;
+        app.ui.col_bookmark = false;
+        let entry = app
+            .model
+            .parser()
+            .parse("server-a ERROR broken".into(), LogFormat::Unknown)
+            .0;
+        app.model.append_preview(
+            app.model.source_epoch().load(Ordering::Acquire),
+            vec![entry],
+            1024 * 1024,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while h.state().model.read_recover().filtered.len() != 1 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        h.step();
+        assert!(h.query_by_label("server-a").is_some());
+        let app = h.state_mut();
+        assert_eq!(
+            app.column_keys(),
+            ["line", "bookmark", "message", "host", "level", "missing"]
+        );
+        assert_eq!(
+            app.visible_row_text(&app.model.read_recover().entries[0]),
+            "broken\tserver-a\tERROR\t"
+        );
+        app.set_column_visible("host", false);
+        assert_eq!(
+            app.visible_row_text(&app.model.read_recover().entries[0]),
+            "broken\tERROR\t"
+        );
+        app.cfg.platforms.get_mut("server").unwrap().patterns = vec!["(".into()];
+        assert!(app.select_platform("server".into()).is_err());
+        assert_eq!(
+            app.model.read_recover().entries[0].field("host"),
+            "server-a"
+        );
+    }
     fn inject(app: &mut App, n: usize) {
         use crate::model::LevelMask;
         let mut m = app.model.write_recover();

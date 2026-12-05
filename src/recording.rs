@@ -3,7 +3,7 @@
 use crate::filter::FilterSpec;
 use crate::lock::MutexExt;
 use crate::model::{LogEntry, LogFormat};
-use crate::parser::parse_line_hinted;
+use crate::platform::Parser;
 use crossbeam_channel::{bounded, Receiver, SendTimeoutError};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -378,6 +378,7 @@ impl PreparedPreview {
     }
 }
 
+#[cfg(test)]
 pub fn preview(
     state: Arc<Recording>,
     start: u64,
@@ -388,10 +389,19 @@ pub fn preview(
     Ok(prepare_preview(state, start, ctx)?.activate(epoch, source_epoch))
 }
 
+#[cfg(test)]
 pub fn prepare_preview(
     state: Arc<Recording>,
     start: u64,
     ctx: Notify,
+) -> io::Result<PreparedPreview> {
+    prepare_preview_with_parser(state, start, ctx, Parser::default())
+}
+pub fn prepare_preview_with_parser(
+    state: Arc<Recording>,
+    start: u64,
+    ctx: Notify,
+    parser: Parser,
 ) -> io::Result<PreparedPreview> {
     let mut file = File::open(&state.path)?;
     let mut skip_partial = false;
@@ -475,6 +485,7 @@ pub fn prepare_preview(
                                     let strip = first_line;
                                     first_line = false;
                                     push_preview(
+                                        &parser,
                                         &mut entries,
                                         &mut bytes,
                                         &mut line,
@@ -496,7 +507,14 @@ pub fn prepare_preview(
                     if done && offset == end && !line.is_empty() && !skipping {
                         let strip = first_line;
                         first_line = false;
-                        push_preview(&mut entries, &mut bytes, &mut line, &mut hint, strip);
+                        push_preview(
+                            &parser,
+                            &mut entries,
+                            &mut bytes,
+                            &mut line,
+                            &mut hint,
+                            strip,
+                        );
                     }
                     if !done && offset == sent_offset && entries.is_empty() && omitted == 0 {
                         std::thread::sleep(Duration::from_millis(50));
@@ -542,6 +560,7 @@ pub fn prepare_preview(
 }
 
 fn push_preview(
+    parser: &Parser,
     entries: &mut Vec<LogEntry>,
     bytes: &mut usize,
     line: &mut Vec<u8>,
@@ -555,7 +574,7 @@ fn push_preview(
         cow.as_ref()
     };
     let text = text.trim_end_matches(['\r', '\n']).to_string();
-    let (entry, format) = parse_line_hinted(text, *hint);
+    let (entry, format) = parser.parse(text, *hint);
     if *hint == LogFormat::Unknown {
         *hint = format;
     }
@@ -566,11 +585,21 @@ fn push_preview(
 
 /// Export only the byte range already written when the user requested it. The
 /// source file can continue growing, and filter changes cannot alter this job.
+#[cfg(test)]
 pub fn export(
     source: &Path,
     length: u64,
     destination: &Path,
     filter: &FilterSpec,
+) -> io::Result<u64> {
+    export_with_parser(source, length, destination, filter, &Parser::default())
+}
+pub fn export_with_parser(
+    source: &Path,
+    length: u64,
+    destination: &Path,
+    filter: &FilterSpec,
+    parser: &Parser,
 ) -> io::Result<u64> {
     if filter.bookmarks_only {
         return Err(io::Error::other(
@@ -623,8 +652,7 @@ pub fn export(
             text.as_ref()
         };
         first_line = false;
-        let (entry, format) =
-            parse_line_hinted(text.trim_end_matches(['\r', '\n']).to_string(), hint);
+        let (entry, format) = parser.parse(text.trim_end_matches(['\r', '\n']).to_string(), hint);
         if hint == LogFormat::Unknown {
             hint = format;
         }
@@ -656,6 +684,39 @@ mod tests {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         Writer::create(&dir).unwrap()
+    }
+
+    #[test]
+    fn platform_preview_and_export_agree_and_preserve_original_recording_bytes() {
+        let writer = writer();
+        let state = writer.state.clone();
+        let bytes = b"alpha INFO normal\r\nbeta ERROR broken\r\ngamma ERROR tail";
+        writer.record(Cursor::new(bytes));
+        let parser = crate::platform::test_parser();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let rx = prepare_preview_with_parser(state.clone(), 0, Notify::default(), parser.clone())
+            .unwrap()
+            .activate(1, epoch);
+        let batch = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert_eq!(batch.entries.len(), 3);
+        assert_eq!(batch.entries[2].field("host"), "gamma");
+        assert_eq!(batch.entries[2].message(), "tail");
+        let filter = FilterSpec {
+            allowed_levels: Some(crate::model::LevelMask::E),
+            ..Default::default()
+        };
+        let output = state.path.with_extension("filtered");
+        assert_eq!(
+            export_with_parser(&state.path, bytes.len() as u64, &output, &filter, &parser).unwrap(),
+            2
+        );
+        assert_eq!(
+            std::fs::read(&output).unwrap(),
+            b"beta ERROR broken\r\ngamma ERROR tail"
+        );
+        drop(rx);
+        std::fs::remove_file(output).unwrap();
+        cleanup(&state);
     }
 
     fn cleanup(state: &Recording) {

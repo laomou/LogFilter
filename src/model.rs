@@ -83,6 +83,13 @@ pub struct LogEntry {
     uid: Span,
     tag: Span,
     message: Span,
+    fields: Option<Box<Fields>>,
+}
+
+#[derive(Debug, Clone)]
+struct Fields {
+    names: std::sync::Arc<[String]>,
+    spans: Box<[Span]>,
 }
 
 /// Estimated per-entry overhead beyond the line text: the fixed struct (the
@@ -114,6 +121,7 @@ impl LogEntry {
             uid,
             tag,
             message,
+            fields: None,
         }
     }
 
@@ -133,7 +141,12 @@ impl LogEntry {
     /// Estimated resident cost of this entry, for the memory budget.
     #[inline]
     pub fn estimated_bytes(&self) -> u64 {
-        self.raw.len() as u64 + ENTRY_OVERHEAD
+        self.raw.len() as u64
+            + ENTRY_OVERHEAD
+            + self
+                .fields
+                .as_ref()
+                .map_or(0, |f| 64 + f.spans.len() as u64 * 8)
     }
 
     #[inline]
@@ -163,6 +176,34 @@ impl LogEntry {
     #[inline]
     pub fn message(&self) -> &str {
         self.slice(self.message)
+    }
+
+    pub(crate) fn set_fields(&mut self, names: std::sync::Arc<[String]>, spans: Box<[Span]>) {
+        if !names.is_empty() {
+            self.fields = Some(Box::new(Fields { names, spans }));
+        }
+    }
+    /// Named text captured by the selected platform. Unknown fields stay blank.
+    pub fn field(&self, name: &str) -> &str {
+        match name {
+            "date" => self.date(),
+            "time" => self.time(),
+            "pid" => self.pid(),
+            "tid" => self.tid(),
+            "uid" => self.uid(),
+            "tag" => self.tag(),
+            "message" => self.message(),
+            _ => self
+                .fields
+                .as_ref()
+                .and_then(|f| {
+                    f.names
+                        .iter()
+                        .position(|n| n == name)
+                        .map(|i| self.slice(f.spans[i]))
+                })
+                .unwrap_or(""),
+        }
     }
 
     /// Build an entry from separate field strings (tests / synthetic data):
@@ -201,6 +242,7 @@ impl LogEntry {
             uid: (0, 0),
             tag: g,
             message: m,
+            fields: None,
         }
     }
 }
