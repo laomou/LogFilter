@@ -4,12 +4,7 @@ use std::sync::OnceLock;
 
 fn re_threadtime() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| {
-        Regex::new(
-            r"^(?P<date>(?:\d{4}-)?\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2}:\d{2}\.\d{3,9})\s+(?:(?P<uid>[A-Za-z0-9_]+)\s+)?(?P<pid>\d+)\s+(?P<tid>\d+)\s+(?P<lv>[VDIWEFA])\s+(?P<tag>[^:]+?):\s?(?P<msg>.*)$",
-        )
-        .unwrap()
-    })
+    R.get_or_init(|| Regex::new(&legacy_pattern("android", 0)).unwrap())
 }
 
 /// HarmonyOS `hilog`: `MM-DD HH:MM:SS.sss PID TID Level Domain/Tag: message`.
@@ -23,30 +18,17 @@ fn re_threadtime() -> &'static Regex {
 /// lossless ThreadTime. Safe to try before threadtime.
 fn re_hilog() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| {
-        Regex::new(
-            r"^(?P<date>\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2}:\d{2}\.\d{3,9})\s+(?P<pid>\d+)\s+(?P<tid>\d+)\s+(?P<lv>[VDIWEFA])\s+(?P<domain>(?:[A-Z][0-9A-Fa-f]{4,}|[0-9][0-9A-Fa-f]{4,}))/(?P<tag>[^:]+?):\s?(?P<msg>.*)$",
-        )
-        .unwrap()
-    })
+    R.get_or_init(|| Regex::new(&legacy_pattern("harmonyos", 0)).unwrap())
 }
 
 fn re_time() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| {
-        Regex::new(
-            r"^(?P<date>(?:\d{4}-)?\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2}:\d{2}\.\d{3,9})\s+(?P<lv>[VDIWEFA])/(?P<tag>[^()]+?)\(\s*(?P<pid>\d+)\s*\):\s?(?P<msg>.*)$",
-        )
-        .unwrap()
-    })
+    R.get_or_init(|| Regex::new(&legacy_pattern("android", 3)).unwrap())
 }
 
 fn re_brief() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| {
-        Regex::new(r"^(?P<lv>[VDIWEFA])/(?P<tag>[^()]+?)\(\s*(?P<pid>\d+)\s*\):\s?(?P<msg>.*)$")
-            .unwrap()
-    })
+    R.get_or_init(|| Regex::new(&legacy_pattern("android", 4)).unwrap())
 }
 
 /// logcat `-v epoch`: `SECONDS.millis PID TID Level Tag: message`.
@@ -55,12 +37,7 @@ fn re_brief() -> &'static Regex {
 /// the time column and the date column stays empty.
 fn re_epoch() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| {
-        Regex::new(
-            r"^(?P<time>\d{9,}(?:\.\d{1,9})?)\s+(?P<pid>\d+)\s+(?P<tid>\d+)\s+(?P<lv>[VDIWEFA])\s+(?P<tag>[^:]+?):\s?(?P<msg>.*)$",
-        )
-        .unwrap()
-    })
+    R.get_or_init(|| Regex::new(&legacy_pattern("android", 2)).unwrap())
 }
 
 /// logcat `-v long`: `[ MM-DD HH:MM:SS.mmm  PID:  TID LEVEL/TAG ] message`.
@@ -71,12 +48,7 @@ fn re_epoch() -> &'static Regex {
 /// stream the way an unparsed `Unknown` row was.
 fn re_long() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    R.get_or_init(|| {
-        Regex::new(
-            r"^\[\s*(?P<date>\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2}:\d{2}\.\d{3,9})\s+(?P<pid>\d+):\s*(?P<tid>\d+)\s+(?P<lv>[VDIWEFA])/(?P<tag>[^\]]*?)\s*\]\s?(?P<msg>.*)$",
-        )
-        .unwrap()
-    })
+    R.get_or_init(|| Regex::new(&legacy_pattern("android", 1)).unwrap())
 }
 
 fn re_kernel() -> &'static Regex {
@@ -88,7 +60,7 @@ fn re_kernel() -> &'static Regex {
         // The timestamp must be bracketed (`[ 12.345]`): an unbracketed number
         // right after `<pri>` is message content (e.g. `<6>123 hello`), not a
         // timestamp.
-        Regex::new(r"^(?:<(?P<lv>[0-9]{1,3})>)?(?:\[\s*(?P<time>\d+(?:\.\d+)?)\])?\s*(?:\[\s*[TC](?P<tid>\d+)\]\s*)?(?P<msg>.*)$").unwrap()
+        Regex::new(&legacy_pattern("kernel", 0)).unwrap()
     })
 }
 
@@ -1031,4 +1003,51 @@ mod parse_hint_independence {
             }
         }
     }
+}
+
+/// The bundled, human-editable configuration is the single source of default rules.
+pub fn default_platforms() -> std::collections::BTreeMap<String, crate::platform::PlatformConfig> {
+    static DEFAULTS: OnceLock<std::collections::BTreeMap<String, crate::platform::PlatformConfig>> =
+        OnceLock::new();
+    DEFAULTS
+        .get_or_init(|| {
+            toml::from_str::<crate::config::Config>(include_str!("../config.default.toml"))
+                .expect("bundled platform configuration must be valid")
+                .platforms
+        })
+        .clone()
+}
+
+// The legacy parser's capture names remain internal; its patterns come from the
+// same bundled file as the configurable parser rather than duplicate literals.
+fn legacy_pattern(platform: &str, index: usize) -> String {
+    let defaults = default_platforms();
+    let command = match platform {
+        "android" => [
+            "logcat -v threadtime",
+            "logcat -v long",
+            "logcat -v epoch",
+            "logcat -v time",
+            "logcat -v brief",
+        ][index],
+        "harmonyos" => "shell hilog",
+        "kernel" => "shell cat /proc/kmsg",
+        other => panic!("unknown legacy platform: {other}"),
+    };
+    let platform = if platform == "kernel" {
+        "android"
+    } else {
+        platform
+    };
+    defaults[platform]
+        .command(command)
+        .unwrap_or_else(|| {
+            panic!(
+                "bundled legacy command {command:?} must exist in {platform:?}; commands: {:?}",
+                defaults[platform].commands
+            )
+        })
+        .patterns[0]
+        .replace("?P<level>", "?P<lv>")
+        .replace("?P<message>", "?P<msg>")
 }

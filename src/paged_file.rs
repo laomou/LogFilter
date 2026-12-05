@@ -7,7 +7,7 @@
 use crate::filter::FilterSpec;
 use crate::lock::MutexExt;
 use crate::model::{LogEntry, LogFormat};
-use crate::parser::parse_line_hinted;
+use crate::platform::Parser;
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
@@ -112,6 +112,7 @@ impl FileStamp {
 }
 
 pub struct PagedIndex {
+    pub(crate) parser: Parser,
     pub path: PathBuf,
     pub file_len: u64,
     stamp: FileStamp,
@@ -131,6 +132,7 @@ pub struct PagedIndex {
 impl PagedIndex {
     fn new(path: PathBuf, stamp: FileStamp, page_rows: u64, page_budget: u64) -> Arc<Self> {
         Arc::new(Self {
+            parser: Parser::default(),
             path,
             file_len: stamp.len,
             stamp,
@@ -185,7 +187,11 @@ impl PagedIndex {
     }
 
     fn max_line_bytes(&self) -> usize {
-        ((self.page_budget.saturating_sub(row_cost(0)) / 3).min(MAX_LINE_BYTES as u64)) as usize
+        ((self
+            .page_budget
+            .saturating_sub(row_cost(0).saturating_add(self.parser.extra_bytes()))
+            / 3)
+        .min(MAX_LINE_BYTES as u64)) as usize
     }
 
     fn fits_page(&self, rows: u64, bytes: u64, cost: u64) -> bool {
@@ -284,9 +290,18 @@ fn conservative_average_line_bytes(regions: &[(u64, u64); 2]) -> u64 {
         .unwrap_or(1)
 }
 
+#[cfg(test)]
 fn sample_page_rows(path: &Path, file_len: u64, page_budget: u64) -> io::Result<u64> {
+    sample_page_rows_with_fields(path, file_len, page_budget, 0)
+}
+fn sample_page_rows_with_fields(
+    path: &Path,
+    file_len: u64,
+    page_budget: u64,
+    extra_bytes: u64,
+) -> io::Result<u64> {
     let average = conservative_average_line_bytes(&sample_regions(path, file_len)?);
-    let estimated_entry = row_cost(average);
+    let estimated_entry = row_cost(average).saturating_add(extra_bytes);
     let rows = page_budget
         .checked_div(estimated_entry.max(1))
         .unwrap_or(CHECKPOINT_ROWS)
@@ -306,7 +321,11 @@ fn average_line_bytes(bytes: u64, lines: u64) -> u64 {
 ///
 /// Estimate = raw text + LogEntry overhead + filtered index, then add 25% for
 /// allocation rounding, maps/counts, and estimation error.
+#[cfg(test)]
 pub fn should_page(path: &Path, log_budget: u64) -> io::Result<bool> {
+    should_page_with_fields(path, log_budget, 0)
+}
+pub fn should_page_with_fields(path: &Path, log_budget: u64, extra_bytes: u64) -> io::Result<bool> {
     let file_len = std::fs::metadata(path)?.len();
     if file_len < ESTIMATE_FROM_BYTES {
         return Ok(false);
@@ -316,12 +335,28 @@ pub fn should_page(path: &Path, log_budget: u64) -> io::Result<bool> {
     }
     let average = conservative_average_line_bytes(&sample_regions(path, file_len)?);
     let estimated_lines = file_len.div_ceil(average);
-    Ok(should_page_estimate(file_len, estimated_lines, log_budget))
+    Ok(should_page_estimate_with_fields(
+        file_len,
+        estimated_lines,
+        log_budget,
+        extra_bytes,
+    ))
 }
 
+#[cfg(test)]
 fn should_page_estimate(file_len: u64, lines: u64, log_budget: u64) -> bool {
+    should_page_estimate_with_fields(file_len, lines, log_budget, 0)
+}
+fn should_page_estimate_with_fields(
+    file_len: u64,
+    lines: u64,
+    log_budget: u64,
+    extra_bytes: u64,
+) -> bool {
     let estimated = file_len
-        .saturating_add(lines.saturating_mul(crate::model::ENTRY_OVERHEAD + 4))
+        .saturating_add(
+            lines.saturating_mul((crate::model::ENTRY_OVERHEAD + 4).saturating_add(extra_bytes)),
+        )
         .saturating_mul(5)
         / 4;
     estimated > log_budget.saturating_mul(3) / 5
@@ -334,10 +369,21 @@ pub struct Page {
     pub entries: Vec<LogEntry>,
 }
 
+#[cfg(test)]
 pub fn build_index(path: &Path, page_budget: u64, ctx: Notify) -> io::Result<Arc<PagedIndex>> {
+    build_index_with_parser(path, page_budget, ctx, Parser::default())
+}
+pub fn build_index_with_parser(
+    path: &Path,
+    page_budget: u64,
+    ctx: Notify,
+    parser: Parser,
+) -> io::Result<Arc<PagedIndex>> {
     let stamp = FileStamp::read(path)?;
-    let page_rows = sample_page_rows(path, stamp.len, page_budget)?;
-    let index = PagedIndex::new(path.to_path_buf(), stamp, page_rows, page_budget);
+    let page_rows =
+        sample_page_rows_with_fields(path, stamp.len, page_budget, parser.extra_bytes())?;
+    let mut index = PagedIndex::new(path.to_path_buf(), stamp, page_rows, page_budget);
+    Arc::get_mut(&mut index).unwrap().parser = parser;
     let worker = index.clone();
     std::thread::Builder::new()
         .name("large-file-index".into())
@@ -363,6 +409,7 @@ pub fn build_filter_index(
         base.page_budget,
     );
     let state = Arc::get_mut(&mut index).unwrap();
+    state.parser = base.parser.clone();
     state.page_gate = base.page_gate.clone();
     state.filter_gate = base.filter_gate.clone();
     let worker = index.clone();
@@ -408,7 +455,7 @@ fn scan_index(index: &Arc<PagedIndex>, spec: Option<&FilterSpec>, ctx: &Notify) 
         source_line += 1;
         let matched = if let Some(spec) = spec {
             let text = decode_line(&raw, source_line == 1);
-            let (entry, format) = parse_line_hinted(text, hint);
+            let (entry, format) = index.parser.parse(text, hint);
             if hint == LogFormat::Unknown && format != LogFormat::Unknown {
                 hint = format;
             }
@@ -417,7 +464,7 @@ fn scan_index(index: &Arc<PagedIndex>, spec: Option<&FilterSpec>, ctx: &Notify) 
             true
         };
         if matched {
-            let cost = row_cost(n as u64);
+            let cost = row_cost(n as u64).saturating_add(index.parser.extra_bytes());
             if cost > index.page_budget {
                 return Err(io::Error::other("log line exceeds the page memory budget"));
             }
@@ -566,13 +613,13 @@ fn load_page_cancellable(
         }
         source_line += 1;
         let text = decode_line(&raw, source_line == 1);
-        let (mut entry, format) = parse_line_hinted(text, hint);
+        let (mut entry, format) = index.parser.parse(text, hint);
         if hint == LogFormat::Unknown && format != LogFormat::Unknown {
             hint = format;
         }
         let matched = spec.is_none_or(|s| s.matches(&entry, 0, &bookmarks));
         if matched {
-            let cost = row_cost(n as u64);
+            let cost = row_cost(n as u64).saturating_add(index.parser.extra_bytes());
             if cost > index.page_budget {
                 return Err(io::Error::other("log line exceeds the page memory budget"));
             }
@@ -691,7 +738,7 @@ fn export_to_bookmarked(
         }
         source_line += 1;
         let text = decode_line(&raw, source_line == 1);
-        let (entry, format) = parse_line_hinted(text, hint);
+        let (entry, format) = index.parser.parse(text, hint);
         if hint == LogFormat::Unknown && format != LogFormat::Unknown {
             hint = format;
         }

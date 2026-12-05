@@ -71,8 +71,17 @@ impl ExportSnapshot {
 }
 
 impl PagedDocument {
+    #[cfg(test)]
     pub fn open(path: &Path, budget: u64, notify: Notify) -> io::Result<Self> {
-        let base = paged_file::build_index(path, budget, notify.clone())?;
+        Self::open_with_parser(path, budget, notify, crate::platform::Parser::default())
+    }
+    pub fn open_with_parser(
+        path: &Path,
+        budget: u64,
+        notify: Notify,
+        parser: crate::platform::Parser,
+    ) -> io::Result<Self> {
+        let base = paged_file::build_index_with_parser(path, budget, notify.clone(), parser)?;
         Ok(Self {
             source: PagedSource {
                 base,
@@ -221,7 +230,12 @@ impl PagedDocument {
         if self.retried {
             return Ok(false);
         }
-        let mut replacement = Self::open(self.path(), self.budget, self.notify.clone())?;
+        let mut replacement = Self::open_with_parser(
+            self.path(),
+            self.budget,
+            self.notify.clone(),
+            self.source.base.parser.clone(),
+        )?;
         replacement.retried = true;
         replacement.set_filter(filter)?;
         *self = replacement;
@@ -282,6 +296,31 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::atomic::AtomicU64;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn platform_rules_drive_paged_columns_filter_and_export_from_one_snapshot() {
+        let fixture = Fixture::new(b"alpha INFO normal\nbeta ERROR broken\n");
+        let parser = crate::platform::test_parser();
+        let mut document =
+            PagedDocument::open_with_parser(&fixture.0, 6 * 1024 * 1024, Notify::default(), parser)
+                .unwrap();
+        document.set_filter(FilterSpec::default()).unwrap();
+        let (loaded, _) = page(&mut document);
+        assert_eq!(loaded.entries[1].field("host"), "beta");
+        let filter = FilterSpec {
+            allowed_levels: Some(crate::model::LevelMask::E),
+            ..Default::default()
+        };
+        document.set_filter(filter.clone()).unwrap();
+        let (loaded, _) = page(&mut document);
+        assert_eq!(loaded.entries.len(), 1);
+        assert_eq!(loaded.entries[0].message(), "broken");
+        let snapshot = document.export_snapshot(filter);
+        drop(document);
+        let output = Fixture::new(b"old destination");
+        assert_eq!(snapshot.export(&output.0).unwrap(), 1);
+        assert_eq!(std::fs::read(&output.0).unwrap(), b"beta ERROR broken\n");
+    }
 
     struct Fixture(PathBuf);
     impl Fixture {

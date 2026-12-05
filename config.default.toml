@@ -1,0 +1,134 @@
+# LogFilter 默认平台配置 / Default platform configuration
+# 可复制为用户配置目录下的 config.toml；其他设置使用程序默认值。
+# Copy to config.toml in the user config directory; other settings use defaults.
+# 已有配置请只编辑对应平台段，不要覆盖整个文件或重复添加同名段。
+# 程序编译时嵌入本文件作为默认规则；不会自动读取工作目录中的配置。
+# 每个平台定义 transport 和一组 commands。columns 决定列名与顺序，
+# 命名捕获组填充同名列；patterns 按顺序匹配，每条正则保持一行。
+# 退出程序后修改用户配置，重启生效。
+# transport 定义连接器：设备列表与采集命令都只由配置决定。
+# Connectors are data too: listing and capture use only these settings.
+
+[transport.adb]
+bin = "adb"
+args = []
+list_args = ["devices"]
+device_flag = "-s"
+list_format = "table"
+stdout_error_prefixes = []
+list_ignore_prefixes = ["List of devices", "*"]
+
+[transport.hdc]
+bin = "hdc"
+args = []
+list_args = ["list", "targets"]
+device_flag = "-t"
+list_format = "lines"
+stdout_error_prefixes = ["[Fail]"]
+list_ignore_prefixes = ["[Empty]"]
+
+[platform.android]
+name = "Android"
+transport = "adb"
+
+[[platform.android.commands]]
+cmd = "logcat -v threadtime"
+columns = ["date", "time", "pid", "tid", "level", "tag", "message"]
+patterns = [
+    # 12-05 10:30:00.123 1234 5678 I MyApp: hello
+    '^(?P<date>(?:\d{4}-)?\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2}:\d{2}\.\d{3,9})\s+(?:(?P<uid>[A-Za-z0-9_]+)\s+)?(?P<pid>\d+)\s+(?P<tid>\d+)\s+(?P<level>[VDIWEFA])\s+(?P<tag>[^:]+?):\s?(?P<message>.*)$',
+]
+
+[[platform.android.commands]]
+cmd = "logcat -v long"
+columns = ["date", "time", "pid", "tid", "level", "tag", "message"]
+patterns = [
+    # [ 12-05 10:30:00.123 1234: 5678 I/MyApp ] hello
+    '^\[\s*(?P<date>\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2}:\d{2}\.\d{3,9})\s+(?P<pid>\d+):\s*(?P<tid>\d+)\s+(?P<level>[VDIWEFA])/(?P<tag>[^\]]*?)\s*\]\s?(?P<message>.*)$',
+]
+
+[[platform.android.commands]]
+cmd = "logcat -v epoch"
+columns = ["time", "pid", "tid", "level", "tag", "message"]
+patterns = [
+    # 1733394600.123 1234 5678 I MyApp: hello
+    '^(?P<time>\d{9,}(?:\.\d{1,9})?)\s+(?P<pid>\d+)\s+(?P<tid>\d+)\s+(?P<level>[VDIWEFA])\s+(?P<tag>[^:]+?):\s?(?P<message>.*)$',
+]
+
+[[platform.android.commands]]
+cmd = "logcat -v time"
+columns = ["date", "time", "level", "tag", "pid", "message"]
+patterns = [
+    # 12-05 10:30:00.123 I/MyApp( 1234): hello
+    '^(?P<date>(?:\d{4}-)?\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2}:\d{2}\.\d{3,9})\s+(?P<level>[VDIWEFA])/(?P<tag>[^()]+?)\(\s*(?P<pid>\d+)\s*\):\s?(?P<message>.*)$',
+]
+
+[[platform.android.commands]]
+cmd = "logcat -b radio -v time"
+columns = ["date", "time", "level", "tag", "pid", "message"]
+patterns = [
+    '^(?P<date>(?:\d{4}-)?\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2}:\d{2}\.\d{3,9})\s+(?P<level>[VDIWEFA])/(?P<tag>[^()]+?)\(\s*(?P<pid>\d+)\s*\):\s?(?P<message>.*)$',
+]
+
+[[platform.android.commands]]
+cmd = "logcat -b events -v time"
+columns = ["date", "time", "level", "tag", "pid", "message"]
+patterns = [
+    '^(?P<date>(?:\d{4}-)?\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2}:\d{2}\.\d{3,9})\s+(?P<level>[VDIWEFA])/(?P<tag>[^()]+?)\(\s*(?P<pid>\d+)\s*\):\s?(?P<message>.*)$',
+]
+
+[[platform.android.commands]]
+cmd = "logcat -v brief"
+columns = ["level", "tag", "pid", "message"]
+patterns = [
+    # I/MyApp( 1234): hello
+    '^(?P<level>[VDIWEFA])/(?P<tag>[^()]+?)\(\s*(?P<pid>\d+)\s*\):\s?(?P<message>.*)$',
+]
+
+[[platform.android.commands]]
+cmd = "shell cat /proc/kmsg"
+columns = ["time", "tid", "level", "message"]
+patterns = [
+    # <3>[ 12.345] [T123] failure
+    '^(?:<(?P<level>[0-9]{1,3})>)?(?:\[\s*(?P<time>\d+(?:\.\d+)?)\])?\s*(?:\[\s*[TC](?P<tid>\d+)\]\s*)?(?P<message>.*)$',
+]
+
+[platform.harmonyos]
+name = "HarmonyOS"
+transport = "hdc"
+
+[[platform.harmonyos.commands]]
+cmd = "shell hilog"
+columns = ["date", "time", "pid", "tid", "level", "domain", "tag", "message"]
+patterns = [
+    # 12-05 10:30:00.123 1234 5678 I A06666/MyApp: hello
+    '^(?P<date>\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2}:\d{2}\.\d{3,9})\s+(?P<pid>\d+)\s+(?P<tid>\d+)\s+(?P<level>[VDIWEFA])\s+(?P<domain>(?:[A-Z][0-9A-Fa-f]{4,}|[0-9][0-9A-Fa-f]{4,}))/(?P<tag>[^:]+?):\s?(?P<message>.*)$',
+]
+
+[[platform.harmonyos.commands]]
+cmd = "shell hilog -v time"
+columns = ["date", "time", "pid", "tid", "level", "domain", "tag", "message"]
+patterns = [
+    '^(?P<date>\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2}:\d{2}\.\d{3,9})\s+(?P<pid>\d+)\s+(?P<tid>\d+)\s+(?P<level>[VDIWEFA])\s+(?P<domain>(?:[A-Z][0-9A-Fa-f]{4,}|[0-9][0-9A-Fa-f]{4,}))/(?P<tag>[^:]+?):\s?(?P<message>.*)$',
+]
+
+[[platform.harmonyos.commands]]
+cmd = "shell hilog -D 0x2F00 -v time"
+columns = ["date", "time", "pid", "tid", "level", "domain", "tag", "message"]
+patterns = [
+    '^(?P<date>\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2}:\d{2}\.\d{3,9})\s+(?P<pid>\d+)\s+(?P<tid>\d+)\s+(?P<level>[VDIWEFA])\s+(?P<domain>(?:[A-Z][0-9A-Fa-f]{4,}|[0-9][0-9A-Fa-f]{4,}))/(?P<tag>[^:]+?):\s?(?P<message>.*)$',
+]
+
+[[platform.harmonyos.commands]]
+cmd = "shell hilog -D 0x2D00 -v time"
+columns = ["date", "time", "pid", "tid", "level", "domain", "tag", "message"]
+patterns = [
+    '^(?P<date>\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2}:\d{2}\.\d{3,9})\s+(?P<pid>\d+)\s+(?P<tid>\d+)\s+(?P<level>[VDIWEFA])\s+(?P<domain>(?:[A-Z][0-9A-Fa-f]{4,}|[0-9][0-9A-Fa-f]{4,}))/(?P<tag>[^:]+?):\s?(?P<message>.*)$',
+]
+
+[[platform.harmonyos.commands]]
+cmd = "shell hilogcat"
+columns = ["date", "time", "pid", "tid", "level", "domain", "tag", "message"]
+patterns = [
+    '^(?P<date>\d{2}-\d{2})\s+(?P<time>\d{2}:\d{2}:\d{2}\.\d{3,9})\s+(?P<pid>\d+)\s+(?P<tid>\d+)\s+(?P<level>[VDIWEFA])\s+(?P<domain>(?:[A-Z][0-9A-Fa-f]{4,}|[0-9][0-9A-Fa-f]{4,}))/(?P<tag>[^:]+?):\s?(?P<message>.*)$',
+]

@@ -4,7 +4,7 @@
 use crate::filter::FilterSpec;
 use crate::lock::{MutexExt, RwLockExt};
 use crate::model::{LogEntry, LogFormat, Model};
-use crate::parser::parse_line_hinted;
+use crate::platform::Parser;
 use crossbeam_channel::Receiver;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,7 @@ pub struct LogView {
     inner: Arc<Inner>,
 }
 struct Inner {
+    parser: Arc<RwLock<Parser>>,
     model: Arc<RwLock<Model>>,
     shared_filter: Arc<RwLock<FilterSpec>>,
     gen: Arc<AtomicU64>,
@@ -65,6 +66,7 @@ impl LogView {
     ) -> Self {
         let view = Self {
             inner: Arc::new(Inner {
+                parser: Arc::new(RwLock::new(Parser::default())),
                 model: Arc::new(RwLock::new(Model::default())),
                 shared_filter: Arc::new(RwLock::new(filter)),
                 gen: Arc::new(AtomicU64::new(0)),
@@ -88,6 +90,33 @@ impl LogView {
     #[cfg(test)]
     pub fn mark_full_for_test(&self) {
         self.inner.recording_full.store(true, Ordering::Relaxed);
+    }
+    pub fn parser(&self) -> Parser {
+        self.inner.parser.read_recover().clone()
+    }
+    /// Reinterpret cached text atomically; in-flight ingestion acquires this same
+    /// lock before using the parser, so results cannot mix rule snapshots.
+    pub fn set_parser(&self, parser: Parser) {
+        let mut model = self.inner.model.write_recover();
+        *self.inner.parser.write_recover() = parser.clone();
+        let entries = model
+            .entries
+            .iter()
+            .map(|entry| {
+                let mut parsed = parser.parse(entry.raw().to_owned(), LogFormat::Unknown).0;
+                parsed.line_no = entry.line_no;
+                parsed
+            })
+            .collect();
+        let path = model.file_path.clone();
+        let first_line = model.first_line;
+        let bookmarks = model.bookmarks.clone();
+        model.replace_page(path.clone().unwrap_or_default(), entries);
+        model.file_path = path;
+        model.first_line = first_line;
+        model.bookmarks = bookmarks;
+        model.evict_to(self.inner.log_budget);
+        self.refilter();
     }
     pub fn filter(&self) -> FilterSpec {
         self.inner.shared_filter.read_recover().clone()
@@ -213,6 +242,7 @@ impl LogView {
     }
     fn spawn_ingest_thread(&self, notify: Notify, rx: Receiver<(u64, String)>) {
         let model = self.inner.model.clone();
+        let parser = self.inner.parser.clone();
         let wake = self.inner.wake.clone();
         let budget = self.inner.log_budget;
         let full = self.inner.recording_full.clone();
@@ -255,6 +285,7 @@ impl LogView {
                         &model,
                         &mut batch,
                         &BatchContext {
+                            parser: &parser,
                             source_epoch: &source_epoch,
                             source_format_hint: &source_format_hint,
                             budget,
@@ -409,6 +440,7 @@ impl LogView {
 /// A batch can straddle that boundary: retain each new line and drop each old
 /// line using its producer's epoch, without discarding the rest of the queue.
 struct BatchContext<'a> {
+    parser: &'a RwLock<Parser>,
     source_epoch: &'a AtomicU64,
     source_format_hint: &'a Mutex<LogFormat>,
     /// Resident budget for the in-memory log.
@@ -426,6 +458,7 @@ fn append_batch(
     let mut appended = false;
     let mut m = model.write_recover();
     let epoch = ctx.source_epoch.load(Ordering::Acquire);
+    let parser = ctx.parser.read_recover();
     if hint.0 != epoch {
         *hint = (epoch, *ctx.source_format_hint.lock_recover());
     }
@@ -435,12 +468,14 @@ fn append_batch(
         }
         // Check every row before parsing/allocating its entry. Once a row no
         // longer fits, stop recording until clear, but keep draining the pipe.
-        let cost = (line.len() as u64).saturating_add(crate::model::ENTRY_OVERHEAD);
+        let cost = (line.len() as u64)
+            .saturating_add(crate::model::ENTRY_OVERHEAD)
+            .saturating_add(parser.extra_bytes());
         if ctx.full.load(Ordering::Relaxed) || cost > ctx.budget.saturating_sub(m.estimated_bytes) {
             ctx.full.store(true, Ordering::Relaxed);
             continue;
         }
-        let (entry, fmt) = parse_line_hinted(line, hint.1);
+        let (entry, fmt) = parser.parse(line, hint.1);
         // Lock in the format on the first matched line so subsequent lines skip
         // the full scan entirely.
         if hint.1 == LogFormat::Unknown && fmt != LogFormat::Unknown {
@@ -576,6 +611,30 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn platform_switch_reinterprets_cached_and_incoming_rows_and_refilters() {
+        let (view, tx) = view(1024 * 1024);
+        tx.send((0, "host ERROR broken".into())).unwrap();
+        wait(|| view.read_recover().entries.len() == 1);
+        view.toggle_bookmark(0);
+        view.set_filter(FilterSpec {
+            allowed_levels: Some(LevelMask::E),
+            ..Default::default()
+        });
+        wait(|| view.read_recover().filtered.is_empty());
+        view.set_parser(crate::platform::test_parser());
+        wait(|| view.read_recover().filtered == [0]);
+        {
+            let model = view.read_recover();
+            assert_eq!(model.entries[0].field("host"), "host");
+            assert_eq!(model.entries[0].line_no, 1);
+            assert!(model.bookmarks.contains(&0));
+        }
+        tx.send((0, "next ERROR after switch".into())).unwrap();
+        wait(|| view.read_recover().filtered.len() == 2);
+        assert_eq!(view.read_recover().entries[1].message(), "after switch");
     }
     fn row(text: &str) -> LogEntry {
         crate::parser::parse_line(text.to_owned()).0
@@ -871,6 +930,7 @@ mod tests {
         let full = AtomicBool::new(false);
         // Context and parsed-format cache were acquired before the source switch.
         let context = BatchContext {
+            parser: &RwLock::new(Parser::default()),
             source_epoch: &source_epoch,
             source_format_hint: &format,
             budget: u64::MAX,
@@ -918,6 +978,7 @@ mod tests {
             &model,
             &mut batch,
             &BatchContext {
+                parser: &RwLock::new(Parser::default()),
                 source_epoch: &source_epoch,
                 source_format_hint: &format,
                 budget,
@@ -942,6 +1003,7 @@ mod tests {
             &model,
             &mut batch,
             &BatchContext {
+                parser: &RwLock::new(Parser::default()),
                 source_epoch: &source_epoch,
                 source_format_hint: &format,
                 budget: u64::MAX,
@@ -959,6 +1021,7 @@ mod tests {
         let format = Mutex::new(LogFormat::Unknown);
         let full = AtomicBool::new(false);
         let context = BatchContext {
+            parser: &RwLock::new(Parser::default()),
             source_epoch: &epoch,
             source_format_hint: &format,
             budget: 8192,
@@ -986,6 +1049,7 @@ mod tests {
             let format = Mutex::new(LogFormat::Unknown);
             let full = AtomicBool::new(false);
             let context = BatchContext {
+                parser: &RwLock::new(Parser::default()),
                 source_epoch: &epoch,
                 source_format_hint: &format,
                 budget: crate::model::ENTRY_OVERHEAD + 1,

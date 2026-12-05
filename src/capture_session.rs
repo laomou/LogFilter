@@ -6,7 +6,7 @@ use crate::lock::MutexExt;
 use crate::log_view::LogView;
 use crate::model::LogFormat;
 use crate::recording::{self, Notify, PreviewBatch, Recording};
-use crate::transport::{self, Transport};
+use crate::transport::{self, TransportConfig};
 use crossbeam_channel::Receiver;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -17,6 +17,7 @@ pub struct CaptureSession {
     state: State,
     notify: Notify,
     budget: Arc<recording::DiskBudget>,
+    parser: crate::platform::Parser,
 }
 // Only test fixture access exposes this representation. Production callers see
 // operations and snapshots, never independently writable lifecycle flags.
@@ -36,8 +37,7 @@ pub(crate) struct State {
     pub recording_directory: Option<recording::RecordingDirectory>,
 }
 pub struct StartOptions<'a> {
-    pub transport: Transport,
-    pub binary: Option<&'a str>,
+    pub transport: TransportConfig,
     pub device: Option<&'a str>,
     pub command: &'a str,
     pub directory: Option<PathBuf>,
@@ -73,26 +73,37 @@ pub struct CloseState {
     pub error: Option<String>,
 }
 pub struct ExportSnapshot {
+    parser: crate::platform::Parser,
     path: PathBuf,
     length: u64,
     filter: FilterSpec,
 }
 impl ExportSnapshot {
     pub fn export(&self, destination: &Path) -> std::io::Result<u64> {
-        recording::export(&self.path, self.length, destination, &self.filter)
+        recording::export_with_parser(
+            &self.path,
+            self.length,
+            destination,
+            &self.filter,
+            &self.parser,
+        )
     }
 }
 impl CaptureSession {
     pub fn new(notify: Notify, budget: Arc<recording::DiskBudget>) -> Self {
         Self {
             state: State::default(),
+            parser: crate::platform::Parser::default(),
             notify,
             budget,
         }
     }
     /// Restart capture transactionally; failed initialization leaves the view intact.
     pub fn start(&mut self, options: StartOptions<'_>, view: &LogView) -> Result<(), StartError> {
-        self.start_with_preview(options, view, recording::prepare_preview)
+        let parser = view.parser();
+        self.start_with_preview(options, view, |state, start, notify| {
+            recording::prepare_preview_with_parser(state, start, notify, parser)
+        })
     }
     // Internal fault-injection seam shared with GUI integration tests.
     pub(crate) fn start_with_preview(
@@ -122,7 +133,7 @@ impl CaptureSession {
         let recorded = writer.state.clone();
         let mut session = match transport::Session::start_recording(
             options.transport,
-            options.binary,
+            None,
             options.device,
             options.command,
             writer,
@@ -149,6 +160,7 @@ impl CaptureSession {
         let epoch =
             view.replace_source(None, Some(detect_format_from_cmd(options.command)), |_| {});
         self.state.preview_rx = Some(prepared.activate(epoch, view.source_epoch()));
+        self.parser = view.parser();
         self.state.session = Some(session);
         self.state.last_recording = Some(recorded.clone());
         self.state.recording = Some(recorded);
@@ -193,13 +205,44 @@ impl CaptureSession {
             self.state.preview_omitted = 0;
             // Always disconnect the old preview, including when preparation fails.
             self.state.preview_rx = None;
-            self.state.preview_rx = Some(recording::preview(
-                recorded.clone(),
-                self.state.preview_offset,
-                epoch,
-                view.source_epoch(),
-                self.notify.clone(),
-            )?);
+            self.state.preview_rx = Some(
+                recording::prepare_preview_with_parser(
+                    recorded.clone(),
+                    self.state.preview_offset,
+                    self.notify.clone(),
+                    self.parser.clone(),
+                )?
+                .activate(epoch, view.source_epoch()),
+            );
+        }
+        Ok(())
+    }
+    /// Reinterpret a live or stopped preview without restarting or deleting its recording.
+    pub fn reparse(
+        &mut self,
+        view: &LogView,
+        parser: crate::platform::Parser,
+    ) -> std::io::Result<()> {
+        let prepared = self
+            .state
+            .recording
+            .as_ref()
+            .map(|recorded| {
+                recording::prepare_preview_with_parser(
+                    recorded.clone(),
+                    0,
+                    self.notify.clone(),
+                    parser.clone(),
+                )
+            })
+            .transpose()?;
+        view.set_parser(parser.clone());
+        if let Some(prepared) = prepared {
+            let epoch = view.replace_source(None, None, |_| {});
+            self.state.preview_rx = Some(prepared.activate(epoch, view.source_epoch()));
+            self.state.preview_offset = 0;
+            self.state.preview_omitted = 0;
+            self.parser = parser;
         }
         Ok(())
     }
@@ -335,6 +378,7 @@ impl CaptureSession {
             .as_ref()
             .or(self.state.last_recording.as_ref())
             .map(|recorded| ExportSnapshot {
+                parser: self.parser.clone(),
                 path: recorded.path.clone(),
                 length: recorded.written.load(Ordering::Acquire),
                 filter,
@@ -460,6 +504,31 @@ mod tests {
         assert_eq!(detect_format_from_cmd("hilog -x"), LogFormat::Unknown);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn platform_switch_replays_recording_without_changing_disk_or_export_snapshot() {
+        let mut f = Fixture::new();
+        assert!(f.start("-c 'printf \"host ERROR broken\\n\"'").is_ok());
+        f.wait(|f| f.view.read_recover().entries.len() == 1 && f.capture.close_state().finished);
+        let filter = FilterSpec {
+            allowed_levels: Some(crate::model::LevelMask::E),
+            ..Default::default()
+        };
+        let old = f.capture.export_snapshot(filter.clone()).unwrap();
+        let path = f.capture.status().path.unwrap().to_path_buf();
+        f.capture
+            .reparse(&f.view, crate::platform::test_parser())
+            .unwrap();
+        f.wait(|f| f.view.read_recover().entries.len() == 1);
+        assert_eq!(f.view.read_recover().entries[0].field("host"), "host");
+        assert_eq!(f.capture.status().path.unwrap(), path);
+        assert_eq!(std::fs::read(&path).unwrap(), b"host ERROR broken\n");
+        let output = f.root.join("filtered.log");
+        assert_eq!(old.export(&output).unwrap(), 0);
+        let new = f.capture.export_snapshot(filter).unwrap();
+        assert_eq!(new.export(&output).unwrap(), 1);
+        assert_eq!(std::fs::read(output).unwrap(), b"host ERROR broken\n");
+    }
     struct Fixture {
         capture: CaptureSession,
         view: LogView,
@@ -485,8 +554,10 @@ mod tests {
         fn start(&mut self, command: &str) -> Result<(), StartError> {
             self.capture.start(
                 StartOptions {
-                    transport: Transport::Adb,
-                    binary: Some("/bin/sh"),
+                    transport: TransportConfig {
+                        bin: "/bin/sh".into(),
+                        ..Default::default()
+                    },
                     device: None,
                     command,
                     directory: Some(self.root.clone()),
@@ -539,8 +610,10 @@ mod tests {
         let generation = f.view.read_recover().source_generation;
         let result = f.capture.start(
             StartOptions {
-                transport: Transport::Adb,
-                binary: Some("/definitely/missing/connector"),
+                transport: TransportConfig {
+                    bin: "/definitely/missing/connector".into(),
+                    ..Default::default()
+                },
                 device: None,
                 command: "logcat",
                 directory: Some(f.root.clone()),
@@ -570,8 +643,10 @@ mod tests {
         let mut failed = None;
         let result = f.capture.start_with_preview(
             StartOptions {
-                transport: Transport::Adb,
-                binary: Some("/bin/sh"),
+                transport: TransportConfig {
+                    bin: "/bin/sh".into(),
+                    ..Default::default()
+                },
                 device: None,
                 command: "-c 'printf started; exec sleep 30'",
                 directory: Some(f.root.clone()),

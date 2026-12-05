@@ -15,7 +15,9 @@ use crate::paged_file;
 use crate::recording;
 #[cfg(test)]
 use crate::recording::Recording;
-use crate::transport::{self, Transport};
+#[cfg(test)]
+use crate::transport::Transport;
+use crate::transport::{self, TransportConfig};
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use egui::text::LayoutJob;
@@ -51,7 +53,7 @@ enum SaveOutcome {
 }
 
 struct DeviceRefresh {
-    transport: Transport,
+    transport: String,
     rx: Receiver<Result<Vec<String>, String>>,
 }
 
@@ -59,6 +61,9 @@ pub struct App {
     pub cfg: Config,
     pub model: LogView,
     pub status: String,
+    platform_error: Option<String>,
+    hidden_fields: HashSet<String>,
+    field_widths: std::collections::HashMap<String, f32>,
     pub ui: UiState,
 
     pub selected_rows: HashSet<usize>,
@@ -92,8 +97,8 @@ pub struct App {
     devices_probed: bool,
     pub selected_device: String,
     pub selected_cmd: String,
-    /// Device-connector backend (adb / hdc). Chosen in the toolbar, persisted.
-    pub transport: Transport,
+    /// Configured transport key. Explicit platforms override this selection.
+    pub transport: String,
     pub auto_scroll: bool,
     /// Resident budget for the in-memory log, sampled once at startup
     /// (see [`crate::memory`]).
@@ -252,6 +257,7 @@ pub struct PickerState {
 impl UiState {
     /// Number of currently-visible table columns. Used to forbid hiding the last
     /// one, which would leave an empty, unusable table.
+    #[cfg(test)]
     fn visible_column_count(&self) -> usize {
         [
             self.col_bookmark,
@@ -374,7 +380,7 @@ impl App {
     /// Takes an `egui::Context` (not the eframe `CreationContext`) and an
     /// already-loaded `Config` so tests can inject a default config without
     /// touching the user's real config file or spawning a device probe.
-    fn from_ctx(ctx: &egui::Context, cfg: Config, initial_file: Option<PathBuf>) -> Self {
+    fn from_ctx(ctx: &egui::Context, mut cfg: Config, initial_file: Option<PathBuf>) -> Self {
         apply_theme(ctx, &cfg.view.theme);
         tune_table_visuals(ctx);
         init_i18n();
@@ -388,6 +394,27 @@ impl App {
         // shortcuts to change the table font size, so disable egui's handler and
         // implement our own in `update()`.
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        config::ensure_transports(&mut cfg);
+        config::ensure_platforms(&mut cfg);
+        let transport = cfg
+            .platforms
+            .get(&cfg.view.platform)
+            .map(|platform| platform.transport.clone())
+            .unwrap_or_else(|| cfg.device.transport.clone());
+        let commands = cfg.commands_for(&cfg.view.platform, &transport);
+        let selected_cmd =
+            if !cfg.device.selected_cmd.is_empty() && commands.contains(&cfg.device.selected_cmd) {
+                cfg.device.selected_cmd.clone()
+            } else {
+                commands.first().cloned().unwrap_or_default()
+            };
+        cfg.device.transport = transport.clone();
+        cfg.device.selected_cmd = selected_cmd.clone();
+        let compiled =
+            crate::platform::Parser::compile(&cfg.platforms, &cfg.view.platform, &selected_cmd);
+        let platform_error = compiled.as_ref().err().cloned().or_else(|| {
+            (!cfg.transports.contains_key(&transport)).then(|| missing_transport_error(&transport))
+        });
         let ui = UiState::from_config(&cfg);
         // Local-file loaders use this throttled channel. Device output is written
         // directly to disk and has a separate, single-slot preview channel.
@@ -395,18 +422,6 @@ impl App {
         // Snapshot of the settings as loaded, so the autosave below only writes
         // when something actually changed.
         let last_saved_config = toml::to_string(&cfg).unwrap_or_default();
-        // Restore the last-used command/device; fall back to the first command
-        // of the saved backend / "(any)" device when not previously saved.
-        let transport = cfg.device.transport;
-        let selected_cmd = if !cfg.device.selected_cmd.is_empty() {
-            cfg.device.selected_cmd.clone()
-        } else {
-            cfg.device
-                .commands(transport)
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "logcat -v threadtime".into())
-        };
         let selected_device = cfg.device.selected_device.clone();
         // Prime caches from the initial config so the first frame doesn't reallocate.
         let init_hl_raw = if ui.highlight_on {
@@ -435,7 +450,13 @@ impl App {
         let model = LogView::new(ui.to_filter_spec(), log_budget, line_rx, move || {
             notify.request_repaint()
         });
+        if let Ok(parser) = compiled {
+            model.set_parser(parser);
+        }
         let mut app = Self {
+            platform_error,
+            hidden_fields: HashSet::new(),
+            field_widths: std::collections::HashMap::new(),
             cfg,
             model,
             status: String::new(),
@@ -553,7 +574,13 @@ impl App {
         // background load — avoids TOCTOU (open-to-use race) and eliminates the
         // duplicate open in the reader thread.
         let file = std::fs::File::open(path)?;
-        if allow_paged && paged_file::should_page(path, self.log_budget)? {
+        if allow_paged
+            && paged_file::should_page_with_fields(
+                path,
+                self.log_budget,
+                self.model.parser().extra_bytes(),
+            )?
+        {
             if self.encoding_choice() != EncodingChoice::Utf8 {
                 return Err(anyhow!(tr!("paged_utf8_only")));
             }
@@ -665,10 +692,11 @@ impl App {
 
     fn open_paged_file(&mut self, path: &Path) -> Result<()> {
         let ctx = self.ctx.clone();
-        let document = PagedDocument::open(
+        let document = PagedDocument::open_with_parser(
             path,
             self.paged_file_budget,
             paged_file::Notify::new(move || ctx.request_repaint()),
+            self.model.parser(),
         )?;
         self.stop_session();
         self.retire_recording();
@@ -1033,13 +1061,20 @@ fn permanent_read_error(e: &std::io::Error) -> bool {
         .is_some_and(|inner| inner.is::<PermanentTailReadError>())
 }
 
+fn missing_transport_error(key: &str) -> String {
+    tr!("status_transport_missing", { transport: key })
+}
+
 impl App {
-    /// Binary path override for the current transport (adb_path / hdc_path).
-    fn transport_override(&self) -> Option<String> {
+    fn transport_config(&self) -> Option<TransportConfig> {
+        self.cfg.transport(&self.transport).cloned()
+    }
+
+    fn transport_binary(&self) -> String {
         self.cfg
-            .device
-            .binary_override(self.transport)
-            .map(str::to_string)
+            .transport(&self.transport)
+            .map(|transport| transport.bin.clone())
+            .unwrap_or_else(|| self.transport.clone())
     }
 
     /// Start (or restart) a streaming session for the selected transport, device,
@@ -1068,12 +1103,14 @@ impl App {
         if self.closing {
             return;
         }
-        let binary = self.transport_override();
+        let Some(transport) = self.transport_config() else {
+            self.status = missing_transport_error(&self.transport);
+            return;
+        };
         let result = start(
             &mut self.capture,
             StartOptions {
-                transport: self.transport,
-                binary: binary.as_deref(),
+                transport,
                 device: (!self.selected_device.is_empty())
                     .then(|| transport::device_serial(&self.selected_device)),
                 command: &self.selected_cmd,
@@ -1096,19 +1133,19 @@ impl App {
                 self.record_full_reported = false;
                 self.reset_row_view();
                 self.notify_filter();
-                self.status = tr!("status_dev_started", { tool: self.transport.binary(), cmd: &self.selected_cmd });
+                self.status = tr!("status_dev_started", { tool: self.transport_binary(), cmd: &self.selected_cmd });
             }
             Err(StartError::Recording(e)) => {
                 self.status = tr!("status_recording_failed", { e: &e.to_string() })
             }
             Err(StartError::Device(e)) => {
-                self.status = tr!("status_dev_start_failed", { tool: self.transport.binary(), e: &e.to_string() })
+                self.status = tr!("status_dev_start_failed", { tool: self.transport_binary(), e: &e.to_string() })
             }
         }
     }
     fn stop_session(&mut self) {
         if self.capture.stop() {
-            self.status = tr!("status_dev_stopped", { tool: self.transport.binary() });
+            self.status = tr!("status_dev_stopped", { tool: self.transport_binary() });
         }
     }
     fn toggle_pause(&mut self) {
@@ -1152,14 +1189,14 @@ impl App {
                 CaptureEvent::RecordingFailed(e) => tr!("status_recording_failed", { e: &e }),
                 CaptureEvent::PreviewFailed(e) => tr!("status_preview_failed", { e: &e }),
                 CaptureEvent::ReadFailed(e) => {
-                    tr!("status_dev_read_failed", { tool: self.transport.binary(), e: &e })
+                    tr!("status_dev_read_failed", { tool: self.transport_binary(), e: &e })
                 }
                 CaptureEvent::Notice(e) => tr!("status_dev_notice", { e: &e }),
                 CaptureEvent::Ended(e) if e.is_empty() => {
-                    tr!("status_dev_ended", { tool: self.transport.binary() })
+                    tr!("status_dev_ended", { tool: self.transport_binary() })
                 }
                 CaptureEvent::Ended(e) => {
-                    tr!("status_dev_ended_err", { tool: self.transport.binary(), e: &e })
+                    tr!("status_dev_ended_err", { tool: self.transport_binary(), e: &e })
                 }
             };
         }
@@ -1204,40 +1241,164 @@ impl App {
         self.cached_picker_col = None;
     }
 
+    fn select_platform(&mut self, selected: String) -> Result<()> {
+        self.apply_parser_selection(selected, None)
+    }
+
+    fn select_command(&mut self, command: String) -> Result<()> {
+        self.apply_parser_selection(self.cfg.view.platform.clone(), Some(command))
+    }
+
+    fn apply_parser_selection(
+        &mut self,
+        platform: String,
+        requested_command: Option<String>,
+    ) -> Result<()> {
+        let transport = self
+            .cfg
+            .platforms
+            .get(&platform)
+            .map(|platform| platform.transport.clone())
+            .unwrap_or_else(|| self.cfg.device.transport.clone());
+        let commands = self.cfg.commands_for(&platform, &transport);
+        let command = requested_command.unwrap_or_else(|| {
+            if commands.contains(&self.selected_cmd) {
+                self.selected_cmd.clone()
+            } else {
+                commands.first().cloned().unwrap_or_default()
+            }
+        });
+        if !commands.contains(&command) {
+            return Err(anyhow!(
+                "Unknown command {command:?} for log platform {platform}"
+            ));
+        }
+        let parser = crate::platform::Parser::compile(&self.cfg.platforms, &platform, &command)
+            .map_err(|e| anyhow!(e))?;
+        let path = self.model.read_recover().file_path.clone();
+        self.capture.reparse(&self.model, parser)?;
+        // A failed reopen must not later publish pages parsed with the old rules.
+        self.paged = None;
+        let transport_changed = self.transport != transport;
+        self.cfg.view.platform = platform;
+        self.cfg.device.transport = transport.clone();
+        self.cfg.device.selected_cmd = command.clone();
+        self.transport = transport;
+        self.selected_cmd = command;
+        self.platform_error = self
+            .transport_config()
+            .is_none()
+            .then(|| missing_transport_error(&self.transport));
+        self.hidden_fields.clear();
+        self.reset_row_view();
+        self.reset_column_filters();
+        if transport_changed {
+            self.selected_device.clear();
+            self.devices.clear();
+            self.refresh_devices(self.ctx.clone());
+        }
+        if let Some(path) = path {
+            self.open_file(&path)?;
+        }
+        self.notify_filter();
+        Ok(())
+    }
+
+    fn column_keys(&self) -> Vec<String> {
+        if let Some(command) = self
+            .cfg
+            .platforms
+            .get(&self.cfg.view.platform)
+            .and_then(|platform| platform.command(&self.selected_cmd))
+        {
+            std::iter::once("line".to_owned())
+                .chain(std::iter::once("bookmark".to_owned()))
+                .chain(command.columns.iter().cloned())
+                .collect()
+        } else {
+            [
+                "line", "date", "time", "level", "pid", "tid", "uid", "tag", "bookmark", "message",
+            ]
+            .map(str::to_owned)
+            .to_vec()
+        }
+    }
+    fn column_visible(&self, key: &str) -> bool {
+        if !self.cfg.view.platform.is_empty() && !["line", "bookmark"].contains(&key) {
+            return !self.hidden_fields.contains(key);
+        }
+        match key {
+            "line" => self.ui.col_line,
+            "date" => self.ui.col_date,
+            "time" => self.ui.col_time,
+            "level" => self.ui.col_loglv,
+            "pid" => self.ui.col_pid,
+            "tid" => self.ui.col_thread,
+            "uid" => self.ui.col_uid,
+            "tag" => self.ui.col_tag,
+            "bookmark" => self.ui.col_bookmark,
+            "message" => self.ui.col_message,
+            _ => !self.hidden_fields.contains(key),
+        }
+    }
+    fn set_column_visible(&mut self, key: &str, visible: bool) {
+        if !self.cfg.view.platform.is_empty() && !["line", "bookmark"].contains(&key) {
+            if visible {
+                self.hidden_fields.remove(key);
+            } else {
+                self.hidden_fields.insert(key.to_owned());
+            }
+            return;
+        }
+        match key {
+            "line" => self.ui.col_line = visible,
+            "date" => self.ui.col_date = visible,
+            "time" => self.ui.col_time = visible,
+            "level" => self.ui.col_loglv = visible,
+            "pid" => self.ui.col_pid = visible,
+            "tid" => self.ui.col_thread = visible,
+            "uid" => self.ui.col_uid = visible,
+            "tag" => self.ui.col_tag = visible,
+            "bookmark" => self.ui.col_bookmark = visible,
+            "message" => self.ui.col_message = visible,
+            _ => {}
+        }
+    }
+    fn column_slot(key: &str) -> Option<usize> {
+        [
+            "line", "date", "time", "level", "pid", "tid", "uid", "tag", "bookmark", "message",
+        ]
+        .iter()
+        .position(|k| *k == key)
+    }
+    fn column_title(&self, key: &str) -> String {
+        // Only viewer-owned columns have translated labels. Log-field titles
+        // are their configured names, including in automatic format mode.
+        match key {
+            "line" => tr!("col_line"),
+            "bookmark" => tr!("col_mark"),
+            _ => key.to_owned(),
+        }
+    }
+    fn cell_text(&self, entry: &crate::model::LogEntry, key: &str) -> String {
+        match key {
+            "line" => entry.line_no.to_string(),
+            "level" if self.cfg.view.platform.is_empty() => entry.level.as_char().to_string(),
+            _ => entry.field(key).to_owned(),
+        }
+    }
+
     /// Tab-separated text of an entry's *visible* columns, in display order, so a
     /// copied row matches what the table shows. Notably this omits a hidden column
     /// (e.g. the UID column, off by default) instead of emitting an empty field —
     /// otherwise a normal log copies as `…tid\t\ttag…` with a phantom column.
     fn visible_row_text(&self, e: &crate::model::LogEntry) -> String {
-        let mut fields: Vec<String> = Vec::with_capacity(9);
-        if self.ui.col_line {
-            fields.push(e.line_no.to_string());
-        }
-        if self.ui.col_date {
-            fields.push(e.date().to_string());
-        }
-        if self.ui.col_time {
-            fields.push(e.time().to_string());
-        }
-        if self.ui.col_loglv {
-            fields.push(e.level.as_char().to_string());
-        }
-        if self.ui.col_pid {
-            fields.push(e.pid().to_string());
-        }
-        if self.ui.col_thread {
-            fields.push(e.tid().to_string());
-        }
-        if self.ui.col_uid {
-            fields.push(e.uid().to_string());
-        }
-        if self.ui.col_tag {
-            fields.push(e.tag().to_string());
-        }
-        if self.ui.col_message {
-            fields.push(e.message().to_string());
-        }
-        fields.join("\t")
+        self.column_keys()
+            .iter()
+            .filter(|name| self.column_visible(name) && *name != "bookmark")
+            .map(|name| self.cell_text(e, name))
+            .collect::<Vec<_>>()
+            .join("\t")
     }
 
     fn copy_selected_rows_text(&self) -> String {
@@ -1554,21 +1715,25 @@ impl App {
         {
             return;
         }
-        let tsp = self.transport;
-        let override_path = self.transport_override();
+        let tsp = self.transport.clone();
+        let Some(config) = self.transport_config() else {
+            self.device_refresh = None;
+            self.devices.clear();
+            self.status = missing_transport_error(&tsp);
+            return;
+        };
         let (tx, rx) = bounded(1);
         self.device_refresh = Some(DeviceRefresh { transport: tsp, rx });
         if let Err(e) = thread::Builder::new()
             .name("device-list".into())
             .spawn(move || {
-                let result = transport::list_devices(tsp, override_path.as_deref())
-                    .map_err(|e| e.to_string());
+                let result = transport::list_devices(config, None).map_err(|e| e.to_string());
                 let _ = tx.send(result);
                 ctx.request_repaint();
             })
         {
             self.device_refresh = None;
-            self.status = tr!("status_dev_devices_failed", { tool: self.transport.binary(), e: &format!("{e}") });
+            self.status = tr!("status_dev_devices_failed", { tool: self.transport_binary(), e: &format!("{e}") });
         }
     }
 
@@ -1597,7 +1762,7 @@ impl App {
                     self.status = if n == 0 {
                         tr!("status_dev_devices_zero")
                     } else {
-                        tr!("status_dev_devices", { tool: self.transport.binary(), n: n })
+                        tr!("status_dev_devices", { tool: self.transport_binary(), n: n })
                     };
                 }
             }
@@ -1605,7 +1770,7 @@ impl App {
                 self.devices.clear();
                 if may_report {
                     self.status = tr!("status_dev_devices_failed", {
-                        tool: self.transport.binary(),
+                        tool: self.transport_binary(),
                         e: &e
                     });
                 }
@@ -1633,7 +1798,7 @@ impl App {
             Err(crossbeam_channel::TryRecvError::Disconnected) => {
                 self.device_refresh = None;
                 self.status = tr!("status_dev_devices_failed", {
-                    tool: self.transport.binary(),
+                    tool: self.transport_binary(),
                     e: &"device probe terminated unexpectedly".to_string()
                 });
             }
@@ -2839,7 +3004,7 @@ impl App {
         self.cfg.view.columns = self.cached_col_widths;
         self.cfg.device.selected_cmd = self.selected_cmd.clone();
         self.cfg.device.selected_device = self.selected_device.clone();
-        self.cfg.device.transport = self.transport;
+        self.cfg.device.transport = self.transport.clone();
     }
 
     fn ui_menu_bar(&mut self, ui: &mut egui::Ui) {
@@ -2969,63 +3134,25 @@ impl App {
 
                 ui.menu_button(tr!("m_view"), |ui| {
                     ui.menu_button(tr!("columns"), |ui| {
-                        // Keep at least one column visible: when only one remains,
-                        // disable its checkbox so it can't be unchecked (hiding
-                        // every column leaves an empty, dead-looking table).
-                        let only_one = self.ui.visible_column_count() == 1;
-                        ui.add_enabled(
-                            !(only_one && self.ui.col_bookmark),
-                            egui::Checkbox::new(&mut self.ui.col_bookmark, tr!("col_mark")),
-                        )
-                        .on_hover_text(tr!("col_mark_hover"));
-                        ui.add_enabled(
-                            !(only_one && self.ui.col_line),
-                            egui::Checkbox::new(&mut self.ui.col_line, tr!("col_line")),
-                        );
-                        ui.add_enabled(
-                            !(only_one && self.ui.col_date),
-                            egui::Checkbox::new(&mut self.ui.col_date, tr!("col_date")),
-                        );
-                        ui.add_enabled(
-                            !(only_one && self.ui.col_time),
-                            egui::Checkbox::new(&mut self.ui.col_time, tr!("col_time")),
-                        );
-                        ui.add_enabled(
-                            !(only_one && self.ui.col_loglv),
-                            egui::Checkbox::new(&mut self.ui.col_loglv, tr!("col_lv")),
-                        );
-                        ui.add_enabled(
-                            !(only_one && self.ui.col_pid),
-                            egui::Checkbox::new(&mut self.ui.col_pid, tr!("col_pid")),
-                        );
-                        ui.add_enabled(
-                            !(only_one && self.ui.col_thread),
-                            egui::Checkbox::new(&mut self.ui.col_thread, tr!("col_thread")),
-                        );
-                        ui.add_enabled(
-                            !(only_one && self.ui.col_uid),
-                            egui::Checkbox::new(&mut self.ui.col_uid, tr!("col_uid")),
-                        );
-                        ui.add_enabled(
-                            !(only_one && self.ui.col_tag),
-                            egui::Checkbox::new(&mut self.ui.col_tag, tr!("col_tag")),
-                        );
-                        ui.add_enabled(
-                            !(only_one && self.ui.col_message),
-                            egui::Checkbox::new(&mut self.ui.col_message, tr!("col_msg")),
-                        );
+                        let keys = self.column_keys();
+                        let count = keys.iter().filter(|key| self.column_visible(key)).count();
+                        for key in &keys {
+                            let mut visible = self.column_visible(key);
+                            if ui
+                                .add_enabled(
+                                    !(count == 1 && visible),
+                                    egui::Checkbox::new(&mut visible, self.column_title(key)),
+                                )
+                                .changed()
+                            {
+                                self.set_column_visible(key, visible);
+                            }
+                        }
                         ui.separator();
                         if ui.button(tr!("show_all")).clicked() {
-                            self.ui.col_bookmark = true;
-                            self.ui.col_line = true;
-                            self.ui.col_date = true;
-                            self.ui.col_time = true;
-                            self.ui.col_loglv = true;
-                            self.ui.col_pid = true;
-                            self.ui.col_thread = true;
-                            self.ui.col_uid = true;
-                            self.ui.col_tag = true;
-                            self.ui.col_message = true;
+                            for key in &keys {
+                                self.set_column_visible(key, true);
+                            }
                             ui.close();
                         }
                     });
@@ -3160,56 +3287,92 @@ impl App {
                 });
             });
 
-            // Row 3: transport + adb/hdc toolbar + Goto + Auto-scroll
+            // Row 3: platform → command → device. An explicit platform owns its
+            // transport; the transport picker is only needed in automatic mode.
             ui.horizontal_wrapped(|ui| {
-                let running = self.capture.status().running;
-                // Transport picker: adb (Android) vs hdc (HarmonyOS). Switching
-                // changes the binary, the device-list command, and the -s/-t flag.
-                let mut new_transport = self.transport;
-                egui::ComboBox::from_id_salt("transport")
-                    .selected_text(self.transport.label())
+                if let Some(error) = &self.platform_error {
+                    ui.colored_label(Color32::RED, error);
+                }
+                let mut selected = self.cfg.view.platform.clone();
+                let platform_name = |name: &str| {
+                    self.cfg
+                        .platforms
+                        .get(name)
+                        .map(|platform| {
+                            if platform.name.is_empty() {
+                                name.to_owned()
+                            } else {
+                                platform.name.clone()
+                            }
+                        })
+                        .unwrap_or_else(|| name.to_owned())
+                };
+                egui::ComboBox::from_id_salt("log_platform")
+                    .selected_text(if selected.is_empty() {
+                        tr!("platform_auto")
+                    } else {
+                        platform_name(&selected)
+                    })
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut new_transport,
-                            Transport::Adb,
-                            Transport::Adb.label(),
-                        );
-                        ui.selectable_value(
-                            &mut new_transport,
-                            Transport::Hdc,
-                            Transport::Hdc.label(),
-                        );
+                        ui.selectable_value(&mut selected, String::new(), tr!("platform_auto"));
+                        for name in self.cfg.platforms.keys() {
+                            ui.selectable_value(&mut selected, name.clone(), platform_name(name));
+                        }
                     });
-                if new_transport != self.transport {
-                    self.transport = new_transport;
-                    // Devices/keys differ per backend — drop the stale selection
-                    // and re-probe with the new transport's list command.
-                    self.selected_device.clear();
-                    self.devices.clear();
-                    // Also switch the command to one for the new backend (e.g.
-                    // hilog for HarmonyOS) instead of leaving a logcat command
-                    // selected that hdc can't run.
-                    let new_cmds = self.cfg.device.commands(new_transport);
-                    if !new_cmds.iter().any(|c| c == &self.selected_cmd) {
-                        self.selected_cmd = new_cmds.first().cloned().unwrap_or_default();
+                if selected != self.cfg.view.platform {
+                    if let Err(error) = self.select_platform(selected) {
+                        self.platform_error = Some(error.to_string());
                     }
-                    self.refresh_devices(ctx.clone());
+                }
+                let running = self.capture.status().running;
+                if self.cfg.view.platform.is_empty() {
+                    let mut new_transport = self.transport.clone();
+                    egui::ComboBox::from_id_salt("transport")
+                        .selected_text(&new_transport)
+                        .width(120.0)
+                        .show_ui(ui, |ui| {
+                            for key in self.cfg.transports.keys() {
+                                ui.selectable_value(&mut new_transport, key.clone(), key);
+                            }
+                        });
+                    if new_transport != self.transport {
+                        self.transport = new_transport.clone();
+                        self.cfg.device.transport = new_transport.clone();
+                        self.selected_device.clear();
+                        self.devices.clear();
+                        let commands = self.cfg.commands_for("", &new_transport);
+                        if !commands.contains(&self.selected_cmd) {
+                            self.selected_cmd = commands.first().cloned().unwrap_or_default();
+                            self.cfg.device.selected_cmd = self.selected_cmd.clone();
+                        }
+                        self.refresh_devices(ctx.clone());
+                    }
+                } else {
+                    ui.label(self.transport_binary());
                 }
                 ui.separator();
-                let cmds = self.cfg.device.commands(self.transport).to_vec();
+                let cmds = self
+                    .cfg
+                    .commands_for(&self.cfg.view.platform, &self.transport);
+                let mut command = self.selected_cmd.clone();
                 ui.label(tr!("cmd"));
                 egui::ComboBox::from_id_salt("cmd")
-                    .selected_text(transport::display_command(&self.selected_cmd).as_ref())
+                    .selected_text(transport::display_command(&command).as_ref())
                     .width(260.0)
                     .show_ui(ui, |ui| {
                         for c in &cmds {
                             ui.selectable_value(
-                                &mut self.selected_cmd,
+                                &mut command,
                                 c.clone(),
                                 transport::display_command(c).into_owned(),
                             );
                         }
                     });
+                if command != self.selected_cmd {
+                    if let Err(error) = self.select_command(command) {
+                        self.platform_error = Some(error.to_string());
+                    }
+                }
                 ui.label(tr!("device"));
                 let devices = self.devices.clone();
                 egui::ComboBox::from_id_salt("device")
@@ -3576,30 +3739,19 @@ impl App {
             let highlight_tokens: &[String] = &self.cached_highlight_tokens;
             let find_tokens: &[String] = &self.cached_find_tokens;
 
-            let (cl, cd, ct, clv, cpi, cth, cui, cta, cmk, cms) = (
-                tr!("col_line"),
-                tr!("col_date"),
-                tr!("col_time"),
-                tr!("col_lv"),
-                tr!("col_pid"),
-                tr!("col_thread"),
-                tr!("col_uid"),
-                tr!("col_tag"),
-                tr!("col_mark"),
-                tr!("col_message"),
-            );
-            let cols_show: [(bool, &str, f32); 10] = [
-                (self.ui.col_line, &cl, self.cached_col_widths[0]),
-                (self.ui.col_date, &cd, self.cached_col_widths[1]),
-                (self.ui.col_time, &ct, self.cached_col_widths[2]),
-                (self.ui.col_loglv, &clv, self.cached_col_widths[3]),
-                (self.ui.col_pid, &cpi, self.cached_col_widths[4]),
-                (self.ui.col_thread, &cth, self.cached_col_widths[5]),
-                (self.ui.col_uid, &cui, self.cached_col_widths[6]),
-                (self.ui.col_tag, &cta, self.cached_col_widths[7]),
-                (self.ui.col_bookmark, &cmk, self.cached_col_widths[8]),
-                (self.ui.col_message, &cms, self.cached_col_widths[9]),
-            ];
+            let column_keys = self.column_keys();
+            let cols_show: Vec<(bool, String, f32)> = column_keys
+                .iter()
+                .map(|key| {
+                    (
+                        self.column_visible(key),
+                        self.column_title(key),
+                        Self::column_slot(key)
+                            .map(|i| self.cached_col_widths[i])
+                            .unwrap_or_else(|| *self.field_widths.get(key).unwrap_or(&120.0)),
+                    )
+                })
+                .collect();
             let last_visible = cols_show.iter().rposition(|(v, _, _)| *v);
             let table_available_height = ui.available_height();
             let mut table = TableBuilder::new(ui)
@@ -3655,38 +3807,12 @@ impl App {
             // 10-slot cached_col_widths array below (visible columns only).
             let mut new_col_widths: Option<Vec<f32>> = None;
 
-            // Column meta for header interactions
-            #[derive(Clone, Copy)]
-            enum ColKind {
-                Line,
-                Date,
-                Time,
-                Lv,
-                Pid,
-                Thread,
-                Uid,
-                Tag,
-                Bookmark,
-                Message,
-            }
-            let col_kinds: [ColKind; 10] = [
-                ColKind::Line,
-                ColKind::Date,
-                ColKind::Time,
-                ColKind::Lv,
-                ColKind::Pid,
-                ColKind::Thread,
-                ColKind::Uid,
-                ColKind::Tag,
-                ColKind::Bookmark,
-                ColKind::Message,
-            ];
-            let picker_of = |k: ColKind| -> Option<PickerCol> {
-                match k {
-                    ColKind::Lv => Some(PickerCol::Level),
-                    ColKind::Pid => Some(PickerCol::Pid),
-                    ColKind::Thread => Some(PickerCol::Tid),
-                    ColKind::Tag => Some(PickerCol::Tag),
+            let picker_of = |key: &str| -> Option<PickerCol> {
+                match key {
+                    "level" => Some(PickerCol::Level),
+                    "pid" => Some(PickerCol::Pid),
+                    "tid" => Some(PickerCol::Tid),
+                    "tag" => Some(PickerCol::Tag),
                     _ => None,
                 }
             };
@@ -3705,8 +3831,7 @@ impl App {
                         if !*visible {
                             continue;
                         }
-                        let kind = col_kinds[i];
-                        let pk = picker_of(kind);
+                        let pk = picker_of(&column_keys[i]);
                         // Dropdown marker: use ▼ (U+25BC) — a universally recognized
                         // "click for menu" symbol rendered from the Proportional
                         // font fallback chain (Monospace now mirrors Proportional).
@@ -3777,40 +3902,18 @@ impl App {
                                     .font(font.clone())
                                     .color(Color32::DARK_GRAY)
                             };
-                            if self.ui.col_line {
-                                row.col(|_| {});
-                            }
-                            if self.ui.col_date {
-                                row.col(|_| {});
-                            }
-                            if self.ui.col_time {
-                                row.col(|_| {});
-                            }
-                            if self.ui.col_loglv {
+                            for (key, (visible, _, _)) in column_keys.iter().zip(&cols_show) {
+                                if !visible {
+                                    continue;
+                                }
                                 row.col(|ui| {
-                                    ui.add(egui::Label::new(text("I")).truncate());
-                                });
-                            }
-                            if self.ui.col_pid {
-                                row.col(|_| {});
-                            }
-                            if self.ui.col_thread {
-                                row.col(|_| {});
-                            }
-                            if self.ui.col_uid {
-                                row.col(|_| {});
-                            }
-                            if self.ui.col_tag {
-                                row.col(|ui| {
-                                    ui.add(egui::Label::new(text(&shortcut.tag)).truncate());
-                                });
-                            }
-                            if self.ui.col_bookmark {
-                                row.col(|_| {});
-                            }
-                            if self.ui.col_message {
-                                row.col(|ui| {
-                                    ui.add(egui::Label::new(text(&shortcut.message)).truncate());
+                                    let value = match key.as_str() {
+                                        "level" => "I",
+                                        "tag" => &shortcut.tag,
+                                        "message" => &shortcut.message,
+                                        _ => "",
+                                    };
+                                    ui.add(egui::Label::new(text(value)).truncate());
                                 });
                             }
                         });
@@ -3837,131 +3940,149 @@ impl App {
                             );
                         };
 
-                        if self.ui.col_line {
-                            row.col(|ui| {
-                                render(ui, &e.line_no.to_string());
-                            });
-                        }
-                        if self.ui.col_date {
-                            row.col(|ui| {
-                                render(ui, e.date());
-                            });
-                        }
-                        if self.ui.col_time {
-                            row.col(|ui| {
-                                render(ui, e.time());
-                            });
-                        }
-                        if self.ui.col_loglv {
-                            row.col(|ui| {
-                                render(ui, &e.level.as_char().to_string());
-                            });
-                        }
-                        if self.ui.col_pid {
-                            row.col(|ui| {
-                                render(ui, e.pid());
-                            });
-                        }
-                        if self.ui.col_thread {
-                            row.col(|ui| {
-                                render(ui, e.tid());
-                            });
-                        }
-                        if self.ui.col_uid {
-                            row.col(|ui| {
-                                render(ui, e.uid());
-                            });
-                        }
-                        if self.ui.col_tag {
-                            // Render a plain (non-interactive) label so the *cell*
-                            // keeps the pointer hover — an inner Sense::click label
-                            // would steal it and kill the row-hover highlight.
-                            let (_, resp) = row.col(|ui| {
-                                if use_highlight {
-                                    let job = build_highlighted(
-                                        e.tag(),
-                                        highlight_tokens,
-                                        find_tokens,
-                                        col,
-                                        font.clone(),
-                                        highlight_palette,
-                                    );
-                                    ui.add(egui::Label::new(job).truncate());
-                                } else {
-                                    render(ui, e.tag());
+                        for (key, (visible, _, _)) in column_keys.iter().zip(&cols_show) {
+                            if !visible {
+                                continue;
+                            }
+                            match key.as_str() {
+                                "line" => {
+                                    row.col(|ui| {
+                                        render(ui, &e.line_no.to_string());
+                                    });
                                 }
-                            });
-                            if alt && resp.clicked() {
-                                alt_left_tag = Some(e.tag().to_string());
-                            } else if resp.clicked() {
-                                // Plain click on the Tag cell selects the row.
-                                clicked_row = Some(row_idx);
-                            }
-                            if resp.double_clicked() {
-                                double_clicked_row = Some(row_idx);
-                            }
-                            if alt && resp.secondary_clicked() {
-                                alt_right_tag = Some(e.tag().to_string());
-                            }
-                        }
-                        if self.ui.col_bookmark {
-                            row.col(|ui| {
-                                if is_bookmarked {
-                                    ui.add(egui::Label::new(
-                                        egui::RichText::new("★")
-                                            .font(font.clone())
-                                            .color(Color32::from_rgb(80, 140, 255)),
-                                    ));
+                                "date" => {
+                                    row.col(|ui| {
+                                        render(ui, e.date());
+                                    });
                                 }
-                            });
-                        }
-                        if self.ui.col_message {
-                            let (_, resp) = row.col(|ui| {
-                                if use_highlight {
-                                    let job = build_highlighted(
-                                        e.message(),
-                                        highlight_tokens,
-                                        find_tokens,
-                                        col,
-                                        font.clone(),
-                                        highlight_palette,
-                                    );
-                                    ui.add(egui::Label::new(job).truncate());
-                                } else {
-                                    render(ui, e.message());
+                                "time" => {
+                                    row.col(|ui| {
+                                        render(ui, e.time());
+                                    });
                                 }
-                            });
-                            // The cell senses clicks (table Sense::click); a plain
-                            // left-click selects the row.
-                            if resp.clicked() {
-                                clicked_row = Some(row_idx);
-                            }
-                            if resp.double_clicked() {
-                                double_clicked_row = Some(row_idx);
-                            }
-                            resp.context_menu(|ui| {
-                                if ui.button(tr!("copy_message")).clicked() {
-                                    if self.selected_rows.len() > 1 {
-                                        copy_cell_text = Some(Self::copy_selected_column_text(
-                                            entries,
-                                            filtered,
-                                            &self.selected_rows,
-                                            |e| e.message(),
-                                        ));
-                                    } else {
-                                        copy_cell_text = Some(e.message().to_string());
+                                "level" => {
+                                    row.col(|ui| {
+                                        render(ui, &self.cell_text(e, "level"));
+                                    });
+                                }
+                                "pid" => {
+                                    row.col(|ui| {
+                                        render(ui, e.pid());
+                                    });
+                                }
+                                "tid" => {
+                                    row.col(|ui| {
+                                        render(ui, e.tid());
+                                    });
+                                }
+                                "uid" => {
+                                    row.col(|ui| {
+                                        render(ui, e.uid());
+                                    });
+                                }
+                                "tag" => {
+                                    // Render a plain (non-interactive) label so the *cell*
+                                    // keeps the pointer hover — an inner Sense::click label
+                                    // would steal it and kill the row-hover highlight.
+                                    let (_, resp) = row.col(|ui| {
+                                        if use_highlight {
+                                            let job = build_highlighted(
+                                                e.tag(),
+                                                highlight_tokens,
+                                                find_tokens,
+                                                col,
+                                                font.clone(),
+                                                highlight_palette,
+                                            );
+                                            ui.add(egui::Label::new(job).truncate());
+                                        } else {
+                                            render(ui, e.tag());
+                                        }
+                                    });
+                                    if alt && resp.clicked() {
+                                        alt_left_tag = Some(e.tag().to_string());
+                                    } else if resp.clicked() {
+                                        // Plain click on the Tag cell selects the row.
+                                        clicked_row = Some(row_idx);
                                     }
-                                    ui.close();
-                                }
-                                if ui.button(tr!("copy_row")).clicked() {
-                                    if self.selected_rows.len() > 1 {
-                                        copy_cell_text = Some(self.selected_rows_text(&model));
-                                    } else {
-                                        copy_cell_text = Some(self.visible_row_text(e));
+                                    if resp.double_clicked() {
+                                        double_clicked_row = Some(row_idx);
                                     }
-                                    ui.close();
+                                    if alt && resp.secondary_clicked() {
+                                        alt_right_tag = Some(e.tag().to_string());
+                                    }
                                 }
-                            });
+                                "bookmark" => {
+                                    row.col(|ui| {
+                                        if is_bookmarked {
+                                            ui.add(egui::Label::new(
+                                                egui::RichText::new("★")
+                                                    .font(font.clone())
+                                                    .color(Color32::from_rgb(80, 140, 255)),
+                                            ));
+                                        }
+                                    });
+                                }
+                                "message" => {
+                                    let (_, resp) = row.col(|ui| {
+                                        if use_highlight {
+                                            let job = build_highlighted(
+                                                e.message(),
+                                                highlight_tokens,
+                                                find_tokens,
+                                                col,
+                                                font.clone(),
+                                                highlight_palette,
+                                            );
+                                            ui.add(egui::Label::new(job).truncate());
+                                        } else {
+                                            render(ui, e.message());
+                                        }
+                                    });
+                                    // The cell senses clicks (table Sense::click); a plain
+                                    // left-click selects the row.
+                                    if resp.clicked() {
+                                        clicked_row = Some(row_idx);
+                                    }
+                                    if resp.double_clicked() {
+                                        double_clicked_row = Some(row_idx);
+                                    }
+                                    resp.context_menu(|ui| {
+                                        if ui.button(tr!("copy_message")).clicked() {
+                                            if self.selected_rows.len() > 1 {
+                                                copy_cell_text =
+                                                    Some(Self::copy_selected_column_text(
+                                                        entries,
+                                                        filtered,
+                                                        &self.selected_rows,
+                                                        |e| e.message(),
+                                                    ));
+                                            } else {
+                                                copy_cell_text = Some(e.message().to_string());
+                                            }
+                                            ui.close();
+                                        }
+                                        if ui.button(tr!("copy_row")).clicked() {
+                                            if self.selected_rows.len() > 1 {
+                                                copy_cell_text =
+                                                    Some(self.selected_rows_text(&model));
+                                            } else {
+                                                copy_cell_text = Some(self.visible_row_text(e));
+                                            }
+                                            ui.close();
+                                        }
+                                    });
+                                }
+                                _ => {
+                                    let (_, response) = row.col(|ui| render(ui, e.field(key)));
+                                    response.context_menu(|ui| {
+                                        if ui.button(tr!("copy_cell")).clicked() {
+                                            copy_cell_text = Some(e.field(key).to_owned());
+                                            ui.close();
+                                        }
+                                    });
+                                }
+                            }
                         }
 
                         let response = row.response();
@@ -3983,7 +4104,11 @@ impl App {
                 for (i, (visible, _, _)) in cols_show.iter().enumerate() {
                     if *visible {
                         if let Some(&w) = widths.get(wi) {
-                            self.cached_col_widths[i] = w;
+                            if let Some(slot) = Self::column_slot(&column_keys[i]) {
+                                self.cached_col_widths[slot] = w;
+                            } else {
+                                self.field_widths.insert(column_keys[i].clone(), w);
+                            }
                         }
                         wi += 1;
                     }
@@ -4040,19 +4165,7 @@ impl App {
 
             // Hide column requested from column-header context menu.
             if let Some(idx) = hide_col_idx {
-                match idx {
-                    0 => self.ui.col_line = false,
-                    1 => self.ui.col_date = false,
-                    2 => self.ui.col_time = false,
-                    3 => self.ui.col_loglv = false,
-                    4 => self.ui.col_pid = false,
-                    5 => self.ui.col_thread = false,
-                    6 => self.ui.col_uid = false,
-                    7 => self.ui.col_tag = false,
-                    8 => self.ui.col_bookmark = false,
-                    9 => self.ui.col_message = false,
-                    _ => {}
-                }
+                self.set_column_visible(&column_keys[idx], false);
             }
             // Open picker requested from column-header click or context menu.
             if let Some((col, anchor)) = open_picker {
@@ -4188,7 +4301,8 @@ mod tests {
 
         let ctx = egui::Context::default();
         let mut app = App::new_for_test(&ctx);
-        app.paged_file_budget = 6 * 1024 * 1024;
+        // Include configured capture spans while retaining one checkpoint per page.
+        app.paged_file_budget = 8 * 1024 * 1024;
         app.open_paged_file(&path).unwrap();
         wait_until(|| {
             app.poll_paged();
@@ -4265,7 +4379,8 @@ mod tests {
         drop(file);
 
         let mut app = App::new_for_test(&egui::Context::default());
-        app.paged_file_budget = 6 * 1024 * 1024;
+        // Include configured capture spans while retaining one checkpoint per page.
+        app.paged_file_budget = 8 * 1024 * 1024;
         app.open_paged_file(&path).unwrap();
         wait_paged_page(&mut app);
 
@@ -4325,7 +4440,8 @@ mod tests {
         drop(file);
 
         let mut app = App::new_for_test(&egui::Context::default());
-        app.paged_file_budget = 6 * 1024 * 1024;
+        // Include configured capture spans while retaining one checkpoint per page.
+        app.paged_file_budget = 8 * 1024 * 1024;
         app.open_paged_file(&path).unwrap();
         wait_paged_page(&mut app);
 
@@ -4425,7 +4541,8 @@ mod tests {
         drop(file);
 
         let mut app = App::new_for_test(&egui::Context::default());
-        app.paged_file_budget = 6 * 1024 * 1024; // max line ≈ 2 MiB < 3 MiB
+        // Include configured capture spans while retaining one checkpoint per page.
+        app.paged_file_budget = 8 * 1024 * 1024; // max line ≈ 2 MiB < 3 MiB
         app.open_paged_file(&path).unwrap();
         wait_until(|| {
             app.poll_paged();
@@ -4810,6 +4927,34 @@ mod tests {
     }
 
     #[test]
+    fn missing_transport_is_reported_without_running_adb_or_probing() {
+        let ctx = egui::Context::default();
+        let mut cfg = Config::default();
+        cfg.device.transport = "missing".into();
+        let mut app = App::from_ctx(&ctx, cfg, None);
+        app.autosave_config = false;
+        assert!(app.platform_error.as_deref().unwrap().contains("missing"));
+
+        app.devices.push("stale".into());
+        let (tx, rx) = bounded(1);
+        app.device_refresh = Some(DeviceRefresh {
+            transport: "adb".into(),
+            rx,
+        });
+        app.refresh_devices(ctx.clone());
+        assert!(tx.send(Ok(vec!["stale-result".into()])).is_err());
+        assert!(app.device_refresh.is_none());
+        assert!(app.devices.is_empty());
+        assert!(app.status.contains("missing"));
+
+        app.run_session_with_preview(|_, _, _| {
+            panic!("a missing transport must not create a recording or spawn a process")
+        });
+        assert!(!app.capture.status().running);
+        assert!(app.status.contains("missing"));
+    }
+
+    #[test]
     fn device_refresh_result_preserves_existing_selection_when_present() {
         let ctx = egui::Context::default();
         let mut app = App::new_for_test(&ctx);
@@ -4828,7 +4973,7 @@ mod tests {
         let (tx, rx) = bounded(1);
         tx.send(Ok(vec!["serial-1".into()])).unwrap();
         app.device_refresh = Some(DeviceRefresh {
-            transport: app.transport,
+            transport: app.transport.clone(),
             rx,
         });
 
@@ -4845,18 +4990,15 @@ mod tests {
         let mut app = App::new_for_test(&ctx);
         let (tx, rx) = bounded(1);
         app.device_refresh = Some(DeviceRefresh {
-            transport: Transport::Adb,
+            transport: "adb".into(),
             rx,
         });
-        app.transport = Transport::Hdc;
+        app.transport = "hdc".into();
         // echo deterministically returns "list targets", a valid hdc list line.
-        app.cfg.device.hdc_path = Some("/bin/echo".into());
+        app.cfg.transports.get_mut("hdc").unwrap().bin = "/bin/echo".into();
         app.refresh_devices(ctx.clone());
         assert!(tx.send(Ok(vec!["stale-adb-serial".into()])).is_err());
-        assert_eq!(
-            app.device_refresh.as_ref().unwrap().transport,
-            Transport::Hdc
-        );
+        assert_eq!(app.device_refresh.as_ref().unwrap().transport, "hdc");
         wait_until(|| {
             app.poll_device_refresh();
             app.device_refresh.is_none()
@@ -4867,15 +5009,12 @@ mod tests {
         let (tx, rx) = bounded(1);
         tx.send(Err("old adb failure".into())).unwrap();
         app.device_refresh = Some(DeviceRefresh {
-            transport: Transport::Adb,
+            transport: "adb".into(),
             rx,
         });
         app.poll_device_refresh();
         assert!(!app.status.contains("old adb failure"));
-        assert_eq!(
-            app.device_refresh.as_ref().unwrap().transport,
-            Transport::Hdc
-        );
+        assert_eq!(app.device_refresh.as_ref().unwrap().transport, "hdc");
     }
 
     #[test]
@@ -5025,6 +5164,83 @@ mod ui_tests {
             .build_eframe(|cc| App::new_for_test(&cc.egui_ctx))
     }
 
+    #[test]
+    fn platform_column_titles_use_field_names_in_every_mode() {
+        let mut app = App::new_for_test(&egui::Context::default());
+        for selected in ["", "android", "harmonyos"] {
+            app.cfg.view.platform = selected.into();
+            for key in [
+                "date", "time", "level", "pid", "tid", "uid", "tag", "message", "host",
+            ] {
+                assert_eq!(app.column_title(key), key);
+            }
+            assert_eq!(app.column_title("line"), tr!("col_line"));
+            assert_eq!(app.column_title("bookmark"), tr!("col_mark"));
+        }
+    }
+    #[test]
+    fn platform_columns_render_in_configured_order_and_copy_named_fields() {
+        let mut h = harness();
+        h.step();
+        let app = h.state_mut();
+        app.cfg.platforms.insert(
+            "server".into(),
+            crate::platform::PlatformConfig {
+                name: "Test server".into(),
+                transport: "adb".into(),
+                commands: vec![crate::platform::CommandConfig {
+                    cmd: "logcat".into(),
+                    columns: vec![
+                        "message".into(),
+                        "host".into(),
+                        "level".into(),
+                        "missing".into(),
+                    ],
+                    patterns: vec![r"^(?P<host>\S+) (?P<level>\w+) (?P<message>.*)$".into()],
+                }],
+            },
+        );
+        app.select_platform("server".into()).unwrap();
+        app.ui.col_line = false;
+        app.ui.col_bookmark = false;
+        let entry = app
+            .model
+            .parser()
+            .parse("server-a ERROR broken".into(), LogFormat::Unknown)
+            .0;
+        app.model.append_preview(
+            app.model.source_epoch().load(Ordering::Acquire),
+            vec![entry],
+            1024 * 1024,
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while h.state().model.read_recover().filtered.len() != 1 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        h.step();
+        assert!(h.query_by_label("server-a").is_some());
+        let app = h.state_mut();
+        assert_eq!(
+            app.column_keys(),
+            ["line", "bookmark", "message", "host", "level", "missing"]
+        );
+        assert_eq!(
+            app.visible_row_text(&app.model.read_recover().entries[0]),
+            "broken\tserver-a\tERROR\t"
+        );
+        app.set_column_visible("host", false);
+        assert_eq!(
+            app.visible_row_text(&app.model.read_recover().entries[0]),
+            "broken\tERROR\t"
+        );
+        app.cfg.platforms.get_mut("server").unwrap().commands[0].patterns = vec!["(".into()];
+        assert!(app.select_platform("server".into()).is_err());
+        assert_eq!(
+            app.model.read_recover().entries[0].field("host"),
+            "server-a"
+        );
+    }
     fn inject(app: &mut App, n: usize) {
         use crate::model::LevelMask;
         let mut m = app.model.write_recover();
@@ -5370,7 +5586,7 @@ mod ui_tests {
             // Keep a deterministic session alive on Linux and macOS, without
             // depending on adb availability or how fast a missing device exits.
             // exec avoids leaving a sleeping grandchild after test cleanup.
-            h.state_mut().cfg.device.adb_path = Some("/bin/sh".into());
+            h.state_mut().cfg.transports.get_mut("adb").unwrap().bin = "/bin/sh".into();
             h.state_mut().selected_cmd = "-c 'exec sleep 30'".into();
         }
 
@@ -5412,8 +5628,9 @@ mod ui_tests {
 
         // An override that cannot be spawned, so the failure is deterministic
         // and needs no device.
-        h.state_mut().cfg.device.adb_path = Some("/nonexistent/path/to/adb".into());
-        h.state_mut().transport = Transport::Adb;
+        h.state_mut().cfg.transports.get_mut("adb").unwrap().bin =
+            "/nonexistent/path/to/adb".into();
+        h.state_mut().transport = "adb".into();
         h.state_mut().selected_cmd = "logcat".into();
         let epoch_before = h.state().model.source_epoch().load(Ordering::Acquire);
 
@@ -5456,8 +5673,9 @@ mod ui_tests {
         h.step();
         // An override that cannot be spawned, so the failure is deterministic
         // and needs no device.
-        h.state_mut().cfg.device.adb_path = Some("/nonexistent/path/to/adb".into());
-        h.state_mut().transport = Transport::Adb;
+        h.state_mut().cfg.transports.get_mut("adb").unwrap().bin =
+            "/nonexistent/path/to/adb".into();
+        h.state_mut().transport = "adb".into();
         h.state_mut().selected_cmd = "logcat".into();
 
         h.state_mut().run_session();
@@ -5500,7 +5718,7 @@ mod ui_tests {
         let old = old_writer.state.clone();
         old_writer.record(std::io::Cursor::new(b"previous capture\n"));
         h.state_mut().capture.test_state_mut().last_recording = Some(old.clone());
-        h.state_mut().cfg.device.adb_path = Some("/bin/sh".into());
+        h.state_mut().cfg.transports.get_mut("adb").unwrap().bin = "/bin/sh".into();
         h.state_mut().selected_cmd = "-c 'printf captured; exec sleep 30'".into();
         let epoch = h.state().model.source_epoch().load(Ordering::Acquire);
         let mut failed = None;
@@ -5554,7 +5772,7 @@ mod ui_tests {
         app.ui.col_date = false;
         app.cached_col_widths[0] = 155.0;
         app.last_window_size = Some(egui::vec2(1500.0, 850.0));
-        app.transport = Transport::Hdc;
+        app.transport = "hdc".into();
         app.selected_cmd = "hilog -v time".into();
         app.selected_device = "new-device".into();
         app.sync_config_from_view();
@@ -5571,7 +5789,7 @@ mod ui_tests {
         assert!(!saved.view.columns_visible[1]);
         assert_eq!(saved.view.columns[0], 155.0);
         assert_eq!((saved.window.width, saved.window.height), (1500.0, 850.0));
-        assert_eq!(saved.device.transport, Transport::Hdc);
+        assert_eq!(saved.device.transport, "hdc");
         assert_eq!(saved.device.selected_device, "new-device");
         assert_eq!(saved.device.selected_cmd, "hilog -v time");
     }
@@ -5968,8 +6186,8 @@ mod ui_tests {
         // on a developer machine with adb on PATH and fail on CI without it.
         #[cfg(unix)]
         {
-            h.state_mut().cfg.device.adb_path = Some("/bin/sh".into());
-            h.state_mut().transport = Transport::Adb;
+            h.state_mut().cfg.transports.get_mut("adb").unwrap().bin = "/bin/sh".into();
+            h.state_mut().transport = "adb".into();
             h.state_mut().selected_cmd = "-c 'exec sleep 30'".into();
         }
 
@@ -6116,7 +6334,7 @@ mod ui_tests {
             shlex::try_quote(paused_done.to_str().unwrap()).unwrap(),
             shlex::try_quote(gate2.to_str().unwrap()).unwrap()
         );
-        h.state_mut().cfg.device.adb_path = Some("/bin/sh".into());
+        h.state_mut().cfg.transports.get_mut("adb").unwrap().bin = "/bin/sh".into();
         h.state_mut().selected_cmd = format!("-c {}", shlex::try_quote(&script).unwrap());
         h.state_mut().run_session();
         let state = h
