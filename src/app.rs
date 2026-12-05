@@ -1305,20 +1305,11 @@ impl App {
         .position(|k| *k == key)
     }
     fn column_title(&self, key: &str) -> String {
-        if !self.cfg.view.platform.is_empty() && !["line", "bookmark"].contains(&key) {
-            return key.to_owned();
-        }
+        // Only viewer-owned columns have translated labels. Log-field titles
+        // are their configured names, including in automatic format mode.
         match key {
             "line" => tr!("col_line"),
-            "date" => tr!("col_date"),
-            "time" => tr!("col_time"),
-            "level" => tr!("col_lv"),
-            "pid" => tr!("col_pid"),
-            "tid" => tr!("col_thread"),
-            "uid" => tr!("col_uid"),
-            "tag" => tr!("col_tag"),
             "bookmark" => tr!("col_mark"),
-            "message" => tr!("col_message"),
             _ => key.to_owned(),
         }
     }
@@ -5065,6 +5056,20 @@ mod ui_tests {
             .build_eframe(|cc| App::new_for_test(&cc.egui_ctx))
     }
 
+    #[test]
+    fn platform_column_titles_use_field_names_in_every_mode() {
+        let mut app = App::new_for_test(&egui::Context::default());
+        for selected in ["", "android", "harmonyos"] {
+            app.cfg.view.platform = selected.into();
+            for key in [
+                "date", "time", "level", "pid", "tid", "uid", "tag", "message", "host",
+            ] {
+                assert_eq!(app.column_title(key), key);
+            }
+            assert_eq!(app.column_title("line"), tr!("col_line"));
+            assert_eq!(app.column_title("bookmark"), tr!("col_mark"));
+        }
+    }
     #[test]
     fn platform_columns_render_in_configured_order_and_copy_named_fields() {
         let mut h = harness();
