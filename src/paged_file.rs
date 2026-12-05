@@ -13,7 +13,7 @@ use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::SystemTime;
 
 /// Worker completion/progress notification, independent of the GUI runtime.
@@ -426,8 +426,12 @@ pub fn build_filter_index(
 }
 
 fn scan_index(index: &Arc<PagedIndex>, spec: Option<&FilterSpec>, ctx: &Notify) -> io::Result<()> {
-    let _filter_guard = spec.map(|_| index.filter_gate.lock_recover());
     let cancelled = || index.cancel.load(Ordering::Acquire);
+    let _filter_guard = if spec.is_some() {
+        Some(lock_cancellable(&index.filter_gate, &cancelled)?)
+    } else {
+        None
+    };
     check_cancelled(cancelled())?;
     let file = index.open_snapshot()?;
     let mut reader = BufReader::with_capacity(1024 * 1024, file.take(index.file_len));
@@ -532,8 +536,12 @@ pub fn load_page(
     std::thread::Builder::new()
         .name("large-file-page".into())
         .spawn(move || {
-            let _guard = index.page_gate.lock_recover();
-            let result = load_page_cancellable(&index, page, spec.as_ref(), &worker_cancel);
+            let cancelled =
+                || index.cancel.load(Ordering::Acquire) || worker_cancel.load(Ordering::Acquire);
+            let result = match lock_cancellable(&index.page_gate, &cancelled) {
+                Ok(_guard) => load_page_cancellable(&index, page, spec.as_ref(), &worker_cancel),
+                Err(error) => Err(error),
+            };
             let _ = tx.send(result);
             ctx.notify();
         })?;
@@ -543,6 +551,23 @@ pub fn load_page(
 #[cfg(test)]
 fn load_page_sync(index: &PagedIndex, page: u64, spec: Option<&FilterSpec>) -> io::Result<Page> {
     load_page_cancellable(index, page, spec, &AtomicBool::new(false))
+}
+
+/// Acquire a serialization gate without leaving cancelled workers queued on it.
+fn lock_cancellable<'a, T>(
+    mutex: &'a Mutex<T>,
+    cancelled: &impl Fn() -> bool,
+) -> io::Result<MutexGuard<'a, T>> {
+    loop {
+        check_cancelled(cancelled())?;
+        match mutex.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(error)) => return Ok(error.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+    }
 }
 
 fn check_cancelled(cancelled: bool) -> io::Result<()> {
@@ -1314,6 +1339,33 @@ mod tests {
             .contains("memory budget"));
         assert!(load_page_sync(&too_small, 0, None).is_err());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn cancelled_gate_wait_exits_without_waiting_for_the_lock_holder() {
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock_recover();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let worker_gate = gate.clone();
+        let worker_cancelled = cancelled.clone();
+        let worker = std::thread::spawn(move || {
+            let result =
+                lock_cancellable(&worker_gate, &|| worker_cancelled.load(Ordering::Acquire))
+                    .map(|_| ())
+                    .map_err(|error| error.kind());
+            tx.send(result).unwrap();
+        });
+
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        cancelled.store(true, Ordering::Release);
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap(),
+            Err(io::ErrorKind::Interrupted),
+            "a cancelled waiter must leave the gate queue before the holder releases it"
+        );
+        drop(held);
+        worker.join().unwrap();
     }
 
     #[test]
