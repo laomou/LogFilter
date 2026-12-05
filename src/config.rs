@@ -70,7 +70,8 @@ impl Default for WindowConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViewConfig {
-    /// Empty means automatic format detection.
+    /// Selected log platform. Loading a config always resolves this to a
+    /// concrete platform with a concrete command.
     pub platform: String,
     pub font_size: f32,
     pub columns: [f32; 10],
@@ -197,10 +198,10 @@ pub struct DeviceConfig {
     pub adb_path: Option<String>,
     #[serde(default, skip_serializing)]
     pub hdc_path: Option<String>,
-    /// Selected transport key; explicit platforms override this at runtime.
+    /// Selected transport key, derived from the selected platform at load time.
     pub transport: String,
-    /// Last-used adb command and device, restored on the next launch. Empty =
-    /// fall back to the first command / "(any)" device.
+    /// Last-used command and device, restored on the next launch. Empty command
+    /// falls back to the first command of the selected platform.
     pub selected_cmd: String,
     pub selected_device: String,
 }
@@ -224,22 +225,12 @@ impl Config {
         self.transports.get(key)
     }
 
-    /// Commands shown for an explicit platform, or all commands belonging to
-    /// the selected transport in automatic platform mode.
-    pub fn commands_for(&self, platform: &str, transport: &str) -> Vec<String> {
+    /// Commands shown for a platform, in configuration order and without
+    /// duplicates. There is no cross-platform fallback: the toolbar always
+    /// selects one concrete platform and one of its commands.
+    pub fn commands_for(&self, platform: &str) -> Vec<String> {
         let mut commands = Vec::new();
         if let Some(platform) = self.platforms.get(platform) {
-            for command in &platform.commands {
-                if !commands.contains(&command.cmd) {
-                    commands.push(command.cmd.clone());
-                }
-            }
-            return commands;
-        }
-        for platform in self.platforms.values() {
-            if platform.transport != transport {
-                continue;
-            }
             for command in &platform.commands {
                 if !commands.contains(&command.cmd) {
                     commands.push(command.cmd.clone());
@@ -273,14 +264,18 @@ pub fn fonts_dir() -> Option<PathBuf> {
     Some(config_dir()?.join("fonts"))
 }
 pub fn ensure_transports(cfg: &mut Config) {
-    for (name, transport) in crate::transport::default_transports() {
-        cfg.transports.entry(name).or_insert(transport);
-    }
+    // Migrate legacy path fields into *defaults*, then let an explicitly
+    // configured [transport.NAME] win. Applying them to cfg.transports after
+    // inserting defaults (the old order) overwrote a user's new bin setting.
+    let mut defaults = crate::transport::default_transports();
     if let Some(path) = cfg.device.adb_path.take() {
-        cfg.transports.entry("adb".into()).or_default().bin = path;
+        defaults.entry("adb".into()).or_default().bin = path;
     }
     if let Some(path) = cfg.device.hdc_path.take() {
-        cfg.transports.entry("hdc".into()).or_default().bin = path;
+        defaults.entry("hdc".into()).or_default().bin = path;
+    }
+    for (name, transport) in defaults {
+        cfg.transports.entry(name).or_insert(transport);
     }
 }
 
@@ -333,171 +328,33 @@ pub fn ensure_platforms(cfg: &mut Config) {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-struct LegacyPlatformConfig {
-    #[serde(default)]
-    columns: Vec<String>,
-    #[serde(default)]
-    patterns: Vec<String>,
-}
-
-fn legacy_platform(
-    name: &str,
-    legacy: LegacyPlatformConfig,
-    selected_cmd: &str,
-) -> Option<crate::platform::PlatformConfig> {
-    use crate::platform::{CommandConfig, PlatformConfig};
-    let defaults = crate::parser::default_platforms();
-    let mut platform = match name {
-        "android" => defaults.get("android")?.clone(),
-        "harmonyos" => defaults.get("harmonyos")?.clone(),
-        "kernel" => defaults.get("android")?.clone(),
-        _ => PlatformConfig {
-            name: name.to_owned(),
-            transport: "adb".into(),
-            commands: Vec::new(),
-        },
+/// Resolve the saved platform and command to a concrete selection.
+///
+/// There is no automatic mode: a config with no platform, or with a platform
+/// that no longer exists, falls back to Android when it is available and to the
+/// first configured platform otherwise. The saved command is preserved only
+/// when it still belongs to that platform.
+pub fn ensure_selection(cfg: &mut Config) {
+    let platform = if cfg.platforms.contains_key(&cfg.view.platform) {
+        cfg.view.platform.clone()
+    } else if cfg.platforms.contains_key("android") {
+        "android".to_owned()
+    } else {
+        cfg.platforms.keys().next().cloned().unwrap_or_default()
     };
-    if name == "kernel" {
-        let command = platform
-            .commands
-            .iter_mut()
-            .find(|command| command.cmd == "shell cat /proc/kmsg")?;
-        command.columns = legacy.columns;
-        command.patterns = legacy.patterns;
-        return Some(platform);
-    }
-    if name == "harmonyos" {
-        for command in &mut platform.commands {
-            command.columns = legacy.columns.clone();
-            command.patterns = legacy.patterns.clone();
-        }
-        return Some(platform);
-    }
-    if name == "android" {
-        const COMMANDS: [&str; 5] = [
-            "logcat -v threadtime",
-            "logcat -v long",
-            "logcat -v epoch",
-            "logcat -v time",
-            "logcat -v brief",
-        ];
-        for command in &mut platform.commands {
-            if let Some(index) = COMMANDS.iter().position(|name| *name == command.cmd) {
-                command.columns = legacy.columns.clone();
-                if let Some(pattern) = legacy.patterns.get(index) {
-                    command.patterns = vec![pattern.clone()];
-                }
-            }
-        }
-        if legacy.patterns.len() > COMMANDS.len() {
-            if let Some(command) = platform.commands.last_mut() {
-                command
-                    .patterns
-                    .extend(legacy.patterns.into_iter().skip(COMMANDS.len()));
-            }
-        }
-        return Some(platform);
-    }
-    platform.commands.push(CommandConfig {
-        cmd: if selected_cmd.is_empty() {
-            name.to_owned()
-        } else {
-            selected_cmd.to_owned()
-        },
-        columns: legacy.columns,
-        patterns: legacy.patterns,
-    });
-    Some(platform)
-}
-
-fn merge_platform(existing: &mut toml::Value, legacy: crate::platform::PlatformConfig) {
-    if let Ok(mut current) = existing
-        .clone()
-        .try_into::<crate::platform::PlatformConfig>()
-    {
-        for command in legacy.commands {
-            if let Some(slot) = current
-                .commands
-                .iter_mut()
-                .find(|slot| slot.cmd == command.cmd)
-            {
-                // The new schema wins when both forms are present. Legacy data
-                // only fills fields the user has not defined yet.
-                if slot.columns.is_empty() {
-                    slot.columns = command.columns;
-                }
-                if slot.patterns.is_empty() {
-                    slot.patterns = command.patterns;
-                }
-            } else {
-                current.commands.push(command);
-            }
-        }
-        if let Ok(value) = toml::Value::try_from(current) {
-            *existing = value;
-        }
-    }
-}
-
-/// Move pre-platforms tables such as [android] into [platform.android] before
-/// deserialization, preserving edits from the previous schema.
-fn migrate_legacy_platform_tables(value: &mut toml::Value) {
-    let Some(table) = value.as_table_mut() else {
+    cfg.view.platform = platform.clone();
+    let Some(selected) = cfg.platforms.get(&platform) else {
         return;
     };
-    let selected_cmd = table
-        .get("device")
-        .and_then(|device| device.get("selected_cmd"))
-        .and_then(toml::Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let known = [
-        "window",
-        "view",
-        "filters",
-        "colors",
-        "device",
-        "recent",
-        "recording",
-        "platform",
-        "transport",
-    ];
-    let legacy: Vec<(String, toml::Value)> = table
-        .iter()
-        .filter(|(name, value)| {
-            !known.contains(&name.as_str())
-                && value.as_table().is_some_and(|table| {
-                    table.contains_key("columns") || table.contains_key("patterns")
-                })
-        })
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect();
-    for (name, value) in legacy {
-        let Ok(legacy) = value.try_into::<LegacyPlatformConfig>() else {
-            continue;
-        };
-        let Some(platform) = legacy_platform(&name, legacy, &selected_cmd) else {
-            continue;
-        };
-        table.remove(&name);
-        let platforms = table
-            .entry("platform")
-            .or_insert_with(|| toml::Value::Table(Default::default()));
-        if let Some(platforms) = platforms.as_table_mut() {
-            if let Some(existing) = platforms.get_mut(&name) {
-                merge_platform(existing, platform);
-            } else if let Ok(value) = toml::Value::try_from(platform) {
-                platforms.insert(name, value);
-            }
-        }
+    cfg.device.transport = selected.transport.clone();
+    let commands = cfg.commands_for(&platform);
+    if !commands.contains(&cfg.device.selected_cmd) {
+        cfg.device.selected_cmd = commands.first().cloned().unwrap_or_default();
     }
 }
 
 fn parse_config(text: &str) -> Result<Config, toml::de::Error> {
-    let mut value: toml::Value = toml::from_str(text)?;
-    migrate_legacy_platform_tables(&mut value);
-    value.try_into()
+    toml::from_str(text)
 }
 
 pub fn load() -> Config {
@@ -506,6 +363,7 @@ pub fn load() -> Config {
     // Install the bundled command order first; legacy custom commands append to it.
     ensure_platforms(&mut cfg);
     ensure_builtin_commands(&mut cfg);
+    ensure_selection(&mut cfg);
     sanitize_view(&mut cfg.view);
     cfg
 }
@@ -661,10 +519,9 @@ fn move_to_backup(original: &std::path::Path, backup: &std::path::Path) -> std::
 /// no longer resets the theme, fonts, filters, colors and recent files with it.
 fn recover_config(text: &str) -> Config {
     let mut cfg = Config::default();
-    let Ok(mut value) = toml::from_str::<toml::Value>(text) else {
+    let Ok(value) = toml::from_str::<toml::Value>(text) else {
         return cfg;
     };
-    migrate_legacy_platform_tables(&mut value);
     let Some(table) = value.as_table() else {
         return cfg;
     };
@@ -840,13 +697,41 @@ mod platform_tests {
         assert_eq!(cfg.platforms["android"].commands.len(), 8);
         assert_eq!(cfg.platforms["harmonyos"].commands.len(), 5);
         assert!(!cfg.platforms.contains_key("kernel"));
-        crate::platform::Parser::compile(&cfg.platforms, "", "").unwrap();
         for (platform, command) in [
             ("android", "logcat -v threadtime"),
             ("harmonyos", "shell hilog -v time"),
         ] {
             crate::platform::Parser::compile(&cfg.platforms, platform, command).unwrap();
         }
+    }
+    #[test]
+    fn loading_resolves_empty_or_unknown_platforms_to_a_concrete_selection() {
+        let mut cfg: Config = toml::from_str("[view]\nplatform = \"server\"\n").unwrap();
+        ensure_platforms(&mut cfg);
+        ensure_selection(&mut cfg);
+        assert_eq!(cfg.view.platform, "android");
+        assert_eq!(cfg.device.transport, "adb");
+        assert_eq!(cfg.device.selected_cmd, "logcat -v threadtime");
+
+        cfg.view.platform = "harmonyos".into();
+        cfg.device.selected_cmd = "shell hilog".into();
+        ensure_selection(&mut cfg);
+        assert_eq!(cfg.view.platform, "harmonyos");
+        assert_eq!(cfg.device.transport, "hdc");
+        assert_eq!(cfg.device.selected_cmd, "shell hilog");
+
+        cfg.device.selected_cmd = "logcat -v threadtime".into();
+        ensure_selection(&mut cfg);
+        assert_eq!(cfg.view.platform, "harmonyos");
+        assert_eq!(cfg.device.selected_cmd, "shell hilog");
+
+        cfg.platforms.remove("android");
+        cfg.view.platform.clear();
+        cfg.device.selected_cmd.clear();
+        ensure_selection(&mut cfg);
+        assert_eq!(cfg.view.platform, "harmonyos");
+        assert_eq!(cfg.device.transport, "hdc");
+        assert_eq!(cfg.device.selected_cmd, "shell hilog");
     }
     #[test]
     fn fresh_defaults_keep_the_bundled_command_order() {
@@ -905,11 +790,47 @@ mod platform_tests {
     }
 
     #[test]
-    fn platform_config_roundtrips_top_level_tables_and_single_line_patterns() {
+    fn legacy_top_level_platform_tables_are_ignored() {
+        let cfg = parse_config(
+            r#"
+[android]
+columns = ["old_message"]
+patterns = ['^(?P<message>old)$']
+[kernel]
+columns = ["time", "tid", "level", "message"]
+patterns = ['^<(?P<level>\d+)>\[(?P<time>[^\]]+)\] (?P<message>.*)$']
+[platform.android]
+name = "New Android"
+transport = "adb"
+[[platform.android.commands]]
+cmd = "new-log"
+columns = []
+patterns = []
+"#,
+        )
+        .unwrap();
+        let android = &cfg.platforms["android"];
+        assert_eq!(android.name, "New Android");
+        assert_eq!(android.commands.len(), 1);
+        assert_eq!(android.commands[0].cmd, "new-log");
+        assert!(android.commands[0].columns.is_empty());
+        assert!(android.commands[0].patterns.is_empty());
+        assert!(!cfg.platforms.contains_key("kernel"));
+
+        let legacy_only = parse_config("[android]\ncolumns = [\"message\"]\n").unwrap();
+        assert!(legacy_only.platforms.is_empty());
+    }
+
+    #[test]
+    fn platform_config_roundtrips_new_tables_and_single_line_patterns() {
         let text = r#"
 [view]
 platform = "server"
-[server]
+[platform.server]
+name = "Server"
+transport = "adb"
+[[platform.server.commands]]
+cmd = "read-server"
 columns = ["host", "level", "message"]
 patterns = ['^(?P<host>\S+) (?P<level>\w+) (?P<message>.*)$']
 "#;
@@ -924,7 +845,7 @@ patterns = ['^(?P<host>\S+) (?P<level>\w+) (?P<message>.*)$']
         let restored: Config = toml::from_str(&encoded).unwrap();
         assert_eq!(restored.platforms, cfg.platforms);
         assert_eq!(restored.view.platform, "server");
-        crate::platform::Parser::compile(&restored.platforms, "server", "server").unwrap();
+        crate::platform::Parser::compile(&restored.platforms, "server", "read-server").unwrap();
         for platform in restored.platforms.values() {
             for command in &platform.commands {
                 assert!(command
@@ -939,10 +860,18 @@ patterns = ['^(?P<host>\S+) (?P<level>\w+) (?P<message>.*)$']
         let text = r#"
 [window]
 width = "invalid"
-[android]
+[platform.android]
+name = "Android"
+transport = "adb"
+[[platform.android.commands]]
+cmd = "logcat -v threadtime"
 columns = ["message"]
 patterns = ['^(?P<message>.*)$']
-[server]
+[platform.server]
+name = "Server"
+transport = "adb"
+[[platform.server.commands]]
+cmd = "read-server"
 columns = ["host"]
 patterns = ['(']
 "#;
@@ -950,7 +879,7 @@ patterns = ['(']
         ensure_platforms(&mut cfg);
         assert_eq!(cfg.platforms["android"].commands[0].columns, ["message"]);
         assert_eq!(cfg.platforms["server"].commands[0].patterns, ["("]);
-        assert!(crate::platform::Parser::compile(&cfg.platforms, "server", "server").is_err());
+        assert!(crate::platform::Parser::compile(&cfg.platforms, "server", "read-server").is_err());
         let saved = toml::to_string_pretty(&cfg).unwrap();
         assert_eq!(
             toml::from_str::<Config>(&saved).unwrap().platforms,
@@ -1440,13 +1369,22 @@ mod tests {
         assert_eq!(back.device.transport, "hdc");
         assert_eq!(back.transports["hdc"].bin, "/opt/harmony/hdc");
 
-        // The old path field is accepted and migrated, but never serialized.
+        // The old path field is accepted, but an explicit [transport.hdc]
+        // always wins and the legacy field is never serialized.
         cfg.device.hdc_path = Some("/legacy/hdc".into());
         ensure_transports(&mut cfg);
         assert_eq!(cfg.device.hdc_path, None);
-        assert_eq!(cfg.transports["hdc"].bin, "/legacy/hdc");
+        assert_eq!(cfg.transports["hdc"].bin, "/opt/harmony/hdc");
         let encoded = toml::to_string_pretty(&cfg).unwrap();
         assert!(!encoded.contains("hdc_path"));
+
+        // Without a new transport table, the legacy path still seeds the
+        // default connector so old configurations keep working.
+        let mut legacy = Config::default();
+        legacy.transports.remove("hdc");
+        legacy.device.hdc_path = Some("/legacy/hdc".into());
+        ensure_transports(&mut legacy);
+        assert_eq!(legacy.transports["hdc"].bin, "/legacy/hdc");
     }
 
     #[test]

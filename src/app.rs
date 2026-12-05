@@ -396,20 +396,13 @@ impl App {
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
         config::ensure_transports(&mut cfg);
         config::ensure_platforms(&mut cfg);
+        config::ensure_selection(&mut cfg);
         let transport = cfg
             .platforms
             .get(&cfg.view.platform)
             .map(|platform| platform.transport.clone())
             .unwrap_or_else(|| cfg.device.transport.clone());
-        let commands = cfg.commands_for(&cfg.view.platform, &transport);
-        let selected_cmd =
-            if !cfg.device.selected_cmd.is_empty() && commands.contains(&cfg.device.selected_cmd) {
-                cfg.device.selected_cmd.clone()
-            } else {
-                commands.first().cloned().unwrap_or_default()
-            };
-        cfg.device.transport = transport.clone();
-        cfg.device.selected_cmd = selected_cmd.clone();
+        let selected_cmd = cfg.device.selected_cmd.clone();
         let compiled =
             crate::platform::Parser::compile(&cfg.platforms, &cfg.view.platform, &selected_cmd);
         let platform_error = compiled.as_ref().err().cloned().or_else(|| {
@@ -1260,7 +1253,7 @@ impl App {
             .get(&platform)
             .map(|platform| platform.transport.clone())
             .unwrap_or_else(|| self.cfg.device.transport.clone());
-        let commands = self.cfg.commands_for(&platform, &transport);
+        let commands = self.cfg.commands_for(&platform);
         let command = requested_command.unwrap_or_else(|| {
             if commands.contains(&self.selected_cmd) {
                 self.selected_cmd.clone()
@@ -1305,63 +1298,35 @@ impl App {
     }
 
     fn column_keys(&self) -> Vec<String> {
-        if let Some(command) = self
+        let columns = self
             .cfg
             .platforms
             .get(&self.cfg.view.platform)
             .and_then(|platform| platform.command(&self.selected_cmd))
-        {
-            std::iter::once("line".to_owned())
-                .chain(std::iter::once("bookmark".to_owned()))
-                .chain(command.columns.iter().cloned())
-                .collect()
-        } else {
-            [
-                "line", "date", "time", "level", "pid", "tid", "uid", "tag", "bookmark", "message",
-            ]
-            .map(str::to_owned)
-            .to_vec()
-        }
+            .map(|command| command.columns.as_slice())
+            .unwrap_or_default();
+        std::iter::once("line".to_owned())
+            .chain(std::iter::once("bookmark".to_owned()))
+            .chain(columns.iter().cloned())
+            .collect()
     }
     fn column_visible(&self, key: &str) -> bool {
-        if !self.cfg.view.platform.is_empty() && !["line", "bookmark"].contains(&key) {
-            return !self.hidden_fields.contains(key);
-        }
         match key {
             "line" => self.ui.col_line,
-            "date" => self.ui.col_date,
-            "time" => self.ui.col_time,
-            "level" => self.ui.col_loglv,
-            "pid" => self.ui.col_pid,
-            "tid" => self.ui.col_thread,
-            "uid" => self.ui.col_uid,
-            "tag" => self.ui.col_tag,
             "bookmark" => self.ui.col_bookmark,
-            "message" => self.ui.col_message,
             _ => !self.hidden_fields.contains(key),
         }
     }
     fn set_column_visible(&mut self, key: &str, visible: bool) {
-        if !self.cfg.view.platform.is_empty() && !["line", "bookmark"].contains(&key) {
-            if visible {
-                self.hidden_fields.remove(key);
-            } else {
-                self.hidden_fields.insert(key.to_owned());
-            }
-            return;
-        }
         match key {
             "line" => self.ui.col_line = visible,
-            "date" => self.ui.col_date = visible,
-            "time" => self.ui.col_time = visible,
-            "level" => self.ui.col_loglv = visible,
-            "pid" => self.ui.col_pid = visible,
-            "tid" => self.ui.col_thread = visible,
-            "uid" => self.ui.col_uid = visible,
-            "tag" => self.ui.col_tag = visible,
             "bookmark" => self.ui.col_bookmark = visible,
-            "message" => self.ui.col_message = visible,
-            _ => {}
+            _ if visible => {
+                self.hidden_fields.remove(key);
+            }
+            _ => {
+                self.hidden_fields.insert(key.to_owned());
+            }
         }
     }
     fn column_slot(key: &str) -> Option<usize> {
@@ -1372,8 +1337,8 @@ impl App {
         .position(|k| *k == key)
     }
     fn column_title(&self, key: &str) -> String {
-        // Only viewer-owned columns have translated labels. Log-field titles
-        // are their configured names, including in automatic format mode.
+        // Columns come from the selected command, so custom and standard field
+        // names are shown verbatim. Only viewer-owned columns are translated.
         match key {
             "line" => tr!("col_line"),
             "bookmark" => tr!("col_mark"),
@@ -1383,7 +1348,9 @@ impl App {
     fn cell_text(&self, entry: &crate::model::LogEntry, key: &str) -> String {
         match key {
             "line" => entry.line_no.to_string(),
-            "level" if self.cfg.view.platform.is_empty() => entry.level.as_char().to_string(),
+            // `level` is a standard capture, not a custom field; show the parsed
+            // severity when the command exposes it as a column.
+            "level" if entry.field("level").is_empty() => entry.level.as_char().to_string(),
             _ => entry.field(key).to_owned(),
         }
     }
@@ -3287,8 +3254,8 @@ impl App {
                 });
             });
 
-            // Row 3: platform → command → device. An explicit platform owns its
-            // transport; the transport picker is only needed in automatic mode.
+            // Row 3: platform → connector → command → device. The platform owns
+            // its transport, so there is no separate automatic mode or transport picker.
             ui.horizontal_wrapped(|ui| {
                 if let Some(error) = &self.platform_error {
                     ui.colored_label(Color32::RED, error);
@@ -3308,13 +3275,8 @@ impl App {
                         .unwrap_or_else(|| name.to_owned())
                 };
                 egui::ComboBox::from_id_salt("log_platform")
-                    .selected_text(if selected.is_empty() {
-                        tr!("platform_auto")
-                    } else {
-                        platform_name(&selected)
-                    })
+                    .selected_text(platform_name(&selected))
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut selected, String::new(), tr!("platform_auto"));
                         for name in self.cfg.platforms.keys() {
                             ui.selectable_value(&mut selected, name.clone(), platform_name(name));
                         }
@@ -3325,35 +3287,9 @@ impl App {
                     }
                 }
                 let running = self.capture.status().running;
-                if self.cfg.view.platform.is_empty() {
-                    let mut new_transport = self.transport.clone();
-                    egui::ComboBox::from_id_salt("transport")
-                        .selected_text(&new_transport)
-                        .width(120.0)
-                        .show_ui(ui, |ui| {
-                            for key in self.cfg.transports.keys() {
-                                ui.selectable_value(&mut new_transport, key.clone(), key);
-                            }
-                        });
-                    if new_transport != self.transport {
-                        self.transport = new_transport.clone();
-                        self.cfg.device.transport = new_transport.clone();
-                        self.selected_device.clear();
-                        self.devices.clear();
-                        let commands = self.cfg.commands_for("", &new_transport);
-                        if !commands.contains(&self.selected_cmd) {
-                            self.selected_cmd = commands.first().cloned().unwrap_or_default();
-                            self.cfg.device.selected_cmd = self.selected_cmd.clone();
-                        }
-                        self.refresh_devices(ctx.clone());
-                    }
-                } else {
-                    ui.label(self.transport_binary());
-                }
+                ui.label(self.transport_binary());
                 ui.separator();
-                let cmds = self
-                    .cfg
-                    .commands_for(&self.cfg.view.platform, &self.transport);
+                let cmds = self.cfg.commands_for(&self.cfg.view.platform);
                 let mut command = self.selected_cmd.clone();
                 ui.label(tr!("cmd"));
                 egui::ComboBox::from_id_salt("cmd")
@@ -4623,7 +4559,7 @@ mod tests {
     }
 
     #[test]
-    fn automatic_large_file_mode_requires_utf8() {
+    fn large_file_mode_requires_utf8() {
         let path = tmp_txt("large_mode_threshold");
         std::fs::File::create(&path)
             .unwrap()
@@ -4930,7 +4866,8 @@ mod tests {
     fn missing_transport_is_reported_without_running_adb_or_probing() {
         let ctx = egui::Context::default();
         let mut cfg = Config::default();
-        cfg.device.transport = "missing".into();
+        crate::config::ensure_platforms(&mut cfg);
+        cfg.platforms.get_mut("android").unwrap().transport = "missing".into();
         let mut app = App::from_ctx(&ctx, cfg, None);
         app.autosave_config = false;
         assert!(app.platform_error.as_deref().unwrap().contains("missing"));
@@ -5165,9 +5102,9 @@ mod ui_tests {
     }
 
     #[test]
-    fn platform_column_titles_use_field_names_in_every_mode() {
+    fn platform_column_titles_use_configured_field_names() {
         let mut app = App::new_for_test(&egui::Context::default());
-        for selected in ["", "android", "harmonyos"] {
+        for selected in ["android", "harmonyos"] {
             app.cfg.view.platform = selected.into();
             for key in [
                 "date", "time", "level", "pid", "tid", "uid", "tag", "message", "host",
@@ -5550,7 +5487,7 @@ mod ui_tests {
         );
 
         // Hiding a column drops it from the copy (WYSIWYG).
-        h.state_mut().ui.col_message = false;
+        h.state_mut().hidden_fields.insert("message".into());
         let text2 = h.state().copy_selected_rows_text();
         assert!(
             !text2.contains("msg"),

@@ -188,22 +188,34 @@ impl LogEntry {
         match name {
             "date" => self.date(),
             "time" => self.time(),
+            // lv is the documented short alias for level. Patterns that capture
+            // it need a level column to show the text, not just the LevelMask.
+            "level" => {
+                let level = self.named_field("level");
+                if level.is_empty() {
+                    self.named_field("lv")
+                } else {
+                    level
+                }
+            }
             "pid" => self.pid(),
             "tid" => self.tid(),
             "uid" => self.uid(),
             "tag" => self.tag(),
             "message" => self.message(),
-            _ => self
-                .fields
-                .as_ref()
-                .and_then(|f| {
-                    f.names
-                        .iter()
-                        .position(|n| n == name)
-                        .map(|i| self.slice(f.spans[i]))
-                })
-                .unwrap_or(""),
+            _ => self.named_field(name),
         }
+    }
+    fn named_field(&self, name: &str) -> &str {
+        self.fields
+            .as_ref()
+            .and_then(|f| {
+                f.names
+                    .iter()
+                    .position(|n| n == name)
+                    .map(|i| self.slice(f.spans[i]))
+            })
+            .unwrap_or("")
     }
 
     /// Build an entry from separate field strings (tests / synthetic data):

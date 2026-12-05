@@ -259,20 +259,21 @@ patterns = [
   numeric syslog priorities. Find/Remove use `message`; existing PID/TID/tag
   filters remain. Other custom fields support display and copy, not generic field
   filters.
-- **Auto** retains the original column layout and tries configured command rules in
-  HarmonyOS, Android, then other-platform name order. Its connector is selected by
-  `[device].transport`. Selecting an explicit platform and command uses only that
-  command's patterns and columns. Opening a local file uses the selected parser
-  without executing the command or contacting a device.
+- The toolbar always selects a concrete platform and command; only that command's
+  patterns and columns are used, and the connector comes from `platform.transport`.
+  There is no automatic cross-platform fallback. A missing or unknown saved platform
+  falls back to Android, or to the first configured platform when Android is absent.
+  Opening a local file uses the selected parser without executing the command or
+  contacting a device.
 - Switching platform or command reloads the local file or replays the recording
   preview, resetting row selection, bookmarks and column-value filters. It does not
   restart device capture or modify the recording. Paged and recording exports retain
   their parsing-rule snapshot. Invalid rules or columns are reported in the toolbar
   and kept in the configuration rather than silently discarded.
-- Older top-level `[android]`, `[harmonyos]`, and custom platform tables, plus
-  `device.adb_commands`/`device.hdc_commands` and `adb_path`/`hdc_path`, are migrated on load
-  and rewritten in the new shape on save. Missing built-ins are added without
-  overwriting edited commands or patterns.
+- Older top-level platform tables are no longer migrated; move them under
+  `[platform.NAME]`. Legacy `device.adb_commands`/`device.hdc_commands` and
+  `adb_path`/`hdc_path` are still migrated on load and rewritten in the new shape.
+  Missing built-ins are added without overwriting edited commands or patterns.
 
 ## Development
 
