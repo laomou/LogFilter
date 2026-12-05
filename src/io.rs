@@ -415,6 +415,15 @@ fn send_decoded_lines_with_enc(
             bom_bytes = len as u64;
             enc
         }
+        Some((detected, len))
+            if detected == encoding_rs::UTF_16LE || detected == encoding_rs::UTF_16BE =>
+        {
+            // Consume the UTF-16 BOM explicitly and include it in absolute file
+            // offsets. This gives the held-tail anchor a code-unit-aligned floor.
+            reader.consume(len);
+            bom_bytes = len as u64;
+            detected
+        }
         Some((detected, _)) => detected,
         None => enc,
     };
@@ -463,7 +472,7 @@ fn send_decoded_lines_with_enc(
     // live log would trigger ANOTHER whole-file reload (O(size) I/O per poll).
     // Instead, keep the partial line out of the model and tail from its start:
     // the first append read delivers the completed line exactly once.
-    let hold = hold_partial_tail && !is_utf16;
+    let hold = hold_partial_tail;
     if has_partial_line && !hold {
         // Match the UTF-8 reader's `read_until` behavior: a final logical line
         // is preserved even if CR/LF normalization leaves it empty (for example
@@ -476,7 +485,7 @@ fn send_decoded_lines_with_enc(
         if hold {
             // The follower checks the epoch on every poll and this load just ran
             // with it, so the tail is safe to arm.
-            let partial_start = partial_line_start(reader.get_mut(), read_bytes, bom_bytes)?;
+            let partial_start = partial_line_start(reader.get_mut(), read_bytes, bom_bytes, enc)?;
             return Ok(Tail::Append {
                 offset: partial_start,
                 enc,
@@ -500,8 +509,38 @@ fn send_decoded_lines_with_enc(
 /// `end`, never below `floor` (the load start, just past the BOM). Scans
 /// backwards in 64 KiB chunks; the partial line is capped at
 /// `MAX_INITIAL_LINE_BYTES` by the load itself, so the scan stays bounded.
-fn partial_line_start(file: &mut File, end: u64, floor: u64) -> std::io::Result<u64> {
+fn partial_line_start(
+    file: &mut File,
+    end: u64,
+    floor: u64,
+    enc: &'static Encoding,
+) -> std::io::Result<u64> {
     const CHUNK: u64 = 64 * 1024;
+    if enc == encoding_rs::UTF_16LE || enc == encoding_rs::UTF_16BE {
+        // UTF-16 newline detection must operate on aligned code units. Searching
+        // for a raw 0x0A byte can match the high byte of an unrelated character
+        // and, more importantly, return an odd offset that misaligns the tail.
+        let mut pos = floor + ((end.saturating_sub(floor)) / 2) * 2;
+        while pos > floor {
+            let span = (pos - floor).min(CHUNK);
+            let from = pos - (span / 2) * 2;
+            let mut buf = vec![0u8; (pos - from) as usize];
+            file.seek(SeekFrom::Start(from))?;
+            file.read_exact(&mut buf)?;
+            for i in (0..buf.len().saturating_sub(1)).step_by(2).rev() {
+                let newline = if enc == encoding_rs::UTF_16LE {
+                    buf[i] == b'\n' && buf[i + 1] == 0
+                } else {
+                    buf[i] == 0 && buf[i + 1] == b'\n'
+                };
+                if newline {
+                    return Ok(from + i as u64 + 2);
+                }
+            }
+            pos = from;
+        }
+        return Ok(floor);
+    }
     let mut pos = end;
     loop {
         if pos <= floor {
@@ -961,20 +1000,45 @@ pub(crate) fn same_file(a: &File, b: &File) -> std::io::Result<bool> {
 /// their own backpressure instead: a fast disk read must not queue the whole file
 /// as Strings ahead of the slower parse/append step.
 pub(crate) const MAX_QUEUED_LINES: usize = 8192;
+/// Bound queued text to 256 MiB. Tail reads can expand while decoding UTF-16
+/// or legacy encodings, so reserve twice the maximum 64 MiB raw tail-read budget
+/// for each queued line. This conservative count-derived ceiling avoids needing
+/// a separate permit to travel through every existing channel consumer.
+pub(crate) const MAX_QUEUED_BYTES: usize = 256 * 1024 * 1024;
+const MAX_QUEUED_LINE_BYTES: usize = 2 * MAX_TAIL_READ as usize;
+
+pub(crate) fn max_queued_lines_by_memory() -> usize {
+    MAX_QUEUED_LINES.min((MAX_QUEUED_BYTES / MAX_QUEUED_LINE_BYTES).max(1))
+}
 
 /// Hand a line to the ingest side, waiting while it is already too far behind.
 ///
-/// The wait ends as soon as the ingest side drains below the threshold, which
-/// happens at the ingest rate — so a load that has been superseded still stops,
-/// just at its next per-line epoch check rather than mid-wait. Threading a
-/// cancellation signal through every caller would cost more than that delay.
+/// The count ceiling is deliberately derived from the maximum permitted line
+/// size, so the queued string payload is bounded by MAX_QUEUED_BYTES regardless
+/// of the mix of short and long rows. The independent line ceiling remains in
+/// place for workloads made of tiny rows.
 ///
 /// Returns false when the receiver is gone.
 fn send_throttled(tx: &Sender<(u64, String)>, epoch: u64, line: String) -> bool {
-    while tx.len() >= MAX_QUEUED_LINES {
-        std::thread::sleep(std::time::Duration::from_millis(1));
+    // Bounded channels are used by small, synchronous tests; production's local
+    // file channel is unbounded and needs this explicit backpressure.
+    if tx.capacity().is_some() {
+        return tx.send((epoch, line)).is_ok();
     }
-    tx.send((epoch, line)).is_ok()
+
+    // Multiple reload workers may overlap briefly. Serialize only the len-check
+    // + send pair so they cannot all observe spare capacity and exceed the
+    // conservative byte-derived ceiling together.
+    static SEND_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let message = (epoch, line);
+    loop {
+        let gate = SEND_GATE.lock().unwrap_or_else(|error| error.into_inner());
+        if tx.len() < max_queued_lines_by_memory() {
+            return tx.send(message).is_ok();
+        }
+        drop(gate);
+        std::thread::yield_now();
+    }
 }
 
 pub fn pick_local_encoding(locale: &str) -> &'static Encoding {
@@ -1174,6 +1238,22 @@ mod tests {
     }
 
     #[test]
+    fn throttled_send_returns_when_the_receiver_is_gone() {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        tx.send((0, String::new())).unwrap();
+        drop(rx);
+        assert!(!send_throttled(&tx, 1, "line".into()));
+    }
+
+    #[test]
+    fn queued_line_limit_is_bounded_by_the_byte_budget() {
+        assert_eq!(MAX_QUEUED_BYTES, 256 * 1024 * 1024);
+        assert_eq!(max_queued_lines_by_memory(), 2);
+        assert!(max_queued_lines_by_memory() <= MAX_QUEUED_LINES);
+        assert!(max_queued_lines_by_memory() * MAX_QUEUED_LINE_BYTES <= MAX_QUEUED_BYTES);
+    }
+
+    #[test]
     fn pick_local_encoding_maps_locales() {
         assert_eq!(pick_local_encoding("zh-CN").name(), "GBK");
         assert_eq!(pick_local_encoding("zh_TW.UTF-8").name(), "GBK");
@@ -1272,30 +1352,57 @@ mod tests {
     }
 
     #[test]
-    fn local_utf16_partial_initial_line_retains_detected_encoding() {
-        let path = unique_tmp("local_utf16_partial");
-        let data: Vec<u8> = "\u{feff}partial"
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        std::fs::write(&path, data).unwrap();
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let tail = send_decoded_lines(
-            File::open(&path).unwrap(),
-            tx,
-            1,
-            Arc::new(AtomicU64::new(1)),
-            EncodingChoice::Local,
-            false,
-        )
-        .unwrap();
-        assert!(matches!(tail, Tail::ReloadOnChange { .. }));
-        assert_eq!(tail.encoding_name(), "UTF-16LE");
-        assert_eq!(
-            rx.try_iter().map(|(_, s)| s).collect::<Vec<_>>(),
-            ["partial"]
-        );
-        std::fs::remove_file(path).unwrap();
+    fn local_utf16_partial_initial_line_is_held_and_completed_incrementally() {
+        for enc in [encoding_rs::UTF_16LE, encoding_rs::UTF_16BE] {
+            let path = unique_tmp(enc.name());
+            let encode = |text: &str| {
+                text.encode_utf16()
+                    .flat_map(|unit| {
+                        if enc == encoding_rs::UTF_16LE {
+                            unit.to_le_bytes()
+                        } else {
+                            unit.to_be_bytes()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            std::fs::write(&path, encode("\u{feff}first\npartial")).unwrap();
+            let (tx, rx) = crossbeam_channel::unbounded();
+            let tail = send_decoded_lines(
+                File::open(&path).unwrap(),
+                tx.clone(),
+                1,
+                Arc::new(AtomicU64::new(1)),
+                EncodingChoice::Local,
+                true,
+            )
+            .unwrap();
+            assert_eq!(tail.encoding_name(), enc.name());
+            let Tail::Append {
+                offset,
+                enc: actual,
+                ..
+            } = tail
+            else {
+                panic!("reload pass must retain an unterminated UTF-16 line");
+            };
+            assert_eq!(offset, encode("\u{feff}first\n").len() as u64);
+            assert_eq!(rx.try_iter().map(|(_, s)| s).collect::<Vec<_>>(), ["first"]);
+
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            file.write_all(&encode(" done\n")).unwrap();
+            let appended = read_appended(&path, offset, actual, &tx, 1).unwrap();
+            assert_eq!(appended.offset, std::fs::metadata(&path).unwrap().len());
+            assert_eq!(
+                rx.try_iter().map(|(_, s)| s).collect::<Vec<_>>(),
+                ["partial done"]
+            );
+            drop(file);
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]
@@ -1650,7 +1757,7 @@ mod tests {
         // and the next appended row would be a mid-line splice.
         let tmp = unique_tmp("anchor_regrow");
         std::fs::write(&tmp, b"one\ntwo\nthree\n").unwrap();
-        let (tx, _rx) = crossbeam_channel::unbounded();
+        let (tx, _rx) = crossbeam_channel::bounded(16);
         let first = read_appended(&tmp, 0, encoding_rs::UTF_8, &tx, 1).unwrap();
         assert!(!first.truncated);
         assert_eq!(first.offset, 14);
@@ -1686,7 +1793,7 @@ mod tests {
         // content proves the prefix changed.
         let tmp = unique_tmp("anchor_same_len");
         std::fs::write(&tmp, b"alpha\nbeta\n").unwrap();
-        let (tx, _rx) = crossbeam_channel::unbounded();
+        let (tx, _rx) = crossbeam_channel::bounded(16);
         let first = read_appended(&tmp, 0, encoding_rs::UTF_8, &tx, 1).unwrap();
         let anchor = tail_anchor(&tmp, first.offset);
 
@@ -1714,7 +1821,7 @@ mod tests {
     fn appended_data_keeps_the_anchor_check_quiet() {
         let tmp = unique_tmp("anchor_append");
         std::fs::write(&tmp, b"first\n").unwrap();
-        let (tx, _rx) = crossbeam_channel::unbounded();
+        let (tx, _rx) = crossbeam_channel::bounded(16);
         let first = read_appended(&tmp, 0, encoding_rs::UTF_8, &tx, 1).unwrap();
         let anchor = tail_anchor(&tmp, first.offset);
 
@@ -2729,27 +2836,23 @@ mod tests {
             sent
         });
 
-        // Nobody consumes: it must park near the limit rather than queue all 100k.
+        // Nobody consumes: it must park near the byte-derived queue limit.
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(
-            rx.len() <= MAX_QUEUED_LINES + 1,
+            rx.len() <= max_queued_lines_by_memory() + 1,
             "queued {} lines with nobody consuming",
             rx.len()
         );
 
-        // Consuming must let it continue.
+        // Consuming must let it continue all the way to the producer's limit.
         let mut drained = 0usize;
-        while drained < MAX_QUEUED_LINES * 2 {
+        while drained < 100_000 {
             match rx.recv_timeout(std::time::Duration::from_secs(2)) {
                 Ok(_) => drained += 1,
                 Err(_) => break,
             }
         }
-        assert!(
-            drained >= MAX_QUEUED_LINES,
-            "draining must unblock the file reader, only {drained} came through"
-        );
-        drop(rx);
-        let _ = sender.join();
+        assert_eq!(drained, 100_000, "draining must unblock the file reader");
+        assert_eq!(sender.join().unwrap(), 100_000);
     }
 }
