@@ -1296,8 +1296,8 @@ mod tests {
         let err = list_devices(&config, None).unwrap_err();
         assert!(err.to_string().contains("[Fail]"), "{err}");
 
-        // A plain empty list is still a normal result.
-        config.bin = "/bin/true".into();
+        // A newline-only empty list is still a normal result. `/bin/echo` is
+        // available on both Linux and macOS; `/bin/true` is not on macOS.
         config.list_args.clear();
         assert_eq!(list_devices(&config, None).unwrap(), Vec::<String>::new());
     }
