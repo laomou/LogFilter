@@ -2635,8 +2635,14 @@ fn page_row(
     })
 }
 
+/// Bound per-cell highlighting work. Without this cap, one enormous log line
+/// allocates lowercase/origin maps, match lists, and layout sections for text
+/// that the table can only display as a truncated cell anyway.
+const HIGHLIGHT_TEXT_LIMIT: usize = 16 * 1024;
+
 /// Build a LayoutJob rendering `text` with highlight tokens as background spans
 /// and find tokens as thin-underlined spans. All tokens are matched case-insensitively.
+/// Only the display prefix is searched; an ellipsis marks omitted text.
 fn build_highlighted(
     text: &str,
     highlights: &[String],
@@ -2646,20 +2652,30 @@ fn build_highlighted(
     highlight_palette: &[Color32],
 ) -> LayoutJob {
     let mut job = LayoutJob::default();
+    let truncated = text.len() > HIGHLIGHT_TEXT_LIMIT;
+    let text = if truncated {
+        let mut end = HIGHLIGHT_TEXT_LIMIT;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    } else {
+        text
+    };
     if text.is_empty() {
         return job;
     }
     // Fast path: no tokens → plain text, skip to_lowercase allocation.
     if highlights.is_empty() && finds.is_empty() {
-        job.append(
-            text,
-            0.0,
-            TextFormat {
-                color: fg,
-                font_id: font,
-                ..Default::default()
-            },
-        );
+        let format = TextFormat {
+            color: fg,
+            font_id: font,
+            ..Default::default()
+        };
+        job.append(text, 0.0, format.clone());
+        if truncated {
+            job.append("…", 0.0, format);
+        }
         return job;
     }
 
@@ -2750,7 +2766,10 @@ fn build_highlighted(
         cursor = e;
     }
     if cursor < text.len() {
-        job.append(&text[cursor..], 0.0, base);
+        job.append(&text[cursor..], 0.0, base.clone());
+    }
+    if truncated {
+        job.append("…", 0.0, base);
     }
     job
 }
@@ -5013,6 +5032,24 @@ mod tests {
                 "Find should match the Unicode lowercase expansion for {matched}"
             );
         }
+    }
+
+    #[test]
+    fn highlighting_caps_long_text_on_a_utf8_boundary() {
+        const DISPLAY_CAP: usize = 16 * 1024;
+        let prefix = "x".repeat(DISPLAY_CAP - 1);
+        let text = format!("{prefix}{}needle", "😀".repeat(64 * 1024));
+        let job = build_highlighted(
+            &text,
+            &["needle".into()],
+            &[],
+            Color32::WHITE,
+            FontId::monospace(14.0),
+            &[Color32::from_rgb(255, 220, 0)],
+        );
+
+        assert_eq!(job.text, format!("{prefix}…"));
+        assert!(!job.text.contains("needle"));
     }
 
     #[test]
