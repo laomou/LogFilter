@@ -23,6 +23,7 @@ struct Inner {
     model: Arc<RwLock<Model>>,
     shared_filter: Arc<RwLock<FilterSpec>>,
     gen: Arc<AtomicU64>,
+    filtered_gen: Arc<AtomicU64>,
     source_epoch: Arc<AtomicU64>,
     source_format_hint: Arc<Mutex<LogFormat>>,
     wake: Arc<(Mutex<bool>, Condvar)>,
@@ -46,6 +47,12 @@ pub struct PreviewUpdate {
     pub evicted: bool,
     pub omitted: u64,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportSnapshotError {
+    /// The installed filtered result belongs to an older filter revision.
+    FilterPending,
+}
+
 pub struct ExportSnapshot {
     model: Arc<RwLock<Model>>,
     generation: u64,
@@ -70,6 +77,7 @@ impl LogView {
                 model: Arc::new(RwLock::new(Model::default())),
                 shared_filter: Arc::new(RwLock::new(filter)),
                 gen: Arc::new(AtomicU64::new(0)),
+                filtered_gen: Arc::new(AtomicU64::new(u64::MAX)),
                 source_epoch: Arc::new(AtomicU64::new(0)),
                 source_format_hint: Arc::new(Mutex::new(LogFormat::Unknown)),
                 wake: Arc::new((Mutex::new(false), Condvar::new())),
@@ -224,16 +232,21 @@ impl LogView {
         result
     }
     /// None means the source has no rows. An empty filtered result still exports an empty file.
-    pub fn export_snapshot(&self) -> Option<ExportSnapshot> {
+    /// A pending filter revision is rejected instead of exporting stale rows.
+    pub fn export_snapshot(&self) -> Result<Option<ExportSnapshot>, ExportSnapshotError> {
         let model = self.inner.model.read_recover();
         if model.entries.is_empty() && model.filtered.is_empty() {
-            return None;
+            return Ok(None);
         }
-        Some(ExportSnapshot {
+        if self.inner.gen.load(Ordering::Acquire) != self.inner.filtered_gen.load(Ordering::Acquire)
+        {
+            return Err(ExportSnapshotError::FilterPending);
+        }
+        Ok(Some(ExportSnapshot {
             model: self.inner.model.clone(),
             generation: model.source_generation,
             indices: model.filtered.clone(),
-        })
+        }))
     }
     /// Internal fixture seam for UI tests; production callers cannot mutate state directly.
     #[cfg(test)]
@@ -332,6 +345,7 @@ impl LogView {
         let model = self.inner.model.clone();
         let spec_lock = self.inner.shared_filter.clone();
         let gen = self.inner.gen.clone();
+        let filtered_gen = self.inner.filtered_gen.clone();
         let wake = self.inner.wake.clone();
         let stopped = self.inner.stopped.clone();
         thread::Builder::new()
@@ -440,6 +454,7 @@ impl LogView {
                     } else {
                         m.filtered.extend(out);
                     }
+                    filtered_gen.store(spec_gen, Ordering::Release);
                     drop(m);
                     processed_len = entries_len;
                     last_spec_gen = spec_gen;
@@ -696,12 +711,53 @@ mod tests {
         wait(|| view.read_recover().filtered.is_empty());
     }
     #[test]
+    fn export_rejects_filter_results_from_an_older_revision() {
+        let (view, tx) = view(u64::MAX);
+        tx.send((0, "keep".into())).unwrap();
+        tx.send((0, "drop".into())).unwrap();
+        view.set_filter(FilterSpec {
+            find: vec!["keep".into()],
+            ..Default::default()
+        });
+        wait(|| view.read_recover().filtered == [0]);
+
+        // Simulate the interval after a new filter revision is published but
+        // before its asynchronous recompute commits. Do not wake the worker,
+        // so the old filtered result remains installed deterministically.
+        {
+            let _model = view.inner.model.write_recover();
+            *view.inner.shared_filter.write_recover() = FilterSpec {
+                find: vec!["drop".into()],
+                ..Default::default()
+            };
+            view.inner.gen.fetch_add(1, Ordering::AcqRel);
+        }
+
+        assert!(matches!(
+            view.export_snapshot(),
+            Err(ExportSnapshotError::FilterPending)
+        ));
+        view.refilter();
+        wait(|| view.read_recover().filtered == [1]);
+
+        let snapshot = view.export_snapshot().unwrap().unwrap();
+        let destination = tmp_txt("stale_filter_export");
+        let (written, end) = snapshot.export(&destination).unwrap();
+        let text = std::fs::read_to_string(&destination).unwrap();
+        std::fs::remove_file(destination).unwrap();
+
+        assert!(matches!(end, ExportEnd::Complete));
+        assert_eq!(written, 1);
+        assert_eq!(text, "drop\n");
+    }
+
+    #[test]
     fn preview_eviction_rebases_bookmarks_and_invalidates_export() {
         let (view, _tx) = view(u64::MAX);
         let budget = row("aaa").estimated_bytes() * 3;
         view.append_preview(0, vec![row("aaa"), row("bbb"), row("ccc")], budget);
         wait(|| view.read_recover().filtered.len() == 3);
-        let snapshot = view.export_snapshot().unwrap();
+        let snapshot = view.export_snapshot().unwrap().unwrap();
         view.toggle_bookmark(2);
         let update = view.append_preview(0, vec![row("ddd")], budget);
         assert!(update.accepted && update.evicted && update.appended);

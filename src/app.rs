@@ -7,7 +7,7 @@ use crate::io::{
     PermanentTailReadError, Tail,
 };
 use crate::lock::MutexExt;
-use crate::log_view::{ExportEnd, ExportSnapshot, LogView};
+use crate::log_view::{ExportEnd, ExportSnapshot, ExportSnapshotError, LogView};
 use crate::memory;
 use crate::model::{EncodingChoice, LevelMask, LogFormat, Model};
 use crate::paged_document::{Navigation, PagedDocument, Update as PagedUpdate};
@@ -1619,9 +1619,16 @@ impl App {
         // indefinitely, so no guard may be held across it either — that would
         // stall the ingest thread's write lock and, with a device session running,
         // drop incoming lines.
-        let Some(snapshot) = self.model.export_snapshot() else {
-            self.status = tr!("status_nothing_to_save");
-            return;
+        let snapshot = match self.model.export_snapshot() {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => {
+                self.status = tr!("status_nothing_to_save");
+                return;
+            }
+            Err(ExportSnapshotError::FilterPending) => {
+                self.status = tr!("status_export_filter_pending");
+                return;
+            }
         };
 
         let default_name = format!(
@@ -6016,7 +6023,7 @@ mod ui_tests {
         let mut h = harness();
         h.step();
         inject(h.state_mut(), 3);
-        let snapshot = h.state().model.export_snapshot().unwrap();
+        let snapshot = h.state().model.export_snapshot().unwrap().unwrap();
         let destination = h
             .state()
             .recording_directory_override
