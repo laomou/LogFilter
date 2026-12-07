@@ -317,6 +317,24 @@ fn average_line_bytes(bytes: u64, lines: u64) -> u64 {
     }
 }
 
+/// Return whether the file starts with a UTF-16 BOM. The probe preserves the
+/// caller's cursor so the already-open handle can continue through its normal
+/// loading path when the file is accepted.
+pub fn has_utf16_bom(file: &mut File) -> io::Result<bool> {
+    let position = file.stream_position()?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut prefix = Vec::with_capacity(3);
+    (&mut *file).take(3).read_to_end(&mut prefix)?;
+    file.seek(SeekFrom::Start(position))?;
+
+    Ok(match encoding_rs::Encoding::for_bom(&prefix) {
+        Some((encoding, _)) => {
+            encoding == encoding_rs::UTF_16LE || encoding == encoding_rs::UTF_16BE
+        }
+        None => false,
+    })
+}
+
 /// Decide whether full parsing is likely to consume too much RAM.
 ///
 /// Estimate = raw text + LogEntry overhead + filtered index, then add 25% for
