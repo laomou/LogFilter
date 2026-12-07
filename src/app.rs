@@ -113,9 +113,14 @@ pub struct App {
     last_saved_config: String,
     /// When the next autosave check is due.
     next_config_save: std::time::Instant,
-    /// Whether the periodic config autosave may write. Tests turn this off so they
-    /// never touch the developer's real config file.
-    autosave_config: bool,
+    /// Whether config writes are allowed. False when the original config could
+    /// not be read (until an explicit backed-up replacement) and in tests.
+    config_save_allowed: bool,
+    /// The original unreadable config, kept so the user can explicitly back it
+    /// up and replace it. `None` means normal saving is safe.
+    config_unreadable: Option<config::UnreadableConfig>,
+    /// Whether the backed-up replacement confirmation window is open.
+    show_replace_config_confirm: bool,
     /// Result channel for an in-flight device-list probe (`adb devices` /
     /// `hdc list targets`). Keeping the probe off the UI thread prevents startup
     /// and the refresh button from freezing the window when the connector is
@@ -365,10 +370,10 @@ impl App {
     /// persisted native-window settings before handing the same config to App.
     pub fn new(
         cc: &eframe::CreationContext<'_>,
-        cfg: Config,
+        loaded: config::ConfigLoad,
         initial_file: Option<PathBuf>,
     ) -> Self {
-        let mut app = Self::from_ctx(&cc.egui_ctx, cfg, initial_file);
+        let mut app = Self::from_ctx(&cc.egui_ctx, loaded, initial_file);
         // Pre-populate the device combo on startup so the user doesn't have to
         // click ↻ once before they can pick a device. Skipped in the test-only
         // constructor since it shells out to the device connector.
@@ -378,9 +383,18 @@ impl App {
 
     /// Core constructor shared by the production `new` and the test harness.
     /// Takes an `egui::Context` (not the eframe `CreationContext`) and an
-    /// already-loaded `Config` so tests can inject a default config without
+    /// already-loaded configuration result so tests can inject defaults without
     /// touching the user's real config file or spawning a device probe.
-    fn from_ctx(ctx: &egui::Context, mut cfg: Config, initial_file: Option<PathBuf>) -> Self {
+    fn from_ctx(
+        ctx: &egui::Context,
+        loaded: config::ConfigLoad,
+        initial_file: Option<PathBuf>,
+    ) -> Self {
+        let config::ConfigLoad {
+            config: mut cfg,
+            save_allowed,
+            unreadable,
+        } = loaded;
         // Fill missing glyphs (notably CJK) from installed system fonts on demand.
         ctx.add_font_provider(Arc::new(
             egui_system_font_provider::SystemFontProvider::new(),
@@ -488,7 +502,9 @@ impl App {
             record_full_reported: false,
             last_saved_config,
             next_config_save: std::time::Instant::now(),
-            autosave_config: true,
+            config_save_allowed: save_allowed,
+            config_unreadable: unreadable,
+            show_replace_config_confirm: false,
             device_refresh: None,
             ctx: ctx.clone(),
             reload_request: Arc::new(Mutex::new(None)),
@@ -517,6 +533,12 @@ impl App {
             load_error: Arc::new(Mutex::new(None)),
             paged: None,
         };
+        if let Some(unreadable) = &app.config_unreadable {
+            app.status = tr!("status_config_unreadable", {
+                path: &unreadable.path.display().to_string(),
+                e: &unreadable.error
+            });
+        }
         if let Some(path) = initial_file {
             if let Err(e) = app.open_file(&path) {
                 app.status =
@@ -532,9 +554,9 @@ impl App {
     /// UI tests run hermetically.
     #[cfg(test)]
     pub fn new_for_test(ctx: &egui::Context) -> Self {
-        let mut app = Self::from_ctx(ctx, Config::default(), None);
+        let mut app = Self::from_ctx(ctx, config::ConfigLoad::new(Config::default()), None);
         // Never let a test write the real config file.
-        app.autosave_config = false;
+        app.config_save_allowed = false;
         static TEST_INSTANCE: AtomicU64 = AtomicU64::new(0);
         app.recording_directory_override = Some(std::env::temp_dir().join(format!(
             "lf_recording_test_{}_{}",
@@ -2915,7 +2937,7 @@ impl eframe::App for App {
         // Autosave the settings. They used to be written only on a clean exit, so a
         // crash silently dropped every change made during the session. Serializing
         // is cheap and only a real change is written.
-        if self.autosave_config {
+        if self.config_save_allowed {
             let now = std::time::Instant::now();
             if now >= self.next_config_save {
                 self.sync_config_from_view();
@@ -2968,6 +2990,7 @@ impl eframe::App for App {
         }
         self.handle_shortcuts(&ctx);
         self.ui_menu_bar(ui);
+        self.ui_config_recovery(&ctx);
         self.ui_options_panel(ui);
         self.ui_status_bar(ui);
         self.ui_indicator(ui);
@@ -2985,6 +3008,9 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if !self.config_save_allowed {
+            return;
+        }
         self.sync_config_from_view();
         // On exit there's no UI left to surface a status, but a failed save
         // silently loses the user's window size / filters / column widths /
@@ -2996,6 +3022,62 @@ impl eframe::App for App {
 }
 
 impl App {
+    fn ui_config_recovery(&mut self, ctx: &egui::Context) {
+        if !self.show_replace_config_confirm {
+            return;
+        }
+        let Some(unreadable) = self.config_unreadable.clone() else {
+            self.show_replace_config_confirm = false;
+            return;
+        };
+        let path = unreadable.path.display().to_string();
+        let error = unreadable.error.clone();
+        let mut open = true;
+        egui::Window::new(tr!("replace_unreadable_config_title"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(tr!("replace_unreadable_config_body", {
+                    path: &path,
+                    e: &error
+                }));
+                ui.horizontal(|ui| {
+                    if ui.button(tr!("cancel")).clicked() {
+                        self.show_replace_config_confirm = false;
+                    }
+                    if ui
+                        .button(tr!("replace_unreadable_config_confirm"))
+                        .clicked()
+                    {
+                        self.show_replace_config_confirm = false;
+                        self.sync_config_from_view();
+                        match config::replace_unreadable_at(&unreadable.path, &self.cfg) {
+                            Ok(backup) => {
+                                self.config_save_allowed = true;
+                                self.config_unreadable = None;
+                                self.last_saved_config =
+                                    toml::to_string(&self.cfg).unwrap_or_default();
+                                self.next_config_save =
+                                    std::time::Instant::now() + Duration::from_secs(5);
+                                self.status = tr!("status_config_replaced", {
+                                    backup: &backup.display().to_string()
+                                });
+                            }
+                            Err(e) => {
+                                self.status = tr!("status_config_replace_failed", {
+                                    e: &e.to_string()
+                                });
+                            }
+                        }
+                    }
+                });
+            });
+        if !open {
+            self.show_replace_config_confirm = false;
+        }
+    }
+
     fn sync_config_from_view(&mut self) {
         self.ui.write_back(&mut self.cfg);
         if let Some(size) = self.last_window_size {
@@ -3056,6 +3138,12 @@ impl App {
                         }
                     });
                     self.recent_menu_open = recent_open_now;
+                    if self.config_unreadable.is_some()
+                        && ui.button(tr!("replace_unreadable_config")).clicked()
+                    {
+                        self.show_replace_config_confirm = true;
+                        ui.close();
+                    }
                     ui.separator();
                     if ui.button(tr!("save_filtered")).clicked() {
                         self.save_filtered();
@@ -4988,8 +5076,8 @@ mod tests {
         let mut cfg = Config::default();
         crate::config::ensure_platforms(&mut cfg);
         cfg.platforms.get_mut("android").unwrap().transport = "missing".into();
-        let mut app = App::from_ctx(&ctx, cfg, None);
-        app.autosave_config = false;
+        let mut app = App::from_ctx(&ctx, crate::config::ConfigLoad::new(cfg), None);
+        app.config_save_allowed = false;
         assert!(app.platform_error.as_deref().unwrap().contains("missing"));
 
         app.devices.push("stale".into());

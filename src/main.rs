@@ -38,7 +38,7 @@ fn main() -> eframe::Result<()> {
     let title = format!("LogFilter v{}", env!("CARGO_PKG_VERSION"));
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(title)
-        .with_inner_size(restored_window_size(&cfg));
+        .with_inner_size(restored_window_size(&cfg.config));
     if let Some(icon) = load_icon() {
         viewport = viewport.with_icon(icon);
     }
