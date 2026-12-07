@@ -6565,7 +6565,9 @@ mod ui_tests {
         let mut h = harness();
         h.step();
         let tmp = std::env::temp_dir().join(format!("lf_enc_disp_{}.log", std::process::id()));
-        std::fs::write(&tmp, "01-01 10:00:00.000  1  2 I T: 中文 abc\n").unwrap();
+        // Use non-ASCII text covered by egui's bundled fonts so this encoding
+        // test does not depend on CJK fonts being installed on the test host.
+        std::fs::write(&tmp, "01-01 10:00:00.000  1  2 I T: café abc\n").unwrap();
         h.state_mut().open_file(&tmp).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(120));
         h.step();
