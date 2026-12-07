@@ -1561,7 +1561,9 @@ mod tests {
     }
 
     fn unique_tmp(tag: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("lf_{}_{}.log", tag, std::process::id()))
+        static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT_TMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!("lf_{}_{}_{}.log", tag, std::process::id(), seq))
     }
 
     #[test]
