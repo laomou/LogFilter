@@ -467,6 +467,9 @@ pub struct Session {
     /// completion waits on the stderr worker. `None` until then, and reset if a
     /// later `try_wait` shows the child still running.
     exited_at: Option<std::time::Instant>,
+    /// Failure status observed during natural completion. User-requested Stop
+    /// intentionally leaves this empty because killing the child is expected.
+    exit_error: Option<String>,
 }
 
 /// How long completion waits for the stderr worker to reach EOF after the child
@@ -479,6 +482,23 @@ const STDERR_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 /// already in the pipe reach the recording. A descendant may hold the write end
 /// open forever, so the reader enforces this deadline itself while polling.
 const STOP_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn child_exit_error(status: std::process::ExitStatus) -> Option<String> {
+    if status.success() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return Some(format!("terminated by signal {signal}"));
+        }
+    }
+    Some(match status.code() {
+        Some(code) => format!("exited with status {code}"),
+        None => "exited unsuccessfully".to_owned(),
+    })
+}
 
 /// Graceful recording stops drain until EOF or the deadline; the test-only
 /// line sink keeps its historical immediate-cancellation behavior.
@@ -880,6 +900,7 @@ impl Session {
             stderr: stderr_buf,
             read_error,
             exited_at: None,
+            exit_error: None,
         })
     }
 
@@ -902,6 +923,12 @@ impl Session {
     /// failed is the one answer that is certainly wrong.
     pub fn read_error_text(&self) -> Option<String> {
         self.read_error.lock_recover().clone()
+    }
+
+    /// Failure status of a naturally completed child, when it did not exit
+    /// successfully. `None` also covers user-requested stops.
+    pub fn exit_error_text(&self) -> Option<String> {
+        self.exit_error.clone()
     }
 
     /// Snapshot of any stderr captured from the adb child so far.
@@ -1016,10 +1043,14 @@ impl Session {
         let Some(child) = &mut self.child else {
             return Ok(true);
         };
-        if child.try_wait()?.is_none() {
-            self.exited_at = None;
-            return Ok(false);
-        }
+        let status = match child.try_wait()? {
+            Some(status) => status,
+            None => {
+                self.exited_at = None;
+                return Ok(false);
+            }
+        };
+        self.exit_error = child_exit_error(status);
         if !self.stdout_ended() {
             return Ok(false);
         }
