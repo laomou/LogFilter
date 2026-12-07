@@ -62,7 +62,6 @@ pub struct App {
     pub model: LogView,
     pub status: String,
     platform_error: Option<String>,
-    hidden_fields: HashSet<String>,
     field_widths: std::collections::HashMap<String, f32>,
     pub ui: UiState,
 
@@ -194,17 +193,9 @@ pub struct UiState {
     // Encoding (set via Encoding menu)
     pub encoding: String,
 
-    // Column visibility (View → Columns / right-click column header)
-    pub col_bookmark: bool,
-    pub col_line: bool,
-    pub col_date: bool,
-    pub col_time: bool,
-    pub col_loglv: bool,
-    pub col_pid: bool,
-    pub col_thread: bool,
-    pub col_uid: bool,
-    pub col_tag: bool,
-    pub col_message: bool,
+    // Column visibility (View → Columns / right-click column header),
+    // scoped by platform and command just like the configured field list.
+    pub hidden_columns: config::HiddenColumns,
 
     pub goto_line: String,
 
@@ -260,31 +251,7 @@ pub struct PickerState {
 }
 
 impl UiState {
-    /// Number of currently-visible table columns. Used to forbid hiding the last
-    /// one, which would leave an empty, unusable table.
-    #[cfg(test)]
-    fn visible_column_count(&self) -> usize {
-        [
-            self.col_bookmark,
-            self.col_line,
-            self.col_date,
-            self.col_time,
-            self.col_loglv,
-            self.col_pid,
-            self.col_thread,
-            self.col_uid,
-            self.col_tag,
-            self.col_message,
-        ]
-        .into_iter()
-        .filter(|&v| v)
-        .count()
-    }
-
     fn from_config(cfg: &Config) -> Self {
-        // Columns-visible order matches ViewConfig::columns:
-        // line, date, time, level, pid, thread, uid, tag, bookmark, message.
-        let cv = cfg.view.columns_visible;
         Self {
             find: cfg.filters.find.clone(),
             find_on: cfg.filters.find_on.unwrap_or(!cfg.filters.find.is_empty()),
@@ -304,19 +271,41 @@ impl UiState {
             disallowed_tags: std::collections::HashSet::new(),
             allowed_levels: None,
             encoding: cfg.view.encoding.clone(),
-            col_line: cv[0],
-            col_date: cv[1],
-            col_time: cv[2],
-            col_loglv: cv[3],
-            col_pid: cv[4],
-            col_thread: cv[5],
-            col_uid: cv[6],
-            col_tag: cv[7],
-            col_bookmark: cv[8],
-            col_message: cv[9],
+            hidden_columns: cfg
+                .view
+                .migrated_hidden_columns(&cfg.view.platform, &cfg.device.selected_cmd),
             goto_line: String::new(),
             bookmarks_only: false,
             picker: None,
+        }
+    }
+
+    fn column_visible(&self, platform: &str, command: &str, key: &str) -> bool {
+        self.hidden_columns
+            .get(platform)
+            .and_then(|commands| commands.get(command))
+            .map_or_else(
+                || !config::DEFAULT_HIDDEN_COLUMNS.contains(&key),
+                |hidden| !hidden.contains(key),
+            )
+    }
+
+    fn set_column_visible(&mut self, platform: &str, command: &str, key: &str, visible: bool) {
+        let hidden = self
+            .hidden_columns
+            .entry(platform.to_owned())
+            .or_default()
+            .entry(command.to_owned())
+            .or_insert_with(|| {
+                config::DEFAULT_HIDDEN_COLUMNS
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            });
+        if visible {
+            hidden.remove(key);
+        } else {
+            hidden.insert(key.to_owned());
         }
     }
 
@@ -349,19 +338,8 @@ impl UiState {
         cfg.filters.remove_on = Some(self.remove_on);
         cfg.filters.highlight_on = Some(self.highlight_on);
         cfg.view.encoding = self.encoding.clone();
-        // Same order as ViewConfig::columns / columns_visible.
-        cfg.view.columns_visible = [
-            self.col_line,
-            self.col_date,
-            self.col_time,
-            self.col_loglv,
-            self.col_pid,
-            self.col_thread,
-            self.col_uid,
-            self.col_tag,
-            self.col_bookmark,
-            self.col_message,
-        ];
+        cfg.view.hidden_columns = self.hidden_columns.clone();
+        cfg.view.columns_visible = None;
     }
 }
 
@@ -466,7 +444,6 @@ impl App {
         }
         let mut app = Self {
             platform_error,
-            hidden_fields: HashSet::new(),
             field_widths: std::collections::HashMap::new(),
             cfg,
             model,
@@ -1313,7 +1290,6 @@ impl App {
             .transport_config()
             .is_none()
             .then(|| missing_transport_error(&self.transport));
-        self.hidden_fields.clear();
         self.reset_row_view();
         self.reset_column_filters();
         if transport_changed {
@@ -1342,23 +1318,14 @@ impl App {
             .collect()
     }
     fn column_visible(&self, key: &str) -> bool {
-        match key {
-            "line" => self.ui.col_line,
-            "bookmark" => self.ui.col_bookmark,
-            _ => !self.hidden_fields.contains(key),
-        }
+        self.ui
+            .column_visible(&self.cfg.view.platform, &self.selected_cmd, key)
     }
     fn set_column_visible(&mut self, key: &str, visible: bool) {
-        match key {
-            "line" => self.ui.col_line = visible,
-            "bookmark" => self.ui.col_bookmark = visible,
-            _ if visible => {
-                self.hidden_fields.remove(key);
-            }
-            _ => {
-                self.hidden_fields.insert(key.to_owned());
-            }
-        }
+        let platform = self.cfg.view.platform.clone();
+        let command = self.selected_cmd.clone();
+        self.ui
+            .set_column_visible(&platform, &command, key, visible);
     }
     fn column_slot(key: &str) -> Option<usize> {
         [
@@ -4725,7 +4692,7 @@ mod tests {
         let worker = thread::spawn(move || {
             let mut app = App::new_for_test(&egui::Context::default());
             app.selected_rows.extend([2, 0]);
-            app.ui.col_message = true;
+            app.set_column_visible("message", true);
             // An exclusive guard makes any accidental model reacquisition
             // block on every platform, including recursive-reader friendly ones.
             let mut m = app.model.write_recover();
@@ -4888,9 +4855,9 @@ mod tests {
         let mut cfg = Config::default();
         let mut ui = UiState::from_config(&cfg);
         // Tweak column visibility and filter toggles away from defaults.
-        ui.col_uid = true; // was hidden
-        ui.col_date = false; // was shown
-        ui.col_bookmark = true; // was hidden
+        ui.set_column_visible("", "", "uid", true);
+        ui.set_column_visible("", "", "date", false);
+        ui.set_column_visible("", "", "bookmark", true);
         ui.find = "needle".into();
         ui.find_on = false; // text present but explicitly disabled
         ui.highlight_on = true;
@@ -4898,9 +4865,18 @@ mod tests {
         ui.write_back(&mut cfg);
         let restored = UiState::from_config(&cfg);
 
-        assert!(restored.col_uid, "UID visibility should persist");
-        assert!(!restored.col_date, "Date hidden should persist");
-        assert!(restored.col_bookmark, "Bookmark column should persist");
+        assert!(
+            restored.column_visible("", "", "uid"),
+            "UID visibility should persist"
+        );
+        assert!(
+            !restored.column_visible("", "", "date"),
+            "Date hidden should persist"
+        );
+        assert!(
+            restored.column_visible("", "", "bookmark"),
+            "Bookmark column should persist"
+        );
         assert_eq!(restored.find, "needle");
         assert!(
             !restored.find_on,
@@ -4923,29 +4899,77 @@ mod tests {
     }
 
     #[test]
-    fn visible_column_count_tracks_visible_columns() {
+    fn scoped_column_visibility_defaults_and_overrides_are_consistent() {
         let mut ui = UiState::from_config(&Config::default());
-        // Hide everything, then reveal one at a time.
-        ui.col_bookmark = false;
-        ui.col_line = false;
-        ui.col_date = false;
-        ui.col_time = false;
-        ui.col_loglv = false;
-        ui.col_pid = false;
-        ui.col_thread = false;
-        ui.col_uid = false;
-        ui.col_tag = false;
-        ui.col_message = false;
-        assert_eq!(ui.visible_column_count(), 0);
+        assert!(!ui.column_visible("android", "logcat", "uid"));
+        assert!(!ui.column_visible("android", "logcat", "bookmark"));
+        assert!(ui.column_visible("android", "logcat", "pid"));
 
-        ui.col_message = true;
-        assert_eq!(ui.visible_column_count(), 1);
-        // With one column left, the guard disables its checkbox / "Hide this":
-        // `only_one && col_message` is true, so add_enabled(false) is passed.
-        assert!(ui.visible_column_count() == 1 && ui.col_message);
+        ui.set_column_visible("android", "logcat", "uid", true);
+        ui.set_column_visible("android", "logcat", "pid", false);
+        assert!(ui.column_visible("android", "logcat", "uid"));
+        assert!(!ui.column_visible("android", "logcat", "pid"));
+        assert!(ui.column_visible("android", "other", "pid"));
+        assert!(!ui.column_visible("android", "other", "uid"));
+    }
 
-        ui.col_tag = true;
-        assert_eq!(ui.visible_column_count(), 2);
+    #[test]
+    fn legacy_column_visibility_controls_actual_columns() {
+        let mut cfg = Config::default();
+        cfg.view.platform = "android".into();
+        cfg.device.selected_cmd = "logcat".into();
+        cfg.view.columns_visible =
+            Some([true, true, true, true, false, true, true, false, true, true]);
+
+        let app = App::from_ctx(
+            &egui::Context::default(),
+            config::ConfigLoad::new(cfg),
+            None,
+        );
+
+        assert!(
+            !app.column_visible("pid"),
+            "legacy PID visibility must apply"
+        );
+        assert!(
+            !app.column_visible("tag"),
+            "legacy TAG visibility must apply"
+        );
+    }
+
+    #[test]
+    fn hidden_field_visibility_round_trips_through_config() {
+        let ctx = egui::Context::default();
+        let mut app = App::new_for_test(&ctx);
+        app.set_column_visible("pid", false);
+        app.set_column_visible("tag", false);
+        app.sync_config_from_view();
+
+        let text = toml::to_string(&app.cfg).unwrap();
+        let restored = App::from_ctx(
+            &egui::Context::default(),
+            config::ConfigLoad::new(toml::from_str(&text).unwrap()),
+            None,
+        );
+
+        assert!(!restored.column_visible("pid"));
+        assert!(!restored.column_visible("tag"));
+    }
+
+    #[test]
+    fn column_visibility_is_scoped_by_platform_and_command() {
+        let mut app = App::new_for_test(&egui::Context::default());
+        let platform = app.cfg.view.platform.clone();
+        let command = app.selected_cmd.clone();
+        app.set_column_visible("pid", false);
+
+        app.cfg.view.platform = "another-platform".into();
+        app.selected_cmd = "another-command".into();
+        assert!(app.column_visible("pid"));
+
+        app.cfg.view.platform = platform;
+        app.selected_cmd = command;
+        assert!(!app.column_visible("pid"));
     }
 
     #[test]
@@ -5390,8 +5414,8 @@ mod ui_tests {
             },
         );
         app.select_platform("server".into()).unwrap();
-        app.ui.col_line = false;
-        app.ui.col_bookmark = false;
+        app.set_column_visible("line", false);
+        app.set_column_visible("bookmark", false);
         let entry = app
             .model
             .parser()
@@ -5739,7 +5763,7 @@ mod ui_tests {
         );
 
         // Hiding a column drops it from the copy (WYSIWYG).
-        h.state_mut().hidden_fields.insert("message".into());
+        h.state_mut().set_column_visible("message", false);
         let text2 = h.state().copy_selected_rows_text();
         assert!(
             !text2.contains("msg"),
@@ -5957,12 +5981,12 @@ mod ui_tests {
         app.ui.remove_on = false;
         app.ui.highlight_on = true;
         app.ui.encoding = "local".into();
-        app.ui.col_uid = true;
-        app.ui.col_date = false;
         app.cached_col_widths[0] = 155.0;
         app.last_window_size = Some(egui::vec2(1500.0, 850.0));
         app.transport = "hdc".into();
         app.selected_cmd = "hilog -v time".into();
+        app.set_column_visible("uid", true);
+        app.set_column_visible("date", false);
         app.selected_device = "new-device".into();
         app.sync_config_from_view();
         let text = toml::to_string(&app.cfg).unwrap();
@@ -5974,8 +5998,9 @@ mod ui_tests {
         assert_eq!(saved.filters.remove_on, Some(false));
         assert_eq!(saved.filters.highlight_on, Some(true));
         assert_eq!(saved.view.encoding, "local");
-        assert!(saved.view.columns_visible[6]);
-        assert!(!saved.view.columns_visible[1]);
+        let hidden = &saved.view.hidden_columns[&saved.view.platform][&saved.device.selected_cmd];
+        assert!(!hidden.contains("uid"));
+        assert!(hidden.contains("date"));
         assert_eq!(saved.view.columns[0], 155.0);
         assert_eq!((saved.window.width, saved.window.height), (1500.0, 850.0));
         assert_eq!(saved.device.transport, "hdc");

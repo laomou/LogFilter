@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,6 +68,12 @@ impl Default for WindowConfig {
     }
 }
 
+/// Hidden field names keyed by log platform and command. An absent command
+/// entry uses the defaults; a present empty set means every field is visible.
+pub type HiddenColumns = BTreeMap<String, BTreeMap<String, BTreeSet<String>>>;
+
+pub(crate) const DEFAULT_HIDDEN_COLUMNS: [&str; 2] = ["uid", "bookmark"];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViewConfig {
@@ -75,9 +82,13 @@ pub struct ViewConfig {
     pub platform: String,
     pub font_size: f32,
     pub columns: [f32; 10],
-    /// Per-column visibility, same order as `columns`:
+    /// Legacy per-column visibility, same order as `columns`:
     /// line, date, time, level, pid, thread, uid, tag, bookmark, message.
-    pub columns_visible: [bool; 10],
+    /// Read only for migration into `hidden_columns`; new saves omit it.
+    #[serde(default, skip_serializing)]
+    pub columns_visible: Option<[bool; 10]>,
+    /// Authoritative per-platform/command hidden field names.
+    pub hidden_columns: HiddenColumns,
     pub encoding: String,
     /// File stem of the user font to use as the *primary* face for both the
     /// Proportional and Monospace families (e.g. "SarasaMonoSC-Regular"). Empty
@@ -96,13 +107,45 @@ impl Default for ViewConfig {
             platform: String::new(),
             font_size: 13.0,
             columns: [50.0, 50.0, 100.0, 20.0, 50.0, 50.0, 50.0, 100.0, 0.0, 600.0],
-            // line, date, time, level, pid, thread, uid, tag, bookmark, message —
-            // UID and the bookmark column are hidden by default.
-            columns_visible: [true, true, true, true, true, true, false, true, false, true],
+            columns_visible: None,
+            hidden_columns: BTreeMap::new(),
             encoding: "utf-8".into(),
             font: String::new(),
             lang: "auto".into(),
             theme: "light".into(),
+        }
+    }
+}
+
+impl ViewConfig {
+    /// Return visibility state with the legacy boolean array migrated into the
+    /// current platform/command when no newer scoped entry exists yet.
+    pub(crate) fn migrated_hidden_columns(&self, platform: &str, command: &str) -> HiddenColumns {
+        let mut hidden = self.hidden_columns.clone();
+        if let Some(visible) = self.columns_visible {
+            hidden
+                .entry(platform.to_owned())
+                .or_default()
+                .entry(command.to_owned())
+                .or_insert_with(|| {
+                    [
+                        "line", "date", "time", "level", "pid", "tid", "uid", "tag", "bookmark",
+                        "message",
+                    ]
+                    .into_iter()
+                    .zip(visible)
+                    .filter(|&(_, visible)| !visible)
+                    .map(|(key, _)| key.to_owned())
+                    .collect()
+                });
+        }
+        hidden
+    }
+
+    pub(crate) fn migrate_legacy_columns(&mut self, platform: &str, command: &str) {
+        if self.columns_visible.is_some() {
+            self.hidden_columns = self.migrated_hidden_columns(platform, command);
+            self.columns_visible = None;
         }
     }
 }
@@ -416,6 +459,9 @@ fn normalize_load(mut loaded: ConfigLoad) -> ConfigLoad {
     ensure_platforms(cfg);
     ensure_builtin_commands(cfg);
     ensure_selection(cfg);
+    let platform = cfg.view.platform.clone();
+    let command = cfg.device.selected_cmd.clone();
+    cfg.view.migrate_legacy_columns(&platform, &command);
     sanitize_view(&mut cfg.view);
     loaded
 }
@@ -1531,9 +1577,15 @@ mod tests {
     #[test]
     fn config_toml_roundtrips_new_persisted_fields() {
         let mut cfg = Config::default();
-        cfg.view.columns_visible = [
-            false, true, false, true, false, true, true, false, true, false,
-        ];
+        cfg.view.platform = "android".into();
+        cfg.device.selected_cmd = "logcat -b radio -v time".into();
+        cfg.view
+            .hidden_columns
+            .entry(cfg.view.platform.clone())
+            .or_default()
+            .entry(cfg.device.selected_cmd.clone())
+            .or_default()
+            .extend(["date".to_owned(), "tag".to_owned()]);
         cfg.filters.find_on = Some(false);
         cfg.filters.highlight_on = Some(true);
         cfg.device.selected_cmd = "logcat -b radio -v time".into();
@@ -1541,7 +1593,9 @@ mod tests {
 
         let text = toml::to_string_pretty(&cfg).unwrap();
         let back: Config = toml::from_str(&text).unwrap();
-        assert_eq!(back.view.columns_visible, cfg.view.columns_visible);
+        assert_eq!(back.view.hidden_columns, cfg.view.hidden_columns);
+        assert_eq!(back.view.columns_visible, None);
+        assert!(!text.contains("columns_visible"));
         assert_eq!(back.filters.find_on, Some(false));
         assert_eq!(back.filters.highlight_on, Some(true));
         assert_eq!(back.device.selected_cmd, "logcat -b radio -v time");
@@ -1555,11 +1609,46 @@ mod tests {
         let cfg: Config = toml::from_str("[filters]\nfind = \"hello\"\n").unwrap();
         assert_eq!(cfg.filters.find, "hello");
         assert_eq!(cfg.filters.find_on, None);
-        assert_eq!(
-            cfg.view.columns_visible,
-            ViewConfig::default().columns_visible
-        );
+        assert_eq!(cfg.view.columns_visible, None);
+        assert!(cfg.view.hidden_columns.is_empty());
         assert_eq!(cfg.device.selected_cmd, "");
+    }
+
+    #[test]
+    fn legacy_visibility_migrates_without_overwriting_newer_scoped_state() {
+        let mut cfg: Config = toml::from_str(
+            r#"
+            [view]
+            platform = "android"
+            columns_visible = [true, true, true, true, false, true, true, false, true, true]
+
+            [device]
+            selected_cmd = "logcat"
+            "#,
+        )
+        .unwrap();
+        let platform = cfg.view.platform.clone();
+        let command = cfg.device.selected_cmd.clone();
+        cfg.view.migrate_legacy_columns(&platform, &command);
+        assert_eq!(cfg.view.columns_visible, None);
+        let hidden = &cfg.view.hidden_columns[&platform][&command];
+        assert!(hidden.contains("pid"));
+        assert!(hidden.contains("tag"));
+        assert!(!hidden.contains("uid"));
+
+        cfg.view.columns_visible = Some([false; 10]);
+        cfg.view.hidden_columns.clear();
+        cfg.view
+            .hidden_columns
+            .entry(platform.clone())
+            .or_default()
+            .entry(command.clone())
+            .or_default()
+            .insert("message".to_owned());
+        cfg.view.migrate_legacy_columns(&platform, &command);
+        let hidden = &cfg.view.hidden_columns[&platform][&command];
+        assert_eq!(hidden.len(), 1);
+        assert!(hidden.contains("message"));
     }
 
     #[test]
@@ -1568,7 +1657,15 @@ mod tests {
         let path = dir.join("rt_config.toml");
         let mut cfg = Config::default();
         cfg.device.selected_device = "dev1".into();
-        cfg.view.columns_visible[6] = true; // show UID
+        cfg.view.platform = "android".into();
+        cfg.device.selected_cmd = "logcat".into();
+        cfg.view
+            .hidden_columns
+            .entry(cfg.view.platform.clone())
+            .or_default()
+            .entry(cfg.device.selected_cmd.clone())
+            .or_default()
+            .insert("tag".to_owned()); // UID is absent, so it is visible.
 
         write_config(&path, &cfg).unwrap();
         assert!(path.exists(), "config file written");
@@ -1582,7 +1679,9 @@ mod tests {
             _ => panic!("a written config must parse cleanly"),
         };
         assert_eq!(back.device.selected_device, "dev2");
-        assert!(back.view.columns_visible[6]);
+        let hidden = &back.view.hidden_columns[&back.view.platform][&back.device.selected_cmd];
+        assert!(hidden.contains("tag"));
+        assert!(!hidden.contains("uid"));
 
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&dir).unwrap();
