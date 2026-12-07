@@ -1,4 +1,5 @@
 use crate::model::{LevelMask, LogEntry};
+use std::cell::OnceCell;
 use std::collections::HashSet;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -78,40 +79,108 @@ impl FilterSpec {
 }
 
 fn any_contains(hay: &str, needles: &[String]) -> bool {
-    // ASCII needles scan the raw bytes with no allocation. A non-ASCII needle
-    // needs the case-folded line; fold it at most once per message so several
-    // Unicode tokens share a single allocation instead of each re-folding
-    // the whole message.
-    let folded: Option<String> = needles
-        .iter()
-        .any(|needle| !needle.is_ascii())
-        .then(|| hay.to_lowercase());
-    needles.iter().any(|needle| match folded.as_deref() {
-        Some(folded) if !needle.is_ascii() => folded.contains(needle.as_str()),
-        _ => contains_ci(hay, needle),
-    })
+    let text = CiText::new(hay);
+    needles.iter().any(|needle| text.contains(needle))
 }
 
-/// Case-insensitive substring search. `needle` is assumed already lowercased
-/// (see [`FilterSpec::tokens`]). For the common all-ASCII needle we fold ASCII
-/// letters of `hay` on the fly and scan byte-wise — no allocation. UTF-8
-/// continuation bytes (>= 0x80) fold to themselves and never equal an ASCII
-/// needle byte, so multibyte text is handled correctly. A needle containing
-/// non-ASCII falls back to Unicode-correct lowercasing.
-fn contains_ci(hay: &str, needle: &str) -> bool {
+/// A reusable Unicode-lowercase view of a line. Filtering only needs the folded
+/// string; highlighting additionally maps folded matches back to original byte
+/// spans. ASCII lines keep the allocation-free byte scan.
+pub(crate) struct CiText<'a> {
+    original: &'a str,
+    folded: Option<String>,
+    origins: OnceCell<OriginMap>,
+}
+
+struct OriginMap {
+    /// Original byte start for each folded byte, plus the EOF boundary.
+    starts: Vec<usize>,
+    /// Original byte end for each folded byte, plus the EOF boundary.
+    ends: Vec<usize>,
+}
+
+impl<'a> CiText<'a> {
+    pub(crate) fn new(original: &'a str) -> Self {
+        Self {
+            original,
+            folded: (!original.is_ascii()).then(|| original.to_lowercase()),
+            origins: OnceCell::new(),
+        }
+    }
+
+    /// `needle` is assumed already lowercased (see [`FilterSpec::tokens`]).
+    pub(crate) fn contains(&self, needle: &str) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        match self.folded.as_deref() {
+            Some(folded) => folded.contains(needle),
+            None => ascii_contains(self.original.as_bytes(), needle.as_bytes()),
+        }
+    }
+
+    /// Visit every case-insensitive match as a byte range in the original text.
+    /// Overlapping matches are reported. A match that starts or ends inside a
+    /// one-to-many lowercase expansion covers the whole original character.
+    pub(crate) fn for_each_range(&self, needle: &str, mut visit: impl FnMut(usize, usize)) {
+        if needle.is_empty() {
+            return;
+        }
+        let Some(folded) = self.folded.as_deref() else {
+            for_each_ascii_range(self.original.as_bytes(), needle.as_bytes(), &mut visit);
+            return;
+        };
+        if needle.len() > folded.len() {
+            return;
+        }
+
+        let origins = self.origins.get_or_init(|| OriginMap::new(self.original));
+        let mut search_from = 0;
+        while search_from <= folded.len() - needle.len() {
+            let Some(relative) = folded[search_from..].find(needle) else {
+                break;
+            };
+            let start = search_from + relative;
+            let end = start + needle.len();
+            visit(origins.starts[start], origins.ends[end - 1]);
+            // Advance one Unicode character so overlapping matches are found,
+            // while keeping the next slice on a UTF-8 boundary.
+            search_from = start + folded[start..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+}
+
+impl OriginMap {
+    fn new(original: &str) -> Self {
+        let folded_len = original.to_lowercase().len();
+        let mut starts = Vec::with_capacity(folded_len + 1);
+        let mut ends = Vec::with_capacity(folded_len + 1);
+        let mut original_offset = 0;
+        for ch in original.chars() {
+            let lower: String = ch.to_lowercase().collect();
+            let original_end = original_offset + ch.len_utf8();
+            for _ in 0..lower.len() {
+                starts.push(original_offset);
+                ends.push(original_end);
+            }
+            original_offset = original_end;
+        }
+        starts.push(original.len());
+        ends.push(original.len());
+        debug_assert_eq!(starts.len(), folded_len + 1);
+        Self { starts, ends }
+    }
+}
+
+fn ascii_contains(hay: &[u8], needle: &[u8]) -> bool {
     if needle.is_empty() {
         return true;
     }
-    if !needle.is_ascii() {
-        return hay.to_lowercase().contains(needle);
-    }
-    let hay = hay.as_bytes();
-    let nee = needle.as_bytes();
-    if nee.len() > hay.len() {
+    if needle.len() > hay.len() {
         return false;
     }
-    'outer: for start in 0..=hay.len() - nee.len() {
-        for (j, &nb) in nee.iter().enumerate() {
+    'outer: for start in 0..=hay.len() - needle.len() {
+        for (j, &nb) in needle.iter().enumerate() {
             if hay[start + j].to_ascii_lowercase() != nb {
                 continue 'outer;
             }
@@ -119,6 +188,26 @@ fn contains_ci(hay: &str, needle: &str) -> bool {
         return true;
     }
     false
+}
+
+fn for_each_ascii_range(hay: &[u8], needle: &[u8], visit: &mut impl FnMut(usize, usize)) {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return;
+    }
+    'outer: for start in 0..=hay.len() - needle.len() {
+        for (j, &nb) in needle.iter().enumerate() {
+            if hay[start + j].to_ascii_lowercase() != nb {
+                continue 'outer;
+            }
+        }
+        visit(start, start + needle.len());
+    }
+}
+
+/// Case-insensitive substring search used by the focused matcher tests.
+#[cfg(test)]
+fn contains_ci(hay: &str, needle: &str) -> bool {
+    CiText::new(hay).contains(needle)
 }
 
 #[cfg(test)]
@@ -178,6 +267,34 @@ mod tests {
         assert!(!contains_ci("日志信息", "error"));
         // Non-ASCII needle falls back to Unicode lowercasing
         assert!(contains_ci("包含中文Log", "中文"));
+        // ASCII needles must still use Unicode lowercasing for non-ASCII text.
+        assert!(contains_ci("K", "k"));
+        assert!(contains_ci("İ", "i"));
+        assert!(contains_ci("İ", "i\u{307}"));
+    }
+
+    #[test]
+    fn unicode_find_and_remove_use_lowercase_expansions() {
+        let hs = HashSet::new();
+        for needle in ["k", "i", "i\u{307}"] {
+            let find = FilterSpec {
+                find: vec![needle.into()],
+                ..FilterSpec::default()
+            };
+            assert!(
+                find.matches(&e("Kİ", "T", LevelMask::I), 0, &hs),
+                "Find should match Unicode lowercase expansion for {needle}"
+            );
+
+            let remove = FilterSpec {
+                remove: vec![needle.into()],
+                ..FilterSpec::default()
+            };
+            assert!(
+                !remove.matches(&e("Kİ", "T", LevelMask::I), 0, &hs),
+                "Remove should match Unicode lowercase expansion for {needle}"
+            );
+        }
     }
 
     #[test]

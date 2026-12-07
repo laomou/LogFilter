@@ -2673,112 +2673,29 @@ fn build_highlighted(
     }
     let mut hits: Vec<Hit> = Vec::new();
 
-    // Fast(er) path: when all tokens and text are pure ASCII, use byte-level
-    // case folding with to_ascii_lowercase — zero allocation, unlike
-    // text.to_lowercase() which allocates a new String every call.
-    let all_ascii = text.is_ascii()
-        && highlights.iter().all(|t| t.is_ascii())
-        && finds.iter().all(|t| t.is_ascii());
-    if all_ascii {
-        let hay = text.as_bytes();
-        for (ti, tok) in highlights.iter().enumerate() {
-            if tok.is_empty() {
-                continue;
-            }
-            let nee = tok.as_bytes();
-            if nee.len() > hay.len() {
-                continue;
-            }
-            'outer: for start in 0..=hay.len() - nee.len() {
-                for (j, &nb) in nee.iter().enumerate() {
-                    if hay[start + j].to_ascii_lowercase() != nb {
-                        continue 'outer;
-                    }
-                }
-                hits.push(Hit {
-                    start,
-                    end: start + nee.len(),
-                    highlight: Some(ti),
-                    find: false,
-                });
-            }
-        }
-        for tok in finds {
-            if tok.is_empty() {
-                continue;
-            }
-            let nee = tok.as_bytes();
-            if nee.len() > hay.len() {
-                continue;
-            }
-            'outer: for start in 0..=hay.len() - nee.len() {
-                for (j, &nb) in nee.iter().enumerate() {
-                    if hay[start + j].to_ascii_lowercase() != nb {
-                        continue 'outer;
-                    }
-                }
-                hits.push(Hit {
-                    start,
-                    end: start + nee.len(),
-                    highlight: None,
-                    find: true,
-                });
-            }
-        }
-    } else {
-        // Fallback: Unicode-correct case-insensitive search.
-        // We search the *original* `text` char-by-char so that all byte offsets
-        // we record are valid indices into `text` — unlike searching a
-        // `text.to_lowercase()` copy, which can change byte lengths for
-        // characters such as ẞ (3 bytes) → ß (2 bytes), making offsets from the
-        // lowercased copy invalid when applied back to `text`.
-        let all_tokens: Vec<(Option<usize>, &str)> = highlights
-            .iter()
-            .enumerate()
-            .map(|(i, t)| (Some(i), t.as_str()))
-            .chain(finds.iter().map(|t| (None, t.as_str())))
-            .collect();
-
-        for (kind, tok) in &all_tokens {
-            if tok.is_empty() {
-                continue;
-            }
-            // Collect the token's chars lowercased once.
-            let tok_chars: Vec<char> = tok.chars().collect();
-            let tok_char_count = tok_chars.len();
-            // Slide a window of tok_char_count chars over text.
-            // Use char_indices so we always have valid byte positions.
-            let char_positions: Vec<(usize, char)> = text.char_indices().collect();
-            let n = char_positions.len();
-            if tok_char_count > n {
-                continue;
-            }
-            let mut i = 0;
-            while i + tok_char_count <= n {
-                let matches = char_positions[i..i + tok_char_count]
-                    .iter()
-                    .zip(tok_chars.iter())
-                    .all(|((_, tc), nc)| tc.to_lowercase().eq(nc.to_lowercase()));
-                if matches {
-                    let s = char_positions[i].0;
-                    let e = if i + tok_char_count < n {
-                        char_positions[i + tok_char_count].0
-                    } else {
-                        text.len()
-                    };
-                    hits.push(Hit {
-                        start: s,
-                        end: e,
-                        highlight: *kind,
-                        find: kind.is_none(),
-                    });
-                    // Advance past this match; always move at least 1 char.
-                    i += tok_char_count.max(1);
-                } else {
-                    i += 1;
-                }
-            }
-        }
+    // Use the same Unicode-lowercase matcher as Find/Remove filtering so
+    // Kelvin signs and one-to-many lowercase expansions behave identically.
+    // The matcher maps folded byte ranges back to the original text.
+    let matcher = crate::filter::CiText::new(text);
+    for (ti, tok) in highlights.iter().enumerate() {
+        matcher.for_each_range(tok, |start, end| {
+            hits.push(Hit {
+                start,
+                end,
+                highlight: Some(ti),
+                find: false,
+            });
+        });
+    }
+    for tok in finds {
+        matcher.for_each_range(tok, |start, end| {
+            hits.push(Hit {
+                start,
+                end,
+                highlight: None,
+                find: true,
+            });
+        });
     }
 
     hits.sort_by_key(|h| (h.start, h.end));
@@ -5060,6 +4977,42 @@ mod tests {
             section.format.underline.width > 0.0,
             "the Find underline must survive an identical Highlight span"
         );
+    }
+
+    #[test]
+    fn unicode_lowercase_expansions_use_original_text_spans() {
+        let text = "Kİ";
+        let job = build_highlighted(
+            text,
+            &["k".into(), "i\u{307}".into()],
+            &["i".into()],
+            Color32::WHITE,
+            FontId::monospace(14.0),
+            &[Color32::from_rgb(255, 220, 0)],
+        );
+
+        assert_eq!(job.text, text);
+        for (matched, needs_find_underline) in [("K", false), ("İ", true)] {
+            let section = job
+                .sections
+                .iter()
+                .find(|section| {
+                    &job.text[section.byte_range.start.0..section.byte_range.end.0] == matched
+                })
+                .unwrap_or_else(|| {
+                    panic!("Unicode match should cover original character {matched}")
+                });
+            assert_eq!(
+                section.format.background,
+                Color32::from_rgb(255, 220, 0),
+                "Unicode lowercase expansion should preserve Highlight for {matched}"
+            );
+            assert_eq!(
+                section.format.underline.width > 0.0,
+                needs_find_underline,
+                "Find should match the Unicode lowercase expansion for {matched}"
+            );
+        }
     }
 
     #[test]
