@@ -122,9 +122,12 @@ You can also open files from the File menu or drop a file onto the window.
 ### Large-file paging
 
 Files under 256 MiB load normally. From 256 MiB to 4 GiB, LogFilter samples the
-first 8 MiB and estimates full parsed memory from raw bytes, row count, per-row
-structure/index overhead, and a 25% safety margin. It enters paging when that
-estimate exceeds 60% of the log-memory budget. Files at least 4 GiB always page.
+first and last 256 KiB and estimates full parsed memory from raw bytes, row count,
+per-row structure/index overhead, and a 25% safety margin. The row-count estimate
+uses the smaller average line length from the sampled regions, which biases the
+decision toward paging but remains a heuristic, not a guarantee that every
+in-memory load will fit. It enters paging when the estimate exceeds 60% of the
+log-memory budget. Files at least 4 GiB always page.
 
 Paged mode scans the file in the background and stores a byte-offset checkpoint
 for each page. The parsed-row budget is half of the log-memory budget, clamped

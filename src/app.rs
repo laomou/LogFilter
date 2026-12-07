@@ -2629,8 +2629,15 @@ fn build_highlighted(
         return job;
     }
 
-    // Collect matches: (start, end, kind) where kind=Some(hi_index) = highlight, None = find-underline
-    let mut hits: Vec<(usize, usize, Option<usize>)> = Vec::new();
+    // A merged span can carry both styles when Find and Highlight overlap.
+    #[derive(Clone, Copy)]
+    struct Hit {
+        start: usize,
+        end: usize,
+        highlight: Option<usize>,
+        find: bool,
+    }
+    let mut hits: Vec<Hit> = Vec::new();
 
     // Fast(er) path: when all tokens and text are pure ASCII, use byte-level
     // case folding with to_ascii_lowercase — zero allocation, unlike
@@ -2654,7 +2661,12 @@ fn build_highlighted(
                         continue 'outer;
                     }
                 }
-                hits.push((start, start + nee.len(), Some(ti)));
+                hits.push(Hit {
+                    start,
+                    end: start + nee.len(),
+                    highlight: Some(ti),
+                    find: false,
+                });
             }
         }
         for tok in finds {
@@ -2671,7 +2683,12 @@ fn build_highlighted(
                         continue 'outer;
                     }
                 }
-                hits.push((start, start + nee.len(), None));
+                hits.push(Hit {
+                    start,
+                    end: start + nee.len(),
+                    highlight: None,
+                    find: true,
+                });
             }
         }
     } else {
@@ -2715,7 +2732,12 @@ fn build_highlighted(
                     } else {
                         text.len()
                     };
-                    hits.push((s, e, *kind));
+                    hits.push(Hit {
+                        start: s,
+                        end: e,
+                        highlight: *kind,
+                        find: kind.is_none(),
+                    });
                     // Advance past this match; always move at least 1 char.
                     i += tok_char_count.max(1);
                 } else {
@@ -2725,16 +2747,18 @@ fn build_highlighted(
         }
     }
 
-    hits.sort_by_key(|h| (h.0, h.1));
+    hits.sort_by_key(|h| (h.start, h.end));
 
-    // Merge overlaps: keep earliest-start, longest span; later hits inside get dropped.
-    let mut merged: Vec<(usize, usize, Option<usize>)> = Vec::new();
+    // Merge overlaps while retaining both visual styles and the first highlight color.
+    let mut merged: Vec<Hit> = Vec::new();
     for h in hits {
         if let Some(last) = merged.last_mut() {
-            if h.0 < last.1 {
-                if h.1 > last.1 {
-                    last.1 = h.1;
+            if h.start < last.end {
+                last.end = last.end.max(h.end);
+                if last.highlight.is_none() {
+                    last.highlight = h.highlight;
                 }
+                last.find |= h.find;
                 continue;
             }
         }
@@ -2747,13 +2771,14 @@ fn build_highlighted(
         ..Default::default()
     };
     let mut cursor = 0;
-    for (s, e, kind) in merged {
+    for hit in merged {
+        let (s, e) = (hit.start, hit.end);
         if s > cursor {
             job.append(&text[cursor..s], 0.0, base.clone());
         }
         let mut fmt = base.clone();
-        match kind {
-            Some(hi) if !highlight_palette.is_empty() => {
+        if let Some(hi) = hit.highlight {
+            if !highlight_palette.is_empty() {
                 let bg = highlight_palette[hi % highlight_palette.len()];
                 fmt.background = bg;
                 let lum = bg.r() as u32 * 299 + bg.g() as u32 * 587 + bg.b() as u32 * 114;
@@ -2762,11 +2787,13 @@ fn build_highlighted(
                 } else {
                     Color32::WHITE
                 };
-            }
-            // Find matches get a thin underline to mark the matched substring.
-            _ => {
+            } else {
+                // Preserve the existing underline fallback when no highlight color exists.
                 fmt.underline = egui::Stroke::new(0.5, fg);
             }
+        }
+        if hit.find {
+            fmt.underline = egui::Stroke::new(0.5, fg);
         }
         job.append(&text[s..e], 0.0, fmt);
         cursor = e;
@@ -4864,6 +4891,64 @@ mod tests {
             vec![Color32::from_rgb(0, 0, 255)]
         );
         assert_eq!(app.cached_highlight_palette_raw, vec!["0x0000FF"]);
+    }
+
+    #[test]
+    fn identical_find_and_highlight_spans_keep_both_styles() {
+        let text = "before needle after";
+        let job = build_highlighted(
+            text,
+            &["needle".into()],
+            &["needle".into()],
+            Color32::WHITE,
+            FontId::monospace(14.0),
+            &[Color32::from_rgb(255, 220, 0)],
+        );
+
+        assert_eq!(job.text, text);
+        let section = job
+            .sections
+            .iter()
+            .find(|section| {
+                &job.text[section.byte_range.start.0..section.byte_range.end.0] == "needle"
+            })
+            .expect("matched span should have its own layout section");
+        assert_eq!(section.format.background, Color32::from_rgb(255, 220, 0));
+        assert!(
+            section.format.underline.width > 0.0,
+            "the Find underline must survive an identical Highlight span"
+        );
+    }
+
+    #[test]
+    fn overlapping_find_and_highlight_spans_keep_both_styles_in_either_order() {
+        for (highlight, find) in [("cde", "def"), ("def", "cde")] {
+            let job = build_highlighted(
+                "abcdef",
+                &[highlight.into()],
+                &[find.into()],
+                Color32::WHITE,
+                FontId::monospace(14.0),
+                &[Color32::from_rgb(255, 220, 0)],
+            );
+
+            let section = job
+                .sections
+                .iter()
+                .find(|section| {
+                    &job.text[section.byte_range.start.0..section.byte_range.end.0] == "cdef"
+                })
+                .expect("overlapping spans should merge into one layout section");
+            assert_eq!(
+                section.format.background,
+                Color32::from_rgb(255, 220, 0),
+                "Highlight background must survive regardless of match order"
+            );
+            assert!(
+                section.format.underline.width > 0.0,
+                "Find underline must survive regardless of match order"
+            );
+        }
     }
 
     #[test]
