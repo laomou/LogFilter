@@ -592,7 +592,7 @@ impl App {
         // Open the file here to validate access and hold the handle through the
         // background load — avoids TOCTOU (open-to-use race) and eliminates the
         // duplicate open in the reader thread.
-        let file = std::fs::File::open(path)?;
+        let mut file = std::fs::File::open(path)?;
         if allow_paged
             && paged_file::should_page_with_fields(
                 path,
@@ -600,7 +600,9 @@ impl App {
                 self.model.parser().extra_bytes(),
             )?
         {
-            if self.encoding_choice() != EncodingChoice::Utf8 {
+            if self.encoding_choice() != EncodingChoice::Utf8
+                || paged_file::has_utf16_bom(&mut file)?
+            {
                 return Err(anyhow!(tr!("paged_utf8_only")));
             }
             drop(file);
@@ -4730,6 +4732,48 @@ mod tests {
         assert!(app.paged.is_some());
         app.clear();
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn large_file_mode_rejects_utf16_boms_but_accepts_utf8_bom() {
+        use std::io::Write;
+
+        let mut app = App::new_for_test(&egui::Context::default());
+        app.ui.encoding = "utf-8".into();
+
+        for (tag, bom) in [
+            ("large_mode_utf16le", [0xff, 0xfe]),
+            ("large_mode_utf16be", [0xfe, 0xff]),
+        ] {
+            let path = tmp_txt(tag);
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.write_all(&bom).unwrap();
+            file.set_len(paged_file::FORCE_PAGING_BYTES).unwrap();
+            drop(file);
+
+            let result = app.open_file(&path);
+            let entered_paged_mode = app.paged.is_some();
+            app.clear();
+            std::fs::remove_file(path).unwrap();
+
+            let error = result.expect_err("UTF-16 BOM must not enter UTF-8 paging");
+            assert!(!entered_paged_mode);
+            assert!(error.to_string().contains("UTF-8"), "{error}");
+        }
+
+        let path = tmp_txt("large_mode_utf8_bom");
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(&[0xef, 0xbb, 0xbf]).unwrap();
+        file.set_len(paged_file::FORCE_PAGING_BYTES).unwrap();
+        drop(file);
+
+        let result = app.open_file(&path);
+        let entered_paged_mode = app.paged.is_some();
+        app.clear();
+        std::fs::remove_file(path).unwrap();
+
+        result.unwrap();
+        assert!(entered_paged_mode);
     }
 
     #[test]
