@@ -340,10 +340,20 @@ impl CaptureSession {
         };
         if done {
             let session = state.session.take().unwrap();
-            update.events.push(match session.read_error_text() {
-                Some(error) => Event::ReadFailed(error),
-                None => Event::Ended(session.stderr_text()),
+            let stderr = session.stderr_text();
+            let exit_error = session.exit_error_text().map(|error| {
+                if stderr.is_empty() {
+                    error
+                } else {
+                    format!("{error}: {stderr}")
+                }
             });
+            update
+                .events
+                .push(match session.read_error_text().or(exit_error) {
+                    Some(error) => Event::ReadFailed(error),
+                    None => Event::Ended(stderr),
+                });
         } else if let Some(session) = &state.session {
             if let Some(notice) =
                 next_stderr_notice(&session.stderr_text(), &mut state.session_stderr_notified)
@@ -751,6 +761,76 @@ mod tests {
         assert_eq!(entries[0].raw(), "first");
         assert_eq!(entries[1].raw(), "second");
     }
+    #[cfg(unix)]
+    #[test]
+    fn nonzero_child_exit_is_reported_as_capture_failure() {
+        let mut f = Fixture::new();
+        assert!(f
+            .start("-c 'printf \"device offline\\n\" >&2; exit 7'")
+            .is_ok());
+        let mut events = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while f.capture.status().running {
+            events.extend(f.poll().events);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "capture did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::ReadFailed(error)
+                if error.contains("status 7") && error.contains("device offline")
+        )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn successful_child_exit_with_stderr_is_reported_as_normal_end() {
+        let mut f = Fixture::new();
+        assert!(f.start("-c 'printf \"warning\\n\" >&2; exit 0'").is_ok());
+        let mut events = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while f.capture.status().running {
+            events.extend(f.poll().events);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "capture did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::Ended(stderr) if stderr == "warning"
+        )));
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, Event::ReadFailed(_))));
+        assert!(f.capture.close_state().error.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signaled_child_exit_is_reported_as_capture_failure() {
+        let mut f = Fixture::new();
+        assert!(f.start("-c 'kill -TERM $$'").is_ok());
+        let mut events = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while f.capture.status().running {
+            events.extend(f.poll().events);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "capture did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::ReadFailed(error) if error.contains("terminated by signal 15")
+        )));
+    }
+
     #[test]
     fn finalization_error_is_reported_once_and_stays_visible_after_retirement() {
         struct Broken;
