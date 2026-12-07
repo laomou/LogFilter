@@ -111,6 +111,52 @@ impl FileStamp {
     }
 }
 
+/// A non-poisoning serialization gate whose permit can travel with a page.
+///
+/// Unlike a mutex guard, this guard owns its permit, so a page loaded on a
+/// worker can keep the gate until its entries are consumed by the caller.
+#[derive(Clone, Debug)]
+struct PageGate(Arc<AtomicBool>);
+
+impl PageGate {
+    fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    fn try_lock(&self) -> Result<PageGateGuard, TryLockError<()>> {
+        self.0
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| PageGateGuard { gate: self.clone() })
+            .map_err(|_| TryLockError::WouldBlock)
+    }
+
+    fn lock_cancellable(&self, cancelled: &impl Fn() -> bool) -> io::Result<PageGateGuard> {
+        loop {
+            check_cancelled(cancelled())?;
+            match self.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(TryLockError::WouldBlock) => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(TryLockError::Poisoned(_)) => {
+                    unreachable!("atomic page gate cannot be poisoned")
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct PageGateGuard {
+    gate: PageGate,
+}
+
+impl Drop for PageGateGuard {
+    fn drop(&mut self) {
+        self.gate.0.store(false, Ordering::Release);
+    }
+}
+
 pub struct PagedIndex {
     pub(crate) parser: Parser,
     pub path: PathBuf,
@@ -123,7 +169,7 @@ pub struct PagedIndex {
     page_rows: u64,
     page_budget: u64,
     // A replaced request must release its page before another starts allocating.
-    page_gate: Arc<Mutex<()>>,
+    page_gate: PageGate,
     filter_gate: Arc<Mutex<()>>,
     checkpoints: Mutex<Vec<Checkpoint>>,
     cancel: AtomicBool,
@@ -142,7 +188,7 @@ impl PagedIndex {
             error: Mutex::new(None),
             page_rows,
             page_budget,
-            page_gate: Arc::new(Mutex::new(())),
+            page_gate: PageGate::new(),
             filter_gate: Arc::new(Mutex::new(())),
             checkpoints: Mutex::new(vec![Checkpoint {
                 source_line: 0,
@@ -385,6 +431,7 @@ pub struct Page {
     pub page: u64,
     pub total_rows: u64,
     pub entries: Vec<LogEntry>,
+    _gate: PageGateGuard,
 }
 
 #[cfg(test)]
@@ -554,12 +601,7 @@ pub fn load_page(
     std::thread::Builder::new()
         .name("large-file-page".into())
         .spawn(move || {
-            let cancelled =
-                || index.cancel.load(Ordering::Acquire) || worker_cancel.load(Ordering::Acquire);
-            let result = match lock_cancellable(&index.page_gate, &cancelled) {
-                Ok(_guard) => load_page_cancellable(&index, page, spec.as_ref(), &worker_cancel),
-                Err(error) => Err(error),
-            };
+            let result = load_page_cancellable(&index, page, spec.as_ref(), &worker_cancel);
             let _ = tx.send(result);
             ctx.notify();
         })?;
@@ -607,6 +649,7 @@ fn load_page_cancellable(
 ) -> io::Result<Page> {
     let cancelled =
         || index.cancel.load(Ordering::Acquire) || request_cancel.load(Ordering::Acquire);
+    let gate = index.page_gate.lock_cancellable(&cancelled)?;
     check_cancelled(cancelled())?;
     let file = index.open_snapshot()?;
     let checkpoint = index
@@ -627,6 +670,7 @@ fn load_page_cancellable(
             page,
             total_rows: 0,
             entries: Vec::new(),
+            _gate: gate,
         });
     }
     let mut reader = BufReader::with_capacity(1024 * 1024, file.take(index.file_len));
@@ -689,6 +733,7 @@ fn load_page_cancellable(
         page,
         total_rows: index.total_rows.load(Ordering::Acquire),
         entries,
+        _gate: gate,
     })
 }
 
@@ -892,6 +937,7 @@ mod tests {
         let page = load_page_sync(&index, 2, None).unwrap();
         assert_eq!(page.entries.len(), CHECKPOINT_ROWS as usize);
         assert_eq!(page.entries[0].line_no, CHECKPOINT_ROWS * 2 + 1);
+        drop(page);
         let last = load_page_sync(&index, 3, None).unwrap();
         assert_eq!(last.entries.len(), 17);
         assert_eq!(
@@ -1387,12 +1433,36 @@ mod tests {
     }
 
     #[test]
+    fn page_result_keeps_the_memory_gate_until_dropped() {
+        let path = file(100);
+        let index = build_index(&path, 6 * 1024 * 1024, Notify::default()).unwrap();
+        wait(&index);
+        let request = load_page(index.clone(), 0, None, Notify::default()).unwrap();
+        let page = request
+            .rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert!(
+            index.page_gate.try_lock().is_err(),
+            "a delivered page must keep the memory gate until its entries are released"
+        );
+        drop(page);
+        assert!(
+            index.page_gate.try_lock().is_ok(),
+            "dropping the page must release the memory gate for the next request"
+        );
+        index.cancel();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn source_and_replaced_page_requests_cancel_before_reading() {
         let path = file(100);
         let index = build_index(&path, 6 * 1024 * 1024, Notify::default()).unwrap();
         wait(&index);
         // Deterministically hold both requests before they may allocate/read.
-        let gate = index.page_gate.lock_recover();
+        let gate = index.page_gate.try_lock().unwrap();
         let old = load_page(index.clone(), 0, None, Notify::default()).unwrap();
         let old_cancel = old.cancel.clone();
         drop(old);

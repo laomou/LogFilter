@@ -307,6 +307,7 @@ mod tests {
         document.set_filter(FilterSpec::default()).unwrap();
         let (loaded, _) = page(&mut document);
         assert_eq!(loaded.entries[1].field("host"), "beta");
+        drop(loaded);
         let filter = FilterSpec {
             allowed_levels: Some(crate::model::LevelMask::E),
             ..Default::default()
@@ -315,6 +316,7 @@ mod tests {
         let (loaded, _) = page(&mut document);
         assert_eq!(loaded.entries.len(), 1);
         assert_eq!(loaded.entries[0].message(), "broken");
+        drop(loaded);
         let snapshot = document.export_snapshot(filter);
         drop(document);
         let output = Fixture::new(b"old destination");
@@ -405,6 +407,7 @@ mod tests {
             document.cached_bookmarks(&initial.entries),
             HashSet::from([2])
         );
+        drop(initial);
         let only_bookmarks = FilterSpec {
             bookmarks_only: true,
             ..Default::default()
@@ -418,6 +421,7 @@ mod tests {
             document.cached_bookmarks(&filtered.entries),
             HashSet::from([1])
         );
+        drop(filtered);
         document.toggle_bookmark(3);
         drop(document);
         let destination = Fixture::new(b"old");
