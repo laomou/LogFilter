@@ -1189,6 +1189,9 @@ impl App {
                     tr!("status_dev_read_failed", { tool: self.transport_binary(), e: &e })
                 }
                 CaptureEvent::Notice(e) => tr!("status_dev_notice", { e: &e }),
+                CaptureEvent::RecordingDrainTimedOut(path) => {
+                    tr!("status_recording_drain_timed_out", { path: &path })
+                }
                 CaptureEvent::Ended(e) if e.is_empty() => {
                     tr!("status_dev_ended", { tool: self.transport_binary() })
                 }

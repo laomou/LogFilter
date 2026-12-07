@@ -155,6 +155,7 @@ cached_rows = cached
 preview_evicted = {n} older preview rows are on disk
 preview_omitted = {n} oversized rows omitted from preview; original bytes are retained in the file
 status_recording_failed = Recording stopped: {e}
+status_recording_drain_timed_out = Recording drain timed out; the saved prefix may be incomplete: {path}
 status_preview_failed = Preview stopped (raw recording is independent): {e}
 status_preview_paused = Paused; logs received during the pause are not saved
 status_preview_resumed = Resumed

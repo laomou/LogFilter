@@ -123,16 +123,96 @@ fn available_space(_file: &File, _path: &Path) -> io::Result<u64> {
     ))
 }
 
+/// Bounded graceful-stop state shared by the pipe reader and recording writer.
+///
+/// `stop` alone means "finish the producer and drain what is already readable".
+/// Cancellation is separate: it is set only when the drain deadline expires or
+/// an I/O failure makes keeping the recording alive pointless.
+pub struct DrainControl {
+    deadline: Mutex<Option<Instant>>,
+    cancelled: AtomicBool,
+    pub timed_out: AtomicBool,
+    warning_reported: AtomicBool,
+}
+
+impl DrainControl {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            deadline: Mutex::new(None),
+            cancelled: AtomicBool::new(false),
+            timed_out: AtomicBool::new(false),
+            warning_reported: AtomicBool::new(false),
+        })
+    }
+
+    /// Arm the drain deadline once. Repeated stop requests keep the first
+    /// deadline, so a second click cannot extend a stop that is already pending.
+    pub fn request(&self, timeout: Duration) {
+        let mut deadline = self.deadline.lock_recover();
+        if deadline.is_none() && !self.cancelled.load(Ordering::Acquire) {
+            *deadline = Some(Instant::now() + timeout);
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    /// Hard-stop once the graceful deadline has elapsed. The timeout flag is
+    /// deliberately distinct from an explicit cancel so the UI can explain
+    /// that the saved prefix may be truncated.
+    pub fn cancel_if_expired(&self) -> bool {
+        if self.cancelled.load(Ordering::Acquire) {
+            return true;
+        }
+        let expired = self
+            .deadline
+            .lock_recover()
+            .is_some_and(|deadline| Instant::now() >= deadline);
+        if expired {
+            self.timed_out.store(true, Ordering::Release);
+            self.cancelled.store(true, Ordering::Release);
+        }
+        expired
+    }
+
+    pub fn take_warning(&self) -> bool {
+        self.timed_out.load(Ordering::Acquire)
+            && !self.warning_reported.swap(true, Ordering::Relaxed)
+    }
+}
+
 pub struct Recording {
     pub path: PathBuf,
     pub written: AtomicU64,
     pub finished: AtomicBool,
     pub paused: Arc<AtomicBool>,
     pub stop: Arc<AtomicBool>,
+    pub drain: Arc<DrainControl>,
     pub error: Mutex<Option<String>>,
     pub preview_error: Mutex<Option<String>>,
     pub error_reported: AtomicBool,
     pub budget: Arc<DiskBudget>,
+}
+
+impl Recording {
+    /// Ask the producer to stop, then keep reading until EOF or the deadline.
+    /// The deadline is armed before publishing `stop` to the writer thread.
+    pub fn request_stop(&self, timeout: Duration) {
+        self.drain.request(timeout);
+        self.stop.store(true, Ordering::Release);
+    }
+
+    /// Immediate abort used by I/O failures and deadline expiry. Unlike a
+    /// graceful stop, a read that was already in flight may be discarded.
+    pub fn cancel(&self) {
+        self.drain.cancel();
+        self.stop.store(true, Ordering::Release);
+    }
+
+    pub fn take_drain_warning(&self) -> bool {
+        self.drain.take_warning()
+    }
 }
 
 pub struct Writer {
@@ -175,6 +255,7 @@ impl Writer {
                             finished: AtomicBool::new(false),
                             paused: Arc::new(AtomicBool::new(false)),
                             stop: Arc::new(AtomicBool::new(false)),
+                            drain: DrainControl::new(),
                             error: Mutex::new(None),
                             preview_error: Mutex::new(None),
                             error_reported: AtomicBool::new(false),
@@ -204,7 +285,7 @@ impl Writer {
         );
         if let Err(e) = result {
             *state.error.lock_recover() = Some(format!("{}: {e}", state.path.display()));
-            state.stop.store(true, Ordering::Release);
+            state.cancel();
         }
         state.finished.store(true, Ordering::Release);
     }
@@ -218,6 +299,7 @@ impl Drop for Writer {
                 Err(e) => e.to_string(),
             };
             *self.state.error.lock_recover() = Some(error);
+            self.state.cancel();
             self.state.finished.store(true, Ordering::Release);
         }
     }
@@ -247,7 +329,7 @@ fn copy_raw<R: Read, W: Write>(
     let mut paused_bytes = false;
     let read_result = (|| {
         loop {
-            if state.stop.load(Ordering::Acquire) {
+            if state.drain.cancel_if_expired() {
                 break;
             }
             // A paused capture writes nothing, so a free-space failure it would
@@ -266,11 +348,10 @@ fn copy_raw<R: Read, W: Write>(
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 result => result?,
             };
-            // Stop wins over pause: checking it only after the write path would
-            // make a paused capture that never reaches EOF (a descendant still
-            // holding the pipe) discard data forever, never finish, and leave the
-            // window unable to close.
-            if state.stop.load(Ordering::Acquire) {
+            // A graceful stop must preserve this chunk and keep draining. Only
+            // an explicit cancel or an expired deadline may discard a read that
+            // has already returned from the pipe.
+            if state.drain.cancel_if_expired() {
                 break;
             }
             if n == 0 {
@@ -911,16 +992,107 @@ mod tests {
         }
     }
 
+    struct StopOnDataReader {
+        state: Arc<Recording>,
+        data: &'static [u8],
+        delivered: bool,
+    }
+
+    impl Read for StopOnDataReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.delivered {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.data.len());
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.delivered = true;
+            self.state.request_stop(Duration::from_secs(1));
+            Ok(n)
+        }
+    }
+
     #[test]
-    fn stop_ends_a_paused_recording_without_draining_the_pipe() {
-        // A paused capture used to check `stop` only at the end of the write path,
-        // so with a descendant still holding stdout (no EOF) it escaped the loop
-        // never, discarded data forever and kept `finished` unset — which is also
-        // what wedges the window's close flow.
+    fn graceful_stop_preserves_the_read_that_requested_it() {
+        let writer = writer();
+        let state = writer.state.clone();
+        let data = b"final bytes already read\n";
+
+        writer.record(StopOnDataReader {
+            state: state.clone(),
+            data,
+            delivered: false,
+        });
+
+        assert!(state.finished.load(Ordering::Acquire));
+        assert!(state.error.lock_recover().is_none());
+        assert_eq!(state.written.load(Ordering::Acquire), data.len() as u64);
+        assert_eq!(std::fs::read(&state.path).unwrap(), data);
+        cleanup(&state);
+    }
+
+    struct GracefulDrainReader {
+        state: Arc<Recording>,
+        chunks: [&'static [u8]; 2],
+        next: usize,
+    }
+
+    impl Read for GracefulDrainReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let Some(chunk) = self.chunks.get(self.next) else {
+                return Ok(0);
+            };
+            self.next += 1;
+            if self.next == 1 {
+                self.state.request_stop(Duration::from_secs(1));
+            }
+            let n = buf.len().min(chunk.len());
+            buf[..n].copy_from_slice(&chunk[..n]);
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn graceful_stop_keeps_draining_after_the_request() {
+        let writer = writer();
+        let state = writer.state.clone();
+
+        writer.record(GracefulDrainReader {
+            state: state.clone(),
+            chunks: [b"first\n", b"second\n"],
+            next: 0,
+        });
+
+        assert!(state.finished.load(Ordering::Acquire));
+        assert!(state.error.lock_recover().is_none());
+        assert_eq!(std::fs::read(&state.path).unwrap(), b"first\nsecond\n");
+        cleanup(&state);
+    }
+
+    #[test]
+    fn drain_timeout_is_distinct_from_explicit_cancel() {
+        let timed_out = DrainControl::new();
+        timed_out.request(Duration::ZERO);
+        assert!(timed_out.cancel_if_expired());
+        assert!(timed_out.timed_out.load(Ordering::Acquire));
+        assert!(timed_out.take_warning());
+        assert!(!timed_out.take_warning(), "the warning is emitted once");
+
+        let cancelled = DrainControl::new();
+        cancelled.cancel();
+        assert!(cancelled.cancel_if_expired());
+        assert!(!cancelled.timed_out.load(Ordering::Acquire));
+        assert!(!cancelled.take_warning());
+    }
+
+    #[test]
+    fn cancel_ends_a_paused_recording_without_draining_the_pipe() {
+        // Hard cancellation is deliberately different from a graceful stop: a
+        // paused capture must be abortable without waiting for a descendant to
+        // close stdout, and no further pipe bytes need to be consumed.
         let writer = writer();
         let state = writer.state.clone();
         state.paused.store(true, Ordering::Relaxed);
-        state.stop.store(true, Ordering::Release);
+        state.cancel();
         let mut reader = CountingReader {
             remaining: 64 * BLOCK,
             reads: 0,
@@ -932,31 +1104,28 @@ mod tests {
         assert_eq!(state.written.load(Ordering::Acquire), 0);
         assert!(
             reader.reads <= 1,
-            "stop must be observed before the pipe is drained ({} blocks read)",
+            "cancel must be observed before the pipe is drained ({} blocks read)",
             reader.reads
         );
         cleanup(&state);
     }
 
     /// Delivers `data` in whole, then — on the *next* read, after the data
-    /// has been written — arms `stop` and keeps serving filler bytes forever,
-    /// so the capture can only end through the stop check. Arming on the read
-    /// that returns the last data byte would drop that chunk: `copy_raw`
-    /// checks stop before writing, so stop must be observed one iteration
-    /// later, with the pipe still live (a device would never return EOF while
-    /// it holds the write end).
-    struct StopArmingReader {
+    /// has been written — arms a hard cancel and keeps serving filler bytes
+    /// forever. The filler read must be discarded, while the already-written
+    /// prefix remains intact even though the pipe never reaches EOF.
+    struct CancelArmingReader {
         state: Arc<Recording>,
         data: Vec<u8>,
         offset: usize,
-        stop_armed: bool,
+        cancel_armed: bool,
     }
 
-    impl Read for StopArmingReader {
+    impl Read for CancelArmingReader {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if self.stop_armed || self.offset >= self.data.len() {
-                self.state.stop.store(true, Ordering::Release);
-                self.stop_armed = true;
+            if self.cancel_armed || self.offset >= self.data.len() {
+                self.state.cancel();
+                self.cancel_armed = true;
                 buf[..1].fill(b'x');
                 return Ok(1);
             }
@@ -968,19 +1137,19 @@ mod tests {
     }
 
     #[test]
-    fn stop_leaves_a_consistent_prefix_and_unterminated_tail() {
-        // Stopping a live capture cuts the file mid-line. Everything written
+    fn forced_stop_leaves_a_consistent_prefix_and_unterminated_tail() {
+        // Forcibly stopping a live capture cuts the file mid-line. Everything written
         // before the cut must be intact and accounted for: the on-disk bytes,
         // `written`, the export and the preview must all agree on the
         // unterminated tail.
         let writer = writer();
         let state = writer.state.clone();
         let data = b"line one\nline two\npartial tail";
-        writer.record(StopArmingReader {
+        writer.record(CancelArmingReader {
             state: state.clone(),
             data: data.to_vec(),
             offset: 0,
-            stop_armed: false,
+            cancel_armed: false,
         });
 
         assert!(state.finished.load(Ordering::Acquire));
@@ -1023,7 +1192,7 @@ mod tests {
     }
 
     #[test]
-    fn stop_with_an_oversized_final_line() {
+    fn forced_stop_with_an_oversized_final_line() {
         // A final line longer than both the write block and the preview line
         // cap, terminated by stop rather than a newline: the writer must keep
         // every byte, the export must keep the whole line, and the preview
@@ -1031,11 +1200,11 @@ mod tests {
         let writer = writer();
         let state = writer.state.clone();
         let data = vec![b'A'; 2 * 1024 * 1024];
-        writer.record(StopArmingReader {
+        writer.record(CancelArmingReader {
             state: state.clone(),
             data: data.clone(),
             offset: 0,
-            stop_armed: false,
+            cancel_armed: false,
         });
 
         assert!(state.finished.load(Ordering::Acquire));
