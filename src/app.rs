@@ -381,6 +381,10 @@ impl App {
     /// already-loaded `Config` so tests can inject a default config without
     /// touching the user's real config file or spawning a device probe.
     fn from_ctx(ctx: &egui::Context, mut cfg: Config, initial_file: Option<PathBuf>) -> Self {
+        // Fill missing glyphs (notably CJK) from installed system fonts on demand.
+        ctx.add_font_provider(Arc::new(
+            egui_system_font_provider::SystemFontProvider::new(),
+        ));
         apply_theme(ctx, &cfg.view.theme);
         tune_table_visuals(ctx);
         init_i18n();
@@ -2224,7 +2228,7 @@ impl App {
         let mut close = false;
         let mut changed = false;
 
-        let area_resp = egui::Area::new(egui::Id::new("column_picker"))
+        let area_resp = egui::Area::new(egui::Id::unique("column_picker"))
             .order(egui::Order::Foreground)
             .fixed_pos(picker.anchor + egui::vec2(0.0, 4.0))
             .show(ctx, |ui| {
@@ -2943,7 +2947,7 @@ impl eframe::App for App {
 
         // Drag-drop
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
-        if let Some(first) = dropped.into_iter().find_map(|f| f.path) {
+        if let Some(first) = dropped.first().map(|f| f.path().to_path_buf()) {
             if let Err(e) = self.open_file(&first) {
                 self.status = tr!("status_failed_open_dropped", { e: &format!("{}", e) });
             }
@@ -3207,7 +3211,7 @@ impl App {
                 let w = (ui.available_width() - 8.0).max(200.0);
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.ui.find)
-                        .id(egui::Id::new("filter_find_edit"))
+                        .id(egui::Id::unique("filter_find_edit"))
                         .font(egui::FontId::new(13.0, egui::FontFamily::Monospace))
                         .desired_width(w),
                 );
@@ -3246,7 +3250,7 @@ impl App {
                         // right-anchored Bookmarks-only checkbox.
                         ui.add(
                             egui::TextEdit::singleline(&mut self.ui.highlight)
-                                .id(egui::Id::new("filter_highlight_edit"))
+                                .id(egui::Id::unique("filter_highlight_edit"))
                                 .font(egui::FontId::new(13.0, egui::FontFamily::Monospace))
                                 .desired_width(ui.available_width()),
                         );
@@ -4140,6 +4144,34 @@ mod tests {
 
     fn tmp_txt(tag: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("lf_{tag}_{}.txt", std::process::id()))
+    }
+
+    /// Environment-dependent smoke test for the system font fallback installed by
+    /// `App::from_ctx`. Kept ignored so CI machines without CJK fonts stay green.
+    #[test]
+    #[ignore = "Depends on installed system CJK fonts"]
+    fn system_font_provider_fills_chinese_and_fullwidth_glyphs() {
+        let ctx = egui::Context::default();
+        let _app = App::new_for_test(&ctx);
+
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            for family in [
+                &egui::FontFamily::Proportional,
+                &egui::FontFamily::Monospace,
+            ] {
+                let font_id = egui::FontId::new(14.0, family.clone());
+                for c in [
+                    '中', '文', '日', '本', '語', 'Ａ', '＂', '：', '｜', '、', '。', '「', '」',
+                    '〜', '￥',
+                ] {
+                    assert!(
+                        ui.fonts_mut(|fonts| fonts.has_glyph(&font_id, c)),
+                        "system font provider did not fill {c:?} for {family:?}"
+                    );
+                }
+            }
+        });
+        output.textures_delta.clear();
     }
 
     #[cfg(unix)]
@@ -5098,6 +5130,9 @@ mod ui_tests {
     fn harness<'a>() -> Harness<'a, App> {
         Harness::builder()
             .with_size(egui::vec2(1350.0, 720.0))
+            // egui_kittest 0.38 checks accessible names by default. These tests
+            // exercise behavior, and several existing controls have no label.
+            .with_accessibility_check(false)
             .build_eframe(|cc| App::new_for_test(&cc.egui_ctx))
     }
 
@@ -5973,7 +6008,7 @@ mod ui_tests {
         // Simulate the user typing into the Highlight field. Highlight is visual
         // only, so it must not clear the row selection (which notify_filter does).
         h.ctx
-            .memory_mut(|m| m.request_focus(egui::Id::new("filter_highlight_edit")));
+            .memory_mut(|m| m.request_focus(egui::Id::unique("filter_highlight_edit")));
         h.run();
         h.event(egui::Event::Text("err".into()));
         h.run();
