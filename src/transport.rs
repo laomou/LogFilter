@@ -600,24 +600,36 @@ impl Read for CancellableStdout {
     }
 }
 
+/// Bound how much of an unterminated line is retained before its remainder can
+/// be streamed without further prefix checks.
+const FAILURE_PROBE_LIMIT: usize = 8192;
+
 /// Some connectors report protocol errors on stdout while exiting successfully.
 /// Configured prefixes turn the first matching line into a session read error.
 struct FailureGuard<R: Read> {
     inner: R,
     prefixes: Vec<String>,
+    max_prefix_len: usize,
     pending: Vec<u8>,
-    checked: bool,
+    /// The current line was already checked and only its remainder is being
+    /// emitted. It must not be mistaken for a new line when the caller uses a
+    /// small output buffer.
+    skipping: bool,
+    eof: bool,
     failed: bool,
     read_error: Arc<Mutex<Option<String>>>,
 }
 
 impl<R: Read> FailureGuard<R> {
     fn new(inner: R, prefixes: Vec<String>, read_error: Arc<Mutex<Option<String>>>) -> Self {
+        let max_prefix_len = prefixes.iter().map(String::len).max().unwrap_or(0);
         Self {
             inner,
             prefixes,
+            max_prefix_len,
             pending: Vec::new(),
-            checked: false,
+            skipping: false,
+            eof: false,
             failed: false,
             read_error,
         }
@@ -626,46 +638,69 @@ impl<R: Read> FailureGuard<R> {
 
 impl<R: Read> Read for FailureGuard<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.failed {
+        if self.failed || buf.is_empty() {
             return Ok(0);
         }
-        if !self.checked {
-            self.checked = true;
-            let mut tmp = [0u8; 4096];
-            loop {
-                if self.pending.contains(&b'\n') || self.pending.len() >= 8192 {
-                    break;
+
+        loop {
+            if !self.pending.is_empty() {
+                if self.skipping {
+                    let line_end = self
+                        .pending
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map_or(self.pending.len(), |i| i + 1);
+                    let line_ended = self.pending[line_end - 1] == b'\n';
+                    let count = line_end.min(buf.len());
+                    buf[..count].copy_from_slice(&self.pending[..count]);
+                    self.pending.drain(..count);
+                    if line_ended && count == line_end {
+                        self.skipping = false;
+                    }
+                    return Ok(count);
                 }
-                let n = self.inner.read(&mut tmp)?;
-                if n == 0 {
-                    break;
+
+                let newline = self.pending.iter().position(|&b| b == b'\n');
+                let line_end = newline.map_or(self.pending.len(), |i| i + 1);
+                let line = String::from_utf8_lossy(&self.pending[..line_end]);
+                let trimmed = line.trim_start();
+                // Keep the full matching line for diagnostics. The extra
+                // prefix-sized allowance prevents a match from straddling the
+                // bounded probe at the end of a long whitespace prefix.
+                let probe_limit = FAILURE_PROBE_LIMIT + self.max_prefix_len;
+                if newline.is_some() || self.eof || line_end >= probe_limit {
+                    if self
+                        .prefixes
+                        .iter()
+                        .any(|prefix| trimmed.starts_with(prefix))
+                    {
+                        self.failed = true;
+                        let message = line.trim().to_string();
+                        *self.read_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(message);
+                        self.pending.clear();
+                        return Ok(0);
+                    }
+
+                    let line_ended = newline.is_some() || self.eof;
+                    let count = line_end.min(buf.len());
+                    buf[..count].copy_from_slice(&self.pending[..count]);
+                    self.pending.drain(..count);
+                    self.skipping = !line_ended || count < line_end;
+                    return Ok(count);
                 }
-                self.pending.extend_from_slice(&tmp[..n]);
             }
-            let first_end = self
-                .pending
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(self.pending.len(), |i| i);
-            let first_line = String::from_utf8_lossy(&self.pending[..first_end]);
-            if self
-                .prefixes
-                .iter()
-                .any(|prefix| first_line.trim_start().starts_with(prefix))
-            {
-                self.failed = true;
-                *self.read_error.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(first_line.trim().to_string());
+
+            if self.eof {
                 return Ok(0);
             }
+            let mut tmp = [0u8; 4096];
+            let count = self.inner.read(&mut tmp)?;
+            if count == 0 {
+                self.eof = true;
+            } else {
+                self.pending.extend_from_slice(&tmp[..count]);
+            }
         }
-        if !self.pending.is_empty() {
-            let n = self.pending.len().min(buf.len());
-            buf[..n].copy_from_slice(&self.pending[..n]);
-            self.pending.drain(..n);
-            return Ok(n);
-        }
-        self.inner.read(buf)
     }
 }
 
@@ -1449,6 +1484,99 @@ mod tests {
         assert_eq!(list_devices(&config, None).unwrap(), Vec::<String>::new());
     }
 
+    #[test]
+    fn failure_guard_checks_later_lines_in_the_same_read() {
+        let read_error = Arc::new(Mutex::new(None));
+        let mut guard = FailureGuard::new(
+            std::io::Cursor::new(b"first\nsecond\n[Fail]later\nthird\n"),
+            vec!["[Fail]".into()],
+            read_error.clone(),
+        );
+
+        let mut output = Vec::new();
+        guard.read_to_end(&mut output).unwrap();
+
+        assert_eq!(output, b"first\nsecond\n");
+        assert_eq!(read_error.lock().unwrap().as_deref(), Some("[Fail]later"));
+    }
+
+    #[test]
+    fn failure_guard_checks_later_lines_across_reads() {
+        struct ChunkedReader {
+            data: &'static [u8],
+            offset: usize,
+        }
+
+        impl std::io::Read for ChunkedReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.offset == self.data.len() {
+                    return Ok(0);
+                }
+                let count = buf.len().min(3).min(self.data.len() - self.offset);
+                buf[..count].copy_from_slice(&self.data[self.offset..self.offset + count]);
+                self.offset += count;
+                Ok(count)
+            }
+        }
+
+        let read_error = Arc::new(Mutex::new(None));
+        let mut guard = FailureGuard::new(
+            ChunkedReader {
+                data: b"first\n[Fail]later\nthird\n",
+                offset: 0,
+            },
+            vec!["[Fail]".into()],
+            read_error.clone(),
+        );
+
+        let mut output = Vec::new();
+        guard.read_to_end(&mut output).unwrap();
+
+        assert_eq!(output, b"first\n");
+        assert_eq!(read_error.lock().unwrap().as_deref(), Some("[Fail]later"));
+    }
+
+    #[test]
+    fn failure_guard_checks_a_prefix_straddling_the_probe_boundary() {
+        let read_error = Arc::new(Mutex::new(None));
+        let mut input = vec![b' '; 8190];
+        input.extend_from_slice(b"[Fail]later\n");
+        let mut guard = FailureGuard::new(
+            std::io::Cursor::new(input),
+            vec!["[Fail]".into()],
+            read_error.clone(),
+        );
+
+        let mut output = Vec::new();
+        guard.read_to_end(&mut output).unwrap();
+
+        assert!(output.is_empty(), "the failing line must not be emitted");
+        assert_eq!(read_error.lock().unwrap().as_deref(), Some("[Fail]later"));
+    }
+
+    #[test]
+    fn failure_guard_preserves_checked_line_remainders_with_small_buffers() {
+        let read_error = Arc::new(Mutex::new(None));
+        let mut guard = FailureGuard::new(
+            std::io::Cursor::new(b"good [Fail] inline\n[Fail] real\n"),
+            vec!["[Fail]".into()],
+            read_error.clone(),
+        );
+
+        let mut output = Vec::new();
+        let mut buf = [0u8; 4];
+        loop {
+            let count = guard.read(&mut buf).unwrap();
+            if count == 0 {
+                break;
+            }
+            output.extend_from_slice(&buf[..count]);
+        }
+
+        assert_eq!(output, b"good [Fail] inline\n");
+        assert_eq!(read_error.lock().unwrap().as_deref(), Some("[Fail] real"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn hdc_fail_on_stdout_is_reported_not_recorded() {
@@ -1458,7 +1586,7 @@ mod tests {
         let bin = dir.join("hdc");
         std::fs::write(
             &bin,
-            "#!/bin/sh\necho '[Fail]Not match target founded, check connect-key please'\nexit 0\n",
+            "#!/bin/sh\necho 'normal output'\necho '[Fail]Not match target founded, check connect-key please'\nexit 0\n",
         )
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1481,7 +1609,7 @@ mod tests {
         wait_for_reap(&mut session);
         // And it must not be recorded as a row of log data.
         wait_until(|| state.finished.load(Ordering::Acquire));
-        assert_eq!(std::fs::read(&state.path).unwrap(), Vec::<u8>::new());
+        assert_eq!(std::fs::read(&state.path).unwrap(), b"normal output\n");
         std::fs::remove_file(&state.path).unwrap();
         std::fs::remove_file(&bin).unwrap();
         std::fs::remove_dir(&dir).unwrap();
