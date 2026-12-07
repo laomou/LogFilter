@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -357,15 +357,67 @@ fn parse_config(text: &str) -> Result<Config, toml::de::Error> {
     toml::from_str(text)
 }
 
-pub fn load() -> Config {
-    let mut cfg = load_raw();
-    ensure_transports(&mut cfg);
+/// Configuration plus the save policy established while loading it.
+///
+/// An unreadable file is not a fresh install: the app may use defaults for the
+/// current run, but it must not overwrite the original until the user explicitly
+/// asks for a backed-up replacement.
+#[derive(Debug, Clone)]
+pub struct ConfigLoad {
+    pub config: Config,
+    pub save_allowed: bool,
+    pub unreadable: Option<UnreadableConfig>,
+}
+
+impl ConfigLoad {
+    /// A clean in-memory configuration, used by tests and callers that do not
+    /// load from disk.
+    pub fn new(config: Config) -> Self {
+        Self {
+            config,
+            save_allowed: true,
+            unreadable: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UnreadableConfig {
+    pub path: std::path::PathBuf,
+    pub error: String,
+}
+
+pub fn load() -> ConfigLoad {
+    let Some(path) = config_path() else {
+        return normalize_load(ConfigLoad::new(Config::default()));
+    };
+    let (cfg, unreadable, missing) = load_raw_at(&path);
+    // Fall back to INI migration only when there is no config at all. An
+    // unreadable file must never be mistaken for a fresh install.
+    if missing {
+        if let Ok(cwd) = std::env::current_dir() {
+            if let Some(cfg) = import_from_ini(&cwd) {
+                let _ = save(&cfg);
+                return normalize_load(ConfigLoad::new(cfg));
+            }
+        }
+    }
+    normalize_load(ConfigLoad {
+        config: cfg,
+        save_allowed: unreadable.is_none(),
+        unreadable,
+    })
+}
+
+fn normalize_load(mut loaded: ConfigLoad) -> ConfigLoad {
+    let cfg = &mut loaded.config;
+    ensure_transports(cfg);
     // Install the bundled command order first; legacy custom commands append to it.
-    ensure_platforms(&mut cfg);
-    ensure_builtin_commands(&mut cfg);
-    ensure_selection(&mut cfg);
+    ensure_platforms(cfg);
+    ensure_builtin_commands(cfg);
+    ensure_selection(cfg);
     sanitize_view(&mut cfg.view);
-    cfg
+    loaded
 }
 
 /// What the config file on disk turned out to be.
@@ -377,30 +429,28 @@ enum ConfigFile {
     Recovered(Config),
     /// No config file yet.
     Missing,
-    /// The file exists but could not be read.
-    Unreadable,
+    /// The file exists but could not be read. Keep the path and error so the
+    /// UI can explain why saves are blocked and offer an explicit replacement.
+    Unreadable {
+        path: std::path::PathBuf,
+        error: String,
+    },
 }
 
-fn load_raw() -> Config {
-    if let Some(path) = config_path() {
-        match load_config_file(&path) {
-            ConfigFile::Loaded(cfg) | ConfigFile::Recovered(cfg) => return cfg,
-            // A file that exists but cannot be read (permissions, a sharing
-            // violation, a directory in its place) must not be mistaken for a
-            // fresh install: falling through to the INI migration would write a
-            // config from decade-old values over the real one.
-            ConfigFile::Unreadable => return Config::default(),
-            ConfigFile::Missing => {}
-        }
+fn load_raw_at(path: &std::path::Path) -> (Config, Option<UnreadableConfig>, bool) {
+    match load_config_file(path) {
+        ConfigFile::Loaded(cfg) | ConfigFile::Recovered(cfg) => (cfg, None, false),
+        // A file that exists but cannot be read (permissions, a sharing
+        // violation, a directory in its place) must not be mistaken for a
+        // fresh install: falling through to the INI migration would write a
+        // config from decade-old values over the real one.
+        ConfigFile::Unreadable { path, error } => (
+            Config::default(),
+            Some(UnreadableConfig { path, error }),
+            false,
+        ),
+        ConfigFile::Missing => (Config::default(), None, true),
     }
-    // Fall back to INI migration only when there is no config at all.
-    if let Ok(cwd) = std::env::current_dir() {
-        if let Some(cfg) = import_from_ini(&cwd) {
-            let _ = save(&cfg);
-            return cfg;
-        }
-    }
-    Config::default()
 }
 
 fn load_config_file(path: &std::path::Path) -> ConfigFile {
@@ -412,7 +462,10 @@ fn load_config_file(path: &std::path::Path) -> ConfigFile {
                 "logfilter: cannot read config at {} ({e}); using defaults for this run",
                 path.display()
             );
-            return ConfigFile::Unreadable;
+            return ConfigFile::Unreadable {
+                path: path.to_path_buf(),
+                error: e.to_string(),
+            };
         }
     };
     match parse_config(&text) {
@@ -666,6 +719,44 @@ pub fn save(cfg: &Config) -> Result<()> {
         return Ok(());
     };
     write_config(&path, cfg)
+}
+
+/// Replace an unreadable config only after preserving its exact bytes in a
+/// sibling backup. The backup is fully written and synced before the atomic
+/// config replacement begins, so a failed read/backup leaves the original in
+/// place and a failed replacement still leaves the backup available.
+pub fn replace_unreadable_at(path: &std::path::Path, cfg: &Config) -> Result<PathBuf> {
+    use std::io::Write as _;
+
+    let original = std::fs::read(path).with_context(|| {
+        format!(
+            "cannot read unreadable config at {} for backup",
+            path.display()
+        )
+    })?;
+    let backup = backup_path(path);
+    let backup_result: std::io::Result<()> = (|| {
+        let mut output = crate::atomic_output::AtomicOutput::create(&backup)?;
+        output.write_all(&original)?;
+        output.commit()?;
+        Ok(())
+    })();
+    if let Err(error) = backup_result {
+        let _ = std::fs::remove_file(&backup);
+        return Err(error).with_context(|| {
+            format!(
+                "cannot back up unreadable config at {}; original left untouched",
+                path.display()
+            )
+        });
+    }
+    write_config(path, cfg).with_context(|| {
+        format!(
+            "backup saved to {}, but config replacement failed",
+            backup.display()
+        )
+    })?;
+    Ok(backup)
 }
 
 /// Write the config atomically: a crash/power-loss mid-write would otherwise
@@ -1179,7 +1270,57 @@ mod tests {
         // A directory where the file belongs cannot be read; that must not look
         // like a fresh install (which would trigger the legacy INI migration).
         std::fs::create_dir_all(&path).unwrap();
-        assert!(matches!(load_config_file(&path), ConfigFile::Unreadable));
+        assert!(matches!(
+            load_config_file(&path),
+            ConfigFile::Unreadable { .. }
+        ));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn unreadable_config_is_not_overwritten_without_a_backup() {
+        let path = temp_config("unreadable_overwrite");
+        let original = b"view = { theme = \"dark\" }\n\xff\xfe";
+        std::fs::write(&path, original).unwrap();
+
+        let (cfg, unreadable, missing) = load_raw_at(&path);
+        assert!(!missing);
+        assert_eq!(cfg.view.theme, "light", "unreadable config uses defaults");
+        let unreadable = unreadable.expect("invalid UTF-8 must be reported as unreadable");
+        assert_eq!(unreadable.path, path);
+        assert!(unreadable.error.to_lowercase().contains("utf-8"));
+
+        // The app keeps saves blocked until this explicit replacement succeeds.
+        // The original bytes must be preserved exactly before the new config is
+        // published, even though they are not valid UTF-8 or TOML.
+        let mut replacement = cfg;
+        replacement.view.theme = "dark".into();
+        let backup = replace_unreadable_at(&path, &replacement).unwrap();
+        assert_eq!(std::fs::read(&backup).unwrap(), original);
+        assert_eq!(backups(&path), vec![backup]);
+
+        let (reloaded, unreadable, missing) = load_raw_at(&path);
+        assert!(!missing);
+        assert!(unreadable.is_none());
+        assert_eq!(reloaded.view.theme, "dark");
+
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn replacing_an_unreadable_config_that_disappeared_fails_without_writing() {
+        let path = temp_config("unreadable_disappeared");
+        std::fs::write(&path, b"\xff").unwrap();
+        assert!(load_raw_at(&path).1.is_some());
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(replace_unreadable_at(&path, &Config::default()).is_err());
+        assert!(
+            !path.exists(),
+            "a failed backup must not create a replacement"
+        );
+        assert!(backups(&path).is_empty());
+
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
