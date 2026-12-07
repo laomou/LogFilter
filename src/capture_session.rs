@@ -181,7 +181,10 @@ impl CaptureSession {
     }
     pub fn toggle_pause(&mut self) -> Option<bool> {
         if let Some(recorded) = &self.state.recording {
-            if recorded.finished.load(Ordering::Acquire) {
+            // Once disk recording has finished, pause only controls the remaining
+            // preview. Allow a paused preview to resume, but do not re-pause it.
+            if recorded.finished.load(Ordering::Acquire) && !recorded.paused.load(Ordering::Acquire)
+            {
                 return None;
             }
             let paused = !recorded.paused.load(Ordering::Relaxed);
@@ -716,6 +719,37 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"first\nthird\n");
         assert_eq!(f.view.read_recover().entries[0].raw(), "third");
         assert_eq!(f.capture.toggle_pause(), None);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn paused_recording_can_resume_preview_after_it_finishes() {
+        let mut f = Fixture::new();
+        let gate = f.root.join("release");
+        let ready = f.root.join("ready");
+        let quote = |p: &Path| shlex::try_quote(p.to_str().unwrap()).unwrap().into_owned();
+        let script = format!(
+            "printf 'first\nsecond\n'; touch {}; while [ ! -e {} ]; do sleep 0.01; done",
+            quote(&ready),
+            quote(&gate)
+        );
+        let command = format!("-c {}", shlex::try_quote(&script).unwrap());
+        assert!(f.start(&command).is_ok());
+        let recorded = f.capture.test_state().recording.as_ref().unwrap().clone();
+        let expected = b"first\nsecond\n";
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !ready.exists() || recorded.written.load(Ordering::Acquire) < expected.len() as u64 {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(f.capture.toggle_pause(), Some(true));
+        std::fs::write(&gate, b"").unwrap();
+        f.wait(|f| f.capture.close_state().finished && !f.capture.status().running);
+        assert!(f.view.read_recover().entries.is_empty());
+        assert_eq!(f.capture.toggle_pause(), Some(false));
+        f.wait(|f| f.view.read_recover().entries.len() == 2);
+        let entries = &f.view.read_recover().entries;
+        assert_eq!(entries[0].raw(), "first");
+        assert_eq!(entries[1].raw(), "second");
     }
     #[test]
     fn finalization_error_is_reported_once_and_stays_visible_after_retirement() {
