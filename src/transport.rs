@@ -451,6 +451,9 @@ pub struct Session {
     stderr_handle: Option<thread::JoinHandle<()>>,
     /// Stop forwarding lines while asynchronous cleanup waits for pipe closure.
     stop_requested: Arc<AtomicBool>,
+    /// Recording state for a graceful stop. Line-oriented test sessions use an
+    /// immediate stop flag instead and leave this empty.
+    recording: Option<Arc<recording::Recording>>,
     /// Captured stderr from the adb child. Populated by a reader thread; read by
     /// the UI when the session ends to surface the reason (device offline,
     /// unknown command, etc.) instead of a silent empty stream.
@@ -472,11 +475,34 @@ pub struct Session {
 /// whose descendant never closes it.
 const STDERR_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// After Stop kills the direct child, keep draining stdout briefly so bytes
+/// already in the pipe reach the recording. A descendant may hold the write end
+/// open forever, so the reader enforces this deadline itself while polling.
+const STOP_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Graceful recording stops drain until EOF or the deadline; the test-only
+/// line sink keeps its historical immediate-cancellation behavior.
+enum StdoutStop {
+    #[cfg(test)]
+    Immediate(Arc<AtomicBool>),
+    Drain(Arc<recording::DrainControl>),
+}
+
+impl StdoutStop {
+    fn cancelled(&self) -> bool {
+        match self {
+            #[cfg(test)]
+            Self::Immediate(stop) => stop.load(Ordering::Acquire),
+            Self::Drain(drain) => drain.cancel_if_expired(),
+        }
+    }
+}
+
 /// Poll pipe readiness instead of blocking indefinitely on a silent descendant.
 /// This reader is the pipe's sole consumer, so reading only ready bytes is safe.
 struct CancellableStdout {
     pipe: std::process::ChildStdout,
-    stop: Arc<AtomicBool>,
+    stop: StdoutStop,
 }
 
 impl Read for CancellableStdout {
@@ -485,7 +511,7 @@ impl Read for CancellableStdout {
             return Ok(0);
         }
         loop {
-            if self.stop.load(Ordering::Acquire) {
+            if self.stop.cancelled() {
                 return Ok(0);
             }
             #[cfg(unix)]
@@ -506,7 +532,7 @@ impl Read for CancellableStdout {
                     return Err(error);
                 }
                 if ready > 0 {
-                    if self.stop.load(Ordering::Acquire) {
+                    if self.stop.cancelled() {
                         return Ok(0);
                     }
                     return self.pipe.read(buf);
@@ -537,7 +563,7 @@ impl Read for CancellableStdout {
                     return Err(error);
                 }
                 if available > 0 {
-                    if self.stop.load(Ordering::Acquire) {
+                    if self.stop.cancelled() {
                         return Ok(0);
                     }
                     let count = buf.len().min(available as usize);
@@ -723,14 +749,24 @@ impl Session {
         let paused_thr = paused.clone();
         let read_error = Arc::new(Mutex::new(None));
         let read_error_thr = read_error.clone();
-        let stop_requested = match &output {
-            Output::Recording(writer) => writer.state.stop.clone(),
+        let (stop_requested, stdout_stop, recording_state) = match &output {
+            Output::Recording(writer) => {
+                let state = writer.state.clone();
+                (
+                    state.stop.clone(),
+                    StdoutStop::Drain(state.drain.clone()),
+                    Some(state),
+                )
+            }
             #[cfg(test)]
-            Output::Lines(_) => Arc::new(AtomicBool::new(false)),
+            Output::Lines(_) => {
+                let stop = Arc::new(AtomicBool::new(false));
+                (stop.clone(), StdoutStop::Immediate(stop), None)
+            }
         };
         let stdout = CancellableStdout {
             pipe: stdout,
-            stop: stop_requested.clone(),
+            stop: stdout_stop,
         };
         #[cfg(test)]
         let reader_stop_requested = stop_requested.clone();
@@ -840,6 +876,7 @@ impl Session {
             reader_handle: Some(handle),
             stderr_handle,
             stop_requested,
+            recording: recording_state,
             stderr: stderr_buf,
             read_error,
             exited_at: None,
@@ -887,7 +924,11 @@ impl Session {
         let Some(mut child) = self.child.take() else {
             return;
         };
-        self.stop_requested.store(true, Ordering::Release);
+        if let Some(recording) = &self.recording {
+            recording.request_stop(STOP_DRAIN_GRACE);
+        } else {
+            self.stop_requested.store(true, Ordering::Release);
+        }
         let _ = child.kill();
         let reader = self.reader_handle.take();
         let stderr = self.stderr_handle.take();
@@ -967,7 +1008,10 @@ impl Session {
     pub fn try_reap(&mut self) -> std::io::Result<bool> {
         if self.stop_requested.load(Ordering::Acquire) {
             self.stop();
-            return Ok(true);
+            return Ok(self
+                .recording
+                .as_ref()
+                .is_none_or(|recording| recording.finished.load(Ordering::Acquire)));
         }
         let Some(child) = &mut self.child else {
             return Ok(true);
@@ -1099,6 +1143,74 @@ mod tests {
         wait_until(|| session.try_reap().unwrap());
     }
 
+    #[test]
+    fn graceful_stop_drains_stdout_backlog() {
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("printf backlog")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        let drain = recording::DrainControl::new();
+        drain.request(std::time::Duration::from_secs(1));
+        let mut reader = CancellableStdout {
+            pipe: child.stdout.take().unwrap(),
+            stop: StdoutStop::Drain(drain),
+        };
+
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+
+        assert_eq!(bytes, b"backlog");
+    }
+
+    #[test]
+    fn hard_cancel_discards_stdout_backlog() {
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("printf backlog")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        let drain = recording::DrainControl::new();
+        drain.cancel();
+        let mut reader = CancellableStdout {
+            pipe: child.stdout.take().unwrap(),
+            stop: StdoutStop::Drain(drain),
+        };
+
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+
+        assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn graceful_stop_times_out_on_a_silent_pipe() {
+        let mut child = Command::new("/bin/sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let drain = recording::DrainControl::new();
+        drain.request(std::time::Duration::ZERO);
+        let mut reader = CancellableStdout {
+            pipe: child.stdout.take().unwrap(),
+            stop: StdoutStop::Drain(drain.clone()),
+        };
+
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+
+        assert!(bytes.is_empty());
+        assert!(drain.timed_out.load(Ordering::Acquire));
+    }
+
     fn gate_path(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "lf_{tag}_{}_{}",
@@ -1155,7 +1267,7 @@ mod tests {
             wait_until(|| state.written.load(Ordering::Acquire) >= 7);
             state.paused.store(paused, Ordering::Release);
             session.stop();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while !state.finished.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
                 thread::sleep(std::time::Duration::from_millis(5));
             }
@@ -1169,6 +1281,10 @@ mod tests {
                 "Stop must not depend on a descendant closing stdout"
             );
             assert!(state.error.lock_recover().is_none());
+            assert!(
+                state.drain.timed_out.load(Ordering::Acquire),
+                "a descendant-held pipe must end through the drain deadline"
+            );
             assert_eq!(std::fs::read(&state.path).unwrap(), b"prefix\n");
             std::fs::remove_file(&state.path).unwrap();
             std::fs::remove_dir(&dir).unwrap();

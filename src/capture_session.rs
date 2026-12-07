@@ -52,6 +52,7 @@ pub enum Event {
     PreviewFailed(String),
     ReadFailed(String),
     Notice(String),
+    RecordingDrainTimedOut(String),
     Ended(String),
 }
 pub struct Update {
@@ -262,6 +263,9 @@ impl CaptureSession {
             needs_poll: false,
             events: Vec::new(),
         };
+        // Append truncation warnings after session diagnostics so a following
+        // Ended/ReadFailed status cannot hide the fact that the prefix is partial.
+        let mut drain_warnings = Vec::new();
         if let Some(rx) = state.preview_rx.as_ref().filter(|_| {
             !state
                 .recording
@@ -291,9 +295,15 @@ impl CaptureSession {
             if let Some(error) = recorded.preview_error.lock_recover().take() {
                 update.events.push(Event::PreviewFailed(error));
             }
+            if recorded.take_drain_warning() {
+                drain_warnings.push(recorded.path.display().to_string());
+            }
             update.needs_poll |= !recorded.finished.load(Ordering::Acquire);
         }
         state.previous_recordings.retain(|recorded| {
+            if recorded.take_drain_warning() {
+                drain_warnings.push(recorded.path.display().to_string());
+            }
             if !recorded.finished.load(Ordering::Acquire) {
                 update.needs_poll = true;
                 return true;
@@ -338,6 +348,11 @@ impl CaptureSession {
                 update.events.push(Event::Notice(notice));
             }
         }
+        update.events.extend(
+            drain_warnings
+                .into_iter()
+                .map(Event::RecordingDrainTimedOut),
+        );
         update
     }
     pub fn status(&self) -> Status<'_> {
@@ -728,6 +743,29 @@ mod tests {
         assert!(f.capture.close_state().error.is_some());
         assert!(f.capture.destination_is_protected(&path));
     }
+    #[test]
+    fn drain_timeout_warning_is_reported_once_across_retirement() {
+        let mut f = Fixture::new();
+        let writer =
+            recording::Writer::create_with_budget(&f.root, recording::DiskBudget::new(0)).unwrap();
+        let recorded = writer.state.clone();
+        f.capture.state.recording = Some(recorded.clone());
+        recorded.drain.request(std::time::Duration::ZERO);
+        assert!(recorded.drain.cancel_if_expired());
+        writer.record(std::io::empty());
+
+        let update = f.poll();
+        assert!(update.events.iter().any(|event| matches!(
+            event,
+            Event::RecordingDrainTimedOut(path) if path == &recorded.path.display().to_string()
+        )));
+        assert!(f.poll().events.is_empty());
+
+        f.capture.retire(&f.view);
+        assert!(f.poll().events.is_empty());
+        assert!(f.capture.state.previous_recordings.is_empty());
+    }
+
     #[test]
     fn export_snapshot_keeps_byte_limit_and_protects_retired_aliases() {
         use std::io::Write;

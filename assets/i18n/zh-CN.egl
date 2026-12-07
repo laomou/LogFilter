@@ -78,6 +78,7 @@ cached_rows = 缓存行数
 preview_evicted = {n} 条较早日志已移出预览，仍保存在磁盘
 preview_omitted = {n} 条超长日志未显示在预览中，原始内容仍完整保留在文件中
 status_recording_failed = 录制已停止：{e}
+status_recording_drain_timed_out = 录制数据读取超时，已保存内容可能不完整：{path}
 status_preview_failed = 预览已停止（不影响原始录制）：{e}
 status_preview_paused = 已暂停，暂停期间收到的日志不会保存
 status_preview_resumed = 已恢复
