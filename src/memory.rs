@@ -75,19 +75,136 @@ fn parse_meminfo_kib(meminfo: &str, field: &str) -> Option<u64> {
 /// cgroup v2 exposes the limit and usage as separate files; v1 keeps them under
 /// `memory/`. Both spell "unlimited" differently (v2: `max`, v1: a huge
 /// page-aligned number), so [`parse_cgroup_value`] normalises that to `None`.
+///
+/// The mount root is not necessarily the process's cgroup: a container can be
+/// placed in a child cgroup below it. Walk from the membership path reported by
+/// `/proc/self/cgroup` up to the mount root and use the tightest finite limit.
 #[cfg(target_os = "linux")]
 fn cgroup_available() -> Option<u64> {
-    let (limit, usage) = if std::path::Path::new("/sys/fs/cgroup/memory.max").exists() {
-        ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory.current")
+    let membership = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    cgroup_available_from(&membership, &mountinfo, |path| {
+        std::fs::read_to_string(path).ok()
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_available_from(
+    proc_cgroup: &str,
+    mountinfo: &str,
+    mut read: impl FnMut(&std::path::Path) -> Option<String>,
+) -> Option<u64> {
+    use std::path::{Component, Path, PathBuf};
+
+    let mut available: Option<u64> = None;
+    for line in mountinfo.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let Some(separator) = fields.iter().position(|field| *field == "-") else {
+            continue;
+        };
+        if separator < 6 {
+            continue;
+        }
+        let root = decode_mount_field(fields[3]);
+        let mount_point = PathBuf::from(decode_mount_field(fields[4]));
+        let fs_type = fields.get(separator + 1).copied().unwrap_or_default();
+        let super_options = fields
+            .get(separator + 3)
+            .map(|field| decode_mount_field(field))
+            .unwrap_or_default();
+
+        let (membership, limit_name, usage_name) = if fs_type == "cgroup2" {
+            let Some(path) = cgroup_membership(proc_cgroup, true) else {
+                continue;
+            };
+            (path, "memory.max", "memory.current")
+        } else if fs_type == "cgroup" && super_options.split(',').any(|option| option == "memory") {
+            let Some(path) = cgroup_membership(proc_cgroup, false) else {
+                continue;
+            };
+            (path, "memory.limit_in_bytes", "memory.usage_in_bytes")
+        } else {
+            continue;
+        };
+        let Some(relative) = path_relative_to_root(membership, &root) else {
+            continue;
+        };
+        let relative = Path::new(relative);
+        if relative
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        {
+            continue;
+        }
+
+        let mut current = mount_point.join(relative);
+        while current.starts_with(&mount_point) {
+            if let Some(limit_text) = read(&current.join(limit_name)) {
+                if let Some(limit) = parse_cgroup_value(&limit_text) {
+                    let usage = read(&current.join(usage_name))
+                        .and_then(|text| parse_cgroup_value(&text))
+                        .unwrap_or(0);
+                    let headroom = limit.saturating_sub(usage);
+                    available = Some(available.map_or(headroom, |best| best.min(headroom)));
+                }
+            }
+            if current == mount_point || !current.pop() {
+                break;
+            }
+        }
+    }
+    available
+}
+
+#[cfg(target_os = "linux")]
+fn cgroup_membership(proc_cgroup: &str, v2: bool) -> Option<&str> {
+    proc_cgroup.lines().find_map(|line| {
+        let mut fields = line.splitn(3, ':');
+        let hierarchy = fields.next()?;
+        let controllers = fields.next()?;
+        let path = fields.next()?;
+        let matches = if v2 {
+            hierarchy == "0" && controllers.is_empty()
+        } else {
+            hierarchy != "0" && controllers.split(',').any(|name| name == "memory")
+        };
+        matches.then_some(path)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn path_relative_to_root<'a>(membership: &'a str, root: &str) -> Option<&'a str> {
+    let root = root.trim_end_matches('/');
+    if root.is_empty() {
+        return Some(membership.trim_start_matches('/'));
+    }
+    let rest = membership.strip_prefix(root)?;
+    if rest.is_empty() {
+        Some("")
     } else {
-        (
-            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-            "/sys/fs/cgroup/memory/memory.usage_in_bytes",
-        )
-    };
-    let limit = parse_cgroup_value(&std::fs::read_to_string(limit).ok()?)?;
-    let usage = parse_cgroup_value(&std::fs::read_to_string(usage).ok()?).unwrap_or(0);
-    Some(limit.saturating_sub(usage))
+        rest.strip_prefix('/')
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn decode_mount_field(field: &str) -> String {
+    let mut decoded = String::with_capacity(field.len());
+    let mut chars = field.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            decoded.push(ch);
+            continue;
+        }
+        let escape: String = chars.by_ref().take(3).collect();
+        match u8::from_str_radix(&escape, 8) {
+            Ok(byte) => decoded.push(byte as char),
+            Err(_) => {
+                decoded.push('\\');
+                decoded.push_str(&escape);
+            }
+        }
+    }
+    decoded
 }
 
 /// A cgroup memory value in bytes; `None` means "no limit".
@@ -237,6 +354,140 @@ mod tests {
         // With even less headroom the floor still guarantees a usable window; at
         // 64 MiB it stays small relative to any real machine or container.
         assert_eq!(budget_from(Some(100 * 1024 * 1024)), MIN_BUDGET);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_headroom_uses_the_process_cgroup_not_just_the_mount_root() {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+
+        let mut files = HashMap::new();
+        files.insert(
+            PathBuf::from("/sys/fs/cgroup/memory.max"),
+            (4 * GIB).to_string(),
+        );
+        files.insert(
+            PathBuf::from("/sys/fs/cgroup/memory.current"),
+            GIB.to_string(),
+        );
+        files.insert(
+            PathBuf::from("/sys/fs/cgroup/system.slice/demo.scope/memory.max"),
+            GIB.to_string(),
+        );
+        files.insert(
+            PathBuf::from("/sys/fs/cgroup/system.slice/demo.scope/memory.current"),
+            (256 * 1024 * 1024).to_string(),
+        );
+        let mountinfo = "37 28 0:31 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n";
+        let membership = "0::/system.slice/demo.scope\n";
+
+        let available =
+            cgroup_available_from(membership, mountinfo, |path| files.get(path).cloned());
+
+        assert_eq!(available, Some(768 * 1024 * 1024));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_headroom_uses_the_tightest_ancestor_limit() {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+
+        let mut files = HashMap::new();
+        files.insert(
+            PathBuf::from("/sys/fs/cgroup/memory.max"),
+            (8 * GIB).to_string(),
+        );
+        files.insert(
+            PathBuf::from("/sys/fs/cgroup/memory.current"),
+            GIB.to_string(),
+        );
+        files.insert(
+            PathBuf::from("/sys/fs/cgroup/system.slice/memory.max"),
+            (2 * GIB).to_string(),
+        );
+        files.insert(
+            PathBuf::from("/sys/fs/cgroup/system.slice/memory.current"),
+            (1536 * 1024 * 1024).to_string(),
+        );
+        files.insert(
+            PathBuf::from("/sys/fs/cgroup/system.slice/demo.scope/memory.max"),
+            (4 * GIB).to_string(),
+        );
+        files.insert(
+            PathBuf::from("/sys/fs/cgroup/system.slice/demo.scope/memory.current"),
+            (256 * 1024 * 1024).to_string(),
+        );
+        let mountinfo = "37 28 0:31 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n";
+        let membership = "0::/system.slice/demo.scope\n";
+
+        let available =
+            cgroup_available_from(membership, mountinfo, |path| files.get(path).cloned());
+
+        assert_eq!(available, Some(512 * 1024 * 1024));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_headroom_maps_the_process_path_relative_to_the_mount_root() {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+
+        let mut files = HashMap::new();
+        files.insert(
+            PathBuf::from("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+            (2 * GIB).to_string(),
+        );
+        files.insert(
+            PathBuf::from("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+            GIB.to_string(),
+        );
+        files.insert(
+            PathBuf::from("/sys/fs/cgroup/memory/worker/memory.limit_in_bytes"),
+            GIB.to_string(),
+        );
+        files.insert(
+            PathBuf::from("/sys/fs/cgroup/memory/worker/memory.usage_in_bytes"),
+            (900 * 1024 * 1024).to_string(),
+        );
+        let mountinfo =
+            "31 22 0:27 /docker/abc /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n";
+        let membership = "5:memory:/docker/abc/worker\n";
+
+        let available =
+            cgroup_available_from(membership, mountinfo, |path| files.get(path).cloned());
+
+        assert_eq!(available, Some(124 * 1024 * 1024));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unlimited_ancestors_do_not_hide_a_finite_process_limit() {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+
+        let mut files = HashMap::new();
+        files.insert(PathBuf::from("/sys/fs/cgroup/memory.max"), "max".into());
+        files.insert(
+            PathBuf::from("/sys/fs/cgroup/system.slice/memory.max"),
+            "max".into(),
+        );
+        files.insert(
+            PathBuf::from("/sys/fs/cgroup/system.slice/demo.scope/memory.max"),
+            GIB.to_string(),
+        );
+        files.insert(
+            PathBuf::from("/sys/fs/cgroup/system.slice/demo.scope/memory.current"),
+            (256 * 1024 * 1024).to_string(),
+        );
+        let mountinfo = "37 28 0:31 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n";
+        let membership = "0::/system.slice/demo.scope\n";
+
+        let available =
+            cgroup_available_from(membership, mountinfo, |path| files.get(path).cloned());
+
+        assert_eq!(available, Some(768 * 1024 * 1024));
     }
 
     #[cfg(target_os = "linux")]
