@@ -1038,15 +1038,55 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "helper process for stop_reports_protocol_failure_during_recording_drain"]
+    fn helper_escaped_protocol_failure() {
+        use std::io::Write;
+        use std::os::fd::FromRawFd;
+        use std::time::{Duration, Instant};
+
+        let ready = std::env::var_os("LOGFILTER_ESCAPED_HELPER_READY").unwrap();
+        let gate = std::env::var_os("LOGFILTER_ESCAPED_HELPER_GATE").unwrap();
+        // The fixture redirects the test harness output to /dev/null and duplicates
+        // the connector's stdout to fd 3. Detach from the owned process group so
+        // Stop can kill the connector tree while this separately managed helper
+        // still exercises late diagnostics arriving through an inherited pipe.
+        if unsafe { libc::setsid() } == -1 {
+            panic!("setsid failed: {}", std::io::Error::last_os_error());
+        }
+        std::fs::write(ready, b"").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !Path::new(&gate).exists() {
+            assert!(Instant::now() < deadline, "helper gate was not released");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut pipe = unsafe { std::fs::File::from_raw_fd(3) };
+        pipe.write_all(b"[Fail]late\n").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn stop_reports_protocol_failure_during_recording_drain() {
+        struct HelperEnv;
+        impl Drop for HelperEnv {
+            fn drop(&mut self) {
+                std::env::remove_var("LOGFILTER_ESCAPED_HELPER_READY");
+                std::env::remove_var("LOGFILTER_ESCAPED_HELPER_GATE");
+            }
+        }
+
         let mut f = Fixture::new();
         let gate = f.root.join("release_failure");
+        let ready = f.root.join("helper_ready");
+        let executable = std::env::current_exe().unwrap();
         let quote = |p: &Path| shlex::try_quote(p.to_str().unwrap()).unwrap().into_owned();
         let script = format!(
-            "(while [ ! -e {} ]; do sleep 0.01; done; printf '[Fail]late\\n') & printf 'good\\n'; wait",
-            quote(&gate)
+            "exec 3>&1; {} --exact capture_session::tests::helper_escaped_protocol_failure --ignored --quiet --format terse >/dev/null 2>/dev/null & printf 'good\\n'; wait",
+            quote(&executable)
         );
         let command = format!("-c {}", shlex::try_quote(&script).unwrap());
+        std::env::set_var("LOGFILTER_ESCAPED_HELPER_READY", &ready);
+        std::env::set_var("LOGFILTER_ESCAPED_HELPER_GATE", &gate);
+        let _helper_env = HelperEnv;
         assert!(f
             .start_with_transport(
                 &command,
@@ -1059,6 +1099,7 @@ mod tests {
             .is_ok());
         let path = f.capture.status().path.unwrap().to_path_buf();
         f.wait(|_| std::fs::read(&path).is_ok_and(|bytes| bytes == b"good\n"));
+        f.wait(|_| ready.exists());
         assert!(f.capture.stop());
         std::fs::write(&gate, b"").unwrap();
 
