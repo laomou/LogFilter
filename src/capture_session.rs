@@ -442,7 +442,8 @@ impl CaptureSession {
     pub fn close_state(&self) -> CloseState {
         let state = &self.state;
         CloseState {
-            finished: state.finalizing_sessions.is_empty()
+            finished: state.session.is_none()
+                && state.finalizing_sessions.is_empty()
                 && state
                     .recording
                     .iter()
