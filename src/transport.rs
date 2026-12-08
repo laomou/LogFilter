@@ -431,7 +431,6 @@ fn read_device_pipe_available<R: Read + std::os::windows::io::AsRawHandle>(
     pipe: &mut R,
     buf: &mut [u8],
 ) -> std::io::Result<Option<usize>> {
-    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
     use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
@@ -704,35 +703,246 @@ pub fn device_serial(entry: &str) -> &str {
     entry.split(" (").next().unwrap_or(entry)
 }
 
+#[cfg(unix)]
+fn configure_capture_process(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    // Put the connector and every process it starts in one owned group. adb/hdc
+    // daemons started earlier are in another group, so they are not touched when
+    // this session stops.
+    command.process_group(0);
+}
+
+#[cfg(unix)]
+fn terminate_owned_child(child: &mut Child) {
+    // The child still owns the pid here, which avoids retaining a reusable pgid
+    // after wait(). Kill the group even when the direct child already exited:
+    // descendants may otherwise keep both pipes open forever.
+    let pid = child.id() as libc::pid_t;
+    if pid > 0 {
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+}
+
+#[cfg(not(unix))]
+fn terminate_owned_child(child: &mut Child) {
+    let _ = child.kill();
+}
+
+#[cfg(unix)]
+fn child_exited_without_reaping(child: &Child) -> std::io::Result<bool> {
+    let pid = child.id() as libc::id_t;
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        // WNOWAIT keeps the pid reserved until the process group is terminated,
+        // so a fast pid reuse cannot turn the group kill into an unrelated kill.
+        let result = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                pid,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if result == 0 {
+            return Ok(unsafe { info.si_pid() } != 0);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(error);
+    }
+}
+
+/// A kill-on-close Windows Job Object owns the connector and all descendants.
+/// The handle is intentionally `Send`: sessions move between the UI and worker
+/// threads, while the kernel remains responsible for the actual lifetime.
+#[cfg(windows)]
+struct CaptureJob {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+#[cfg(windows)]
+unsafe impl Send for CaptureJob {}
+
+#[cfg(windows)]
+impl CaptureJob {
+    fn new() -> std::io::Result<Self> {
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let job = Self { handle };
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let saved = unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if saved == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+
+    fn attach(&self, child: &Child) -> std::io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+        };
+
+        if unsafe {
+            windows_sys::Win32::System::JobObjects::AssignProcessToJobObject(
+                self.handle,
+                child.as_raw_handle(),
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        // std created the direct child suspended, so assignment completes before
+        // any code runs and can escape the job. Resume its original thread from
+        // the snapshot; if that fails, ChildGuard/CaptureJob cleanup kills it.
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut resumed = false;
+        if unsafe { Thread32First(snapshot, &mut entry) } != 0 {
+            loop {
+                if entry.th32OwnerProcessID == child.id() {
+                    let thread =
+                        unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+                    if thread.is_null() {
+                        break;
+                    }
+                    let result = unsafe { ResumeThread(thread) };
+                    unsafe { CloseHandle(thread) };
+                    if result == u32::MAX {
+                        let error = std::io::Error::last_os_error();
+                        unsafe { CloseHandle(snapshot) };
+                        return Err(error);
+                    }
+                    resumed = true;
+                    break;
+                }
+                if unsafe { Thread32Next(snapshot, &mut entry) } == 0 {
+                    break;
+                }
+            }
+        }
+        unsafe { CloseHandle(snapshot) };
+        if resumed {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "failed to resume suspended connector thread",
+            ))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for CaptureJob {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+
+        if !self.handle.is_null() {
+            unsafe {
+                TerminateJobObject(self.handle, 1);
+                CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
 /// Kills and reaps a freshly spawned child unless the session takes ownership.
 ///
 /// `Child::drop` neither kills nor waits, so a failure between `spawn()` and the
 /// point where the `Session` owns the child would leave a live adb/hdc process
 /// behind. Dropping this guard on the error path terminates it instead.
-struct ChildGuard(Option<Child>);
+struct ChildGuard {
+    child: Option<Child>,
+    #[cfg(windows)]
+    job: Option<CaptureJob>,
+}
 
 impl ChildGuard {
     fn new(child: Child) -> Self {
-        Self(Some(child))
+        Self {
+            child: Some(child),
+            #[cfg(windows)]
+            job: None,
+        }
+    }
+
+    #[cfg(windows)]
+    fn with_job(child: Child, job: CaptureJob) -> Self {
+        Self {
+            child: Some(child),
+            job: Some(job),
+        }
     }
 
     fn get(&mut self) -> &mut Child {
-        self.0
+        self.child
             .as_mut()
             .expect("child is present until the session takes it")
     }
 
     fn take(&mut self) -> Child {
-        self.0
+        self.child
             .take()
             .expect("child is present until the session takes it")
+    }
+
+    #[cfg(windows)]
+    fn take_job(&mut self) -> Option<CaptureJob> {
+        self.job.take()
+    }
+
+    #[cfg(windows)]
+    fn attach_job(&mut self) -> std::io::Result<()> {
+        match (&self.job, &mut self.child) {
+            (Some(job), Some(child)) => job.attach(child),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "capture job ownership is incomplete",
+            )),
+        }
     }
 }
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
+        // On Windows, closing the job also kills descendants that inherited the
+        // pipes. On Unix the process-group signal below does the same.
+        #[cfg(windows)]
+        drop(self.job.take());
+        if let Some(mut child) = self.child.take() {
+            terminate_owned_child(&mut child);
             let _ = child.wait();
         }
     }
@@ -740,6 +950,8 @@ impl Drop for ChildGuard {
 
 pub struct Session {
     child: Option<Child>,
+    #[cfg(windows)]
+    job: Option<CaptureJob>,
     /// Private to this session: clearing advances it without letting an old
     /// reader adopt the epoch of a replacement file or device session.
     epoch: Arc<AtomicU64>,
@@ -1077,16 +1289,41 @@ impl Session {
         // Capture stderr so device/command errors are visible instead of being
         // inherited into the parent's console (invisible in a GUI build).
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(unix)]
+        configure_capture_process(&mut command);
+        #[cfg(windows)]
+        let job = CaptureJob::new().map_err(|e| {
+            anyhow!(
+                "failed to prepare capture process tree for {}: {e}",
+                transport.bin
+            )
+        })?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(
+                CREATE_NO_WINDOW | windows_sys::Win32::System::Threading::CREATE_SUSPENDED,
+            );
+        }
         // `Child::drop` neither kills nor waits, so without this guard every
         // fallible step between `spawn()` and the session taking ownership
         // (pipe setup, worker-thread spawn) would leak a running adb/hdc — and a
         // stderr-thread failure would additionally leave the already-started
         // reader draining a recording that nothing can ever stop.
-        let mut child = ChildGuard::new(
-            command
-                .spawn()
-                .map_err(|e| anyhow!("failed to spawn {}: {e} (is it on PATH?)", transport.bin))?,
-        );
+        let spawned = command
+            .spawn()
+            .map_err(|e| anyhow!("failed to spawn {}: {e} (is it on PATH?)", transport.bin))?;
+        #[cfg(windows)]
+        let mut child = ChildGuard::with_job(spawned, job);
+        #[cfg(not(windows))]
+        let mut child = ChildGuard::new(spawned);
+        #[cfg(windows)]
+        child.attach_job().map_err(|e| {
+            anyhow!(
+                "failed to attach {} to its process tree: {e}",
+                transport.bin
+            )
+        })?;
         let stdout = child
             .get()
             .stdout
@@ -1221,8 +1458,13 @@ impl Session {
             None
         };
 
+        let owned_child = child.take();
+        #[cfg(windows)]
+        let owned_job = child.take_job();
         Ok(Self {
-            child: Some(child.take()),
+            child: Some(owned_child),
+            #[cfg(windows)]
+            job: owned_job,
             epoch,
             paused,
             reader_handle: Some(handle),
@@ -1280,6 +1522,11 @@ impl Session {
     }
 
     pub fn stop(&mut self) {
+        // Closing the Windows job terminates every process in the owned tree.
+        // Do this before the early return so a repeated Stop still cleans up a
+        // descendant left behind by an earlier cleanup attempt.
+        #[cfg(windows)]
+        drop(self.job.take());
         let Some(mut child) = self.child.take() else {
             return;
         };
@@ -1288,7 +1535,7 @@ impl Session {
         } else {
             self.stop_requested.store(true, Ordering::Release);
         }
-        let _ = child.kill();
+        terminate_owned_child(&mut child);
         let reader = self.reader_handle.take();
         let stderr = self.stderr_handle.take();
         // Neither process exit nor pipe closure is guaranteed to be immediate.
@@ -1372,17 +1619,28 @@ impl Session {
                 .as_ref()
                 .is_none_or(|recording| recording.finished.load(Ordering::Acquire)));
         }
-        let Some(child) = &mut self.child else {
+        if self.child.is_none() {
             return Ok(true);
-        };
-        let status = match child.try_wait()? {
-            Some(status) => status,
-            None => {
-                self.exited_at = None;
-                return Ok(false);
-            }
-        };
-        self.exit_error = child_exit_error(status);
+        }
+        #[cfg(unix)]
+        let exited =
+            child_exited_without_reaping(self.child.as_ref().expect("child checked above"))?;
+        #[cfg(not(unix))]
+        let status = self
+            .child
+            .as_mut()
+            .expect("child checked above")
+            .try_wait()?;
+        #[cfg(unix)]
+        if !exited {
+            self.exited_at = None;
+            return Ok(false);
+        }
+        #[cfg(not(unix))]
+        if status.is_none() {
+            self.exited_at = None;
+            return Ok(false);
+        }
         if !self.stdout_ended() {
             return Ok(false);
         }
@@ -1399,6 +1657,22 @@ impl Session {
                 return Ok(false);
             }
         }
+        // Terminate the Unix group while the direct child is still an unreaped
+        // zombie, so its pid cannot have been reused. Windows closes the
+        // kill-on-close job here. Only then may the pipe workers be joined.
+        #[cfg(unix)]
+        let status = {
+            let child = self.child.as_mut().expect("child checked above");
+            terminate_owned_child(child);
+            child
+                .try_wait()?
+                .expect("child exit was observed without reaping")
+        };
+        #[cfg(not(unix))]
+        let status = status.expect("child exit checked above");
+        self.exit_error = child_exit_error(status);
+        #[cfg(windows)]
+        drop(self.job.take());
         self.release_workers();
         self.child = None;
         self.exited_at = None;
@@ -1774,15 +2048,15 @@ mod tests {
             let dir = gate_path("silent_stdout");
             let writer = recording::Writer::create(&dir).unwrap();
             let state = writer.state.clone();
-            // sleep inherits stdout and survives the direct shell's death.
-            // Its pid is reported on stderr so cleanup always releases it.
+            // The descendant inherits stdout. Stop must terminate the owned
+            // process group so this pipe closes without waiting for the deadline.
             let script = "sleep 30 & printf '%s' $! >&2; printf 'prefix\\n'; wait";
             let cmd = format!("-c {}", shlex::try_quote(script).unwrap());
             let mut session =
                 Session::start_recording(Transport::Adb, Some("/bin/sh"), None, &cmd, writer)
                     .unwrap();
             wait_until(|| !session.stderr_text().is_empty());
-            let pid: i32 = session.stderr_text().parse().unwrap();
+            session.stderr_text().parse::<i32>().unwrap();
             wait_until(|| state.written.load(Ordering::Acquire) >= 7);
             state.paused.store(paused, Ordering::Release);
             session.stop();
@@ -1791,23 +2065,63 @@ mod tests {
                 thread::sleep(std::time::Duration::from_millis(5));
             }
             let finished = state.finished.load(Ordering::Acquire);
-            // SAFETY: pid is the sleep child created by this test, not a process group.
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
-            }
             assert!(
                 finished,
                 "Stop must not depend on a descendant closing stdout"
             );
             assert!(state.error.lock_recover().is_none());
             assert!(
-                state.drain.timed_out.load(Ordering::Acquire),
-                "a descendant-held pipe must end through the drain deadline"
+                !state.drain.timed_out.load(Ordering::Acquire),
+                "Stop must terminate the owned descendant instead of waiting for the drain deadline"
             );
             assert_eq!(std::fs::read(&state.path).unwrap(), b"prefix\n");
             std::fs::remove_file(&state.path).unwrap();
             std::fs::remove_dir(&dir).unwrap();
         }
+    }
+
+    #[test]
+    fn stop_terminates_owned_descendants_and_reaps_the_direct_child() {
+        // A process started outside the session is more like a separately managed
+        // adb/hdc daemon: stopping this capture must not signal it.
+        let unrelated = Command::new("sleep").arg("30").spawn().unwrap();
+        let unrelated_pid = unrelated.id() as i32;
+        let _unrelated = ChildGuard::new(unrelated);
+
+        let dir = gate_path("owned_process_tree");
+        let writer = recording::Writer::create(&dir).unwrap();
+        let state = writer.state.clone();
+        let script = "sleep 30 & printf '%s' $! >&2; wait";
+        let cmd = format!("-c {}", shlex::try_quote(script).unwrap());
+        let mut session =
+            Session::start_recording(Transport::Adb, Some("/bin/sh"), None, &cmd, writer).unwrap();
+        let direct_pid = session.child.as_ref().unwrap().id() as i32;
+        wait_until(|| !session.stderr_text().is_empty());
+        let descendant_pid: i32 = session.stderr_text().parse().unwrap();
+
+        session.stop();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while (device_helper_is_running(direct_pid) || device_helper_is_running(descendant_pid))
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let direct_running = device_helper_is_running(direct_pid);
+        let descendant_running = device_helper_is_running(descendant_pid);
+        // Keep a regressed test from leaking its helper process.
+        kill_device_helper(descendant_pid);
+
+        assert!(!direct_running, "Stop must reap the direct connector child");
+        assert!(
+            !descendant_running,
+            "Stop must terminate descendants owned by the connector"
+        );
+        assert!(
+            device_helper_is_running(unrelated_pid),
+            "Stop must not terminate separately managed processes"
+        );
+        std::fs::remove_file(&state.path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]
@@ -2411,13 +2725,7 @@ mod tests {
         let mut session =
             Session::start(Transport::Adb, Some("/bin/sh"), None, &cmd, tx, 1).unwrap();
         wait_until(|| session.stdout_ended());
-        assert!(session
-            .child
-            .as_mut()
-            .unwrap()
-            .try_wait()
-            .unwrap()
-            .is_none());
+        assert!(!child_exited_without_reaping(session.child.as_ref().unwrap()).unwrap());
 
         let (done_tx, done_rx) = crossbeam_channel::bounded(1);
         let worker = thread::spawn(move || {
@@ -2449,19 +2757,13 @@ mod tests {
             let mut session =
                 Session::start(Transport::Adb, Some("/bin/sh"), None, &cmd, tx, 1).unwrap();
             wait_until(|| session.stdout_ended());
-            wait_until(|| {
-                session
-                    .child
-                    .as_mut()
-                    .unwrap()
-                    .try_wait()
-                    .unwrap()
-                    .is_some()
-            });
+            wait_until(|| child_exited_without_reaping(session.child.as_ref().unwrap()).unwrap());
             let stderr = session.stderr.clone();
             let (done_tx, done_rx) = crossbeam_channel::bounded(1);
             let worker = thread::spawn(move || {
-                // The direct child has exited, but joining stderr would block.
+                // The direct child has exited, but its descendant still owns
+                // stderr. Stop/Drop must terminate that owned descendant and
+                // finish pipe cleanup without blocking the caller.
                 assert!(!session.try_reap().unwrap());
                 if !drop_session {
                     session.stop();
@@ -2474,7 +2776,10 @@ mod tests {
             std::fs::write(&gate, b"").unwrap();
             result.expect("pipe cleanup blocked the caller");
             worker.join().unwrap();
-            wait_until(|| stderr.lock().unwrap().as_str() == "descendant error");
+            assert!(
+                !stderr.lock().unwrap().contains("descendant error"),
+                "an owned descendant must not survive long enough to write late stderr"
+            );
             std::fs::remove_file(gate).unwrap();
         }
     }
@@ -2499,15 +2804,7 @@ mod tests {
         let mut session =
             Session::start(Transport::Adb, Some("/bin/sh"), None, &cmd, tx, 1).unwrap();
         wait_until(|| session.stdout_ended());
-        wait_until(|| {
-            session
-                .child
-                .as_mut()
-                .unwrap()
-                .try_wait()
-                .unwrap()
-                .is_some()
-        });
+        wait_until(|| child_exited_without_reaping(session.child.as_ref().unwrap()).unwrap());
 
         // Published while the pipe is still held open by the descendant.
         wait_until(|| session.stderr_text() == "early error");
@@ -2745,5 +3042,193 @@ mod tests {
             lines.is_empty(),
             "paused capture must not record the pause window, got {lines:?}"
         );
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    const HELPER_PID_ENV: &str = "LOGFILTER_WINDOWS_TREE_HELPER_PID";
+
+    fn windows_gate_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "lf_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn helper_args(test_name: &str) -> Vec<String> {
+        vec![
+            "--exact".into(),
+            format!("transport::windows_tests::{test_name}"),
+            "--ignored".into(),
+            "--quiet".into(),
+        ]
+    }
+
+    fn process_exists(pid: u32) -> bool {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        // SAFETY: pid belongs to a helper process started by this test.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return false;
+        }
+        unsafe { CloseHandle(handle) };
+        true
+    }
+
+    fn process_is_running(pid: u32) -> bool {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        // SAFETY: pid belongs to a helper process started by this test.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return false;
+        }
+        let mut exit_code = 0;
+        let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        unsafe { CloseHandle(handle) };
+        ok != 0 && exit_code == STILL_ACTIVE as u32
+    }
+
+    fn terminate_process(pid: u32) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+        };
+
+        // SAFETY: pid belongs to a helper process started by this test.
+        let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+        if !handle.is_null() {
+            unsafe {
+                TerminateProcess(handle, 1);
+                CloseHandle(handle);
+            }
+        }
+    }
+
+    struct HelperCleanup {
+        pids: Vec<u32>,
+        pid_path: PathBuf,
+    }
+
+    impl Drop for HelperCleanup {
+        fn drop(&mut self) {
+            for pid in &self.pids {
+                if process_is_running(*pid) {
+                    terminate_process(*pid);
+                }
+            }
+            let _ = std::fs::remove_file(&self.pid_path);
+        }
+    }
+
+    #[test]
+    #[ignore = "spawned by the Windows process-tree regression test"]
+    fn helper_windows_descendant() {
+        thread::sleep(std::time::Duration::from_secs(30));
+    }
+
+    #[test]
+    #[ignore = "spawned by the Windows process-tree regression test"]
+    fn helper_windows_connector() {
+        let pid_path = std::env::var_os(HELPER_PID_ENV).expect("helper pid path is configured");
+        let descendant = Command::new(std::env::current_exe().unwrap())
+            .args(helper_args("helper_windows_descendant"))
+            .spawn()
+            .unwrap();
+        std::fs::write(
+            pid_path,
+            format!("{}\n{}\n", std::process::id(), descendant.id()),
+        )
+        .unwrap();
+        thread::sleep(std::time::Duration::from_secs(30));
+    }
+
+    #[test]
+    fn stop_terminates_owned_descendants_and_reaps_the_direct_child() {
+        // A separately started process models an already-running adb/hdc daemon.
+        // It is not in the capture job and must survive Stop.
+        let unrelated = Command::new(std::env::current_exe().unwrap())
+            .args(helper_args("helper_windows_descendant"))
+            .spawn()
+            .unwrap();
+        let unrelated_pid = unrelated.id();
+        let _unrelated = ChildGuard::new(unrelated);
+
+        let dir = windows_gate_path("windows_owned_process_tree");
+        let writer = recording::Writer::create(&dir).unwrap();
+        let state = writer.state.clone();
+        let pid_path = windows_gate_path("windows_tree_helper_pids");
+        let cleanup = HelperCleanup {
+            pids: Vec::new(),
+            pid_path: pid_path.clone(),
+        };
+        let exe = std::env::current_exe().unwrap();
+        let config = TransportConfig {
+            bin: exe.to_string_lossy().into_owned(),
+            args: helper_args("helper_windows_connector"),
+            list_args: Vec::new(),
+            device_flag: "-s".into(),
+            list_format: ListFormat::Lines,
+            stdout_error_prefixes: Vec::new(),
+            list_ignore_prefixes: Vec::new(),
+        };
+        std::env::set_var(HELPER_PID_ENV, &pid_path);
+        let mut session =
+            Session::start_recording(config, Some(exe.to_str().unwrap()), None, "", writer)
+                .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !pid_path.exists() && std::time::Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        std::env::remove_var(HELPER_PID_ENV);
+        let text = std::fs::read_to_string(&pid_path).expect("helper did not publish its pids");
+        let pids: Vec<u32> = text
+            .lines()
+            .map(|line| line.parse().expect("helper pid must be numeric"))
+            .collect();
+        let mut cleanup = cleanup;
+        cleanup.pids.clone_from(&pids);
+        assert_eq!(
+            pids.len(),
+            2,
+            "helper must publish itself and its descendant"
+        );
+        let direct_pid = pids[0];
+        let descendant_pid = pids[1];
+
+        session.stop();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while (process_exists(direct_pid) || process_exists(descendant_pid))
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let direct_running = process_exists(direct_pid);
+        let descendant_running = process_exists(descendant_pid);
+        assert!(!direct_running, "Stop must reap the direct connector child");
+        assert!(
+            !descendant_running,
+            "Stop must terminate descendants owned by the connector"
+        );
+        assert!(
+            process_is_running(unrelated_pid),
+            "Stop must not terminate separately managed processes"
+        );
+        std::fs::remove_file(&state.path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 }
