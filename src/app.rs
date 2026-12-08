@@ -3331,44 +3331,43 @@ impl App {
             // Active filter chips keep the effective query visible and removable.
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new("ACTIVE FILTERS").strong().small());
-                if self.ui.find_on && !self.ui.find.trim().is_empty() {
-                    if ui
+                if self.ui.find_on
+                    && !self.ui.find.trim().is_empty()
+                    && ui
                         .small_button(format!("Find: {}  ×", self.ui.find.trim()))
                         .clicked()
-                    {
-                        self.ui.find_on = false;
-                        dirty = true;
-                    }
+                {
+                    self.ui.find_on = false;
+                    dirty = true;
                 }
-                if self.ui.remove_on && !self.ui.remove.trim().is_empty() {
-                    if ui
+                if self.ui.remove_on
+                    && !self.ui.remove.trim().is_empty()
+                    && ui
                         .small_button(format!("Exclude: {}  ×", self.ui.remove.trim()))
                         .clicked()
-                    {
-                        self.ui.remove_on = false;
-                        dirty = true;
-                    }
+                {
+                    self.ui.remove_on = false;
+                    dirty = true;
                 }
-                if self.ui.highlight_on && !self.ui.highlight.trim().is_empty() {
-                    if ui
+                if self.ui.highlight_on
+                    && !self.ui.highlight.trim().is_empty()
+                    && ui
                         .small_button(format!("Highlight: {}  ×", self.ui.highlight.trim()))
                         .clicked()
-                    {
-                        self.ui.highlight_on = false;
-                    }
+                {
+                    self.ui.highlight_on = false;
                 }
-                if self.ui.find_on
+                if (self.ui.find_on
                     || self.ui.remove_on
                     || self.ui.highlight_on
-                    || self.ui.bookmarks_only
+                    || self.ui.bookmarks_only)
+                    && ui.small_button("Clear all").clicked()
                 {
-                    if ui.small_button("Clear all").clicked() {
-                        dirty |= self.ui.find_on || self.ui.remove_on || self.ui.bookmarks_only;
-                        self.ui.find_on = false;
-                        self.ui.remove_on = false;
-                        self.ui.highlight_on = false;
-                        self.ui.bookmarks_only = false;
-                    }
+                    dirty |= self.ui.find_on || self.ui.remove_on || self.ui.bookmarks_only;
+                    self.ui.find_on = false;
+                    self.ui.remove_on = false;
+                    self.ui.highlight_on = false;
+                    self.ui.bookmarks_only = false;
                 }
             });
 
