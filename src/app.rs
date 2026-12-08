@@ -3275,6 +3275,7 @@ impl App {
         let mut dirty = false;
         let mut goto_target: Option<usize> = None;
         egui::Panel::top("options").show(ui, |ui| {
+            ui.label(egui::RichText::new("LOG FILTERS").strong().small());
             // Row 1: Find
             ui.horizontal(|ui| {
                 dirty |= ui.checkbox(&mut self.ui.find_on, tr!("find")).changed();
@@ -3372,6 +3373,8 @@ impl App {
                 }
             });
 
+            // Device selection and capture controls share a clearly labeled group.
+            ui.label(egui::RichText::new("DEVICE & CAPTURE").strong().small());
             // Row 3: platform → connector → command → device. The platform owns
             // its transport, so there is no separate automatic mode or transport picker.
             ui.horizontal_wrapped(|ui| {
@@ -3482,6 +3485,7 @@ impl App {
                     self.clear();
                 }
                 ui.separator();
+                ui.label(egui::RichText::new("NAVIGATION").strong().small());
                 ui.label(tr!("goto"));
                 let goto_resp =
                     ui.add(egui::TextEdit::singleline(&mut self.ui.goto_line).desired_width(90.0));
@@ -3727,14 +3731,29 @@ impl App {
     /// Inspect the selected log entry in a dedicated, resizable side panel.
     /// The selected row is an index into the filtered view, not the source entries.
     fn ui_detail_panel(&mut self, ui: &mut egui::Ui) {
-        let selected = {
+        let (selected, context_entries) = {
             let model = self.model.read_recover();
-            self.selected_rows
-                .iter()
-                .min()
-                .and_then(|row| model.filtered.get(*row))
+            let selected_row = self.selected_rows.iter().min().copied();
+            let selected = selected_row
+                .and_then(|row| model.filtered.get(row))
                 .and_then(|index| model.entries.get(*index as usize))
-                .cloned()
+                .cloned();
+            let context_entries = selected_row
+                .map(|row| {
+                    let start = row.saturating_sub(2);
+                    let end = (row + 3).min(model.filtered.len());
+                    (start..end)
+                        .filter_map(|position| {
+                            model
+                                .filtered
+                                .get(position)
+                                .and_then(|index| model.entries.get(*index as usize))
+                                .map(|entry| (position, entry.clone()))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            (selected, context_entries)
         };
 
         egui::SidePanel::right("detail_panel")
@@ -3798,6 +3817,35 @@ impl App {
                         .show(ui, |ui| {
                             ui.add(egui::Label::new(entry.message()).wrap());
                         });
+                    egui::CollapsingHeader::new("Context · nearby log lines")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            for (position, nearby) in &context_entries {
+                                let is_selected = self.selected_rows.contains(position);
+                                let color = match nearby.level.as_char() {
+                                    'E' | 'F' => Color32::from_rgb(235, 83, 83),
+                                    'W' => Color32::from_rgb(235, 184, 65),
+                                    _ => ui.visuals().text_color(),
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!("#{}", nearby.line_no))
+                                            .weak()
+                                            .small(),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(nearby.level.as_char().to_string())
+                                            .strong()
+                                            .color(color),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(nearby.message())
+                                            .strong_if(is_selected)
+                                            .small(),
+                                    );
+                                });
+                            }
+                        });
                 } else {
                     ui.add_space(8.0);
                     ui.label(egui::RichText::new("Select a log row to inspect its fields.").weak());
@@ -3808,11 +3856,15 @@ impl App {
     fn ui_indicator(&mut self, ui: &mut egui::Ui) {
         // Indicator panel (mini-scrollbar)
         egui::Panel::right("indicator")
-            .exact_size(24.0)
+            .exact_size(76.0)
             .resizable(false)
             .show(ui, |ui| {
-                let (rect, response) =
-                    ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+                ui.label(egui::RichText::new("MINIMAP").strong().small());
+                let map_height = (ui.available_height() - 76.0).max(80.0);
+                let (rect, response) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), map_height),
+                    egui::Sense::click_and_drag(),
+                );
                 let painter = ui.painter_at(rect);
                 painter.rect_filled(rect, 0.0, Color32::from_gray(30));
                 let model = self.model.read_recover();
@@ -3861,6 +3913,12 @@ impl App {
                         self.selection_cursor = self.pending_scroll;
                     }
                 }
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    ui.colored_label(Color32::from_rgb(80, 140, 255), "● Bookmark");
+                    ui.colored_label(Color32::from_rgb(255, 80, 80), "● Error");
+                    ui.colored_label(Color32::from_rgb(235, 184, 65), "▲ Warning");
+                });
             });
     }
 
