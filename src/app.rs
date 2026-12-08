@@ -48,8 +48,12 @@ enum SaveOutcome {
     Failed(String),
     /// A paged export failed because the file changed under the index while it
     /// ran. The destination is untouched; the UI rebuilds the index (or falls
-    /// back to streaming) and the user re-runs the export.
-    FileChanged(String),
+    /// back to streaming) and the user re-runs the export. `source_epoch`
+    /// identifies the document that produced the result.
+    FileChanged {
+        reason: String,
+        source_epoch: u64,
+    },
 }
 
 struct DeviceRefresh {
@@ -1497,6 +1501,7 @@ impl App {
             let (tx, rx) = bounded(1);
             self.save_result_rx = Some(rx);
             let ctx = self.ctx.clone();
+            let source_epoch = self.model.source_epoch().load(Ordering::Acquire);
             if let Err(e) = thread::Builder::new()
                 .name("paged-filter-export".into())
                 .spawn(move || {
@@ -1507,9 +1512,10 @@ impl App {
                         },
                         // The file changed under the index: recover the view
                         // instead of only reporting a failed save.
-                        Err(e) if page_load_saw_a_changed_file(&e) => {
-                            SaveOutcome::FileChanged(e.to_string())
-                        }
+                        Err(e) if page_load_saw_a_changed_file(&e) => SaveOutcome::FileChanged {
+                            reason: e.to_string(),
+                            source_epoch,
+                        },
                         Err(e) => SaveOutcome::Failed(e.to_string()),
                     };
                     let _ = tx.send(result);
@@ -2769,6 +2775,57 @@ impl Drop for App {
     }
 }
 
+impl App {
+    fn poll_save_result(&mut self) {
+        if let Some(rx) = &self.save_result_rx {
+            match rx.try_recv() {
+                Ok(outcome) => {
+                    self.save_result_rx = None;
+                    if let SaveOutcome::FileChanged {
+                        reason,
+                        source_epoch,
+                    } = outcome
+                    {
+                        // The destination was left untouched by the failed
+                        // export. Rebuild only the document that produced this
+                        // result; a delayed failure from a previous source must
+                        // not reload the file the user has since opened.
+                        let current_epoch = self.model.source_epoch().load(Ordering::Acquire);
+                        if self.paged.is_some() && source_epoch == current_epoch {
+                            self.recover_paged_after_file_change(&reason);
+                        } else {
+                            self.status = tr!("status_save_failed", { e: &reason });
+                        }
+                    } else {
+                        self.status = match outcome {
+                            SaveOutcome::Saved { rows, path } => tr!(
+                                "status_saved",
+                                { n: &rows.to_string(), path: &path.display().to_string() }
+                            ),
+                            SaveOutcome::Interrupted { rows, path } => tr!(
+                                "status_saved_incomplete",
+                                { n: &rows.to_string(), path: &path.display().to_string() }
+                            ),
+                            SaveOutcome::FileChanged { .. } => unreachable!(),
+                            SaveOutcome::Failed(e) => tr!("status_save_failed", { e: &e }),
+                        };
+                    }
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    self.ctx.request_repaint_after(Duration::from_millis(100));
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    // The save thread dropped its sender without sending a result
+                    // (it panicked). Surface a failure rather than spin forever
+                    // treating it as "in progress".
+                    self.status = tr!("status_save_failed", { e: &"save thread terminated unexpectedly".to_string() });
+                    self.save_result_rx = None;
+                }
+            }
+        }
+    }
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -2787,46 +2844,7 @@ impl eframe::App for App {
         self.last_window_size = ctx.input(|i| i.viewport().inner_rect).map(|r| r.size());
 
         // Poll background save result.
-        if let Some(rx) = &self.save_result_rx {
-            match rx.try_recv() {
-                Ok(outcome) => {
-                    self.save_result_rx = None;
-                    if let SaveOutcome::FileChanged(reason) = outcome {
-                        // The destination was left untouched by the failed
-                        // export. Rebuild the view on the new file; the user
-                        // re-runs the export against the rebuilt index.
-                        if self.paged.is_some() {
-                            self.recover_paged_after_file_change(&reason);
-                        } else {
-                            self.status = tr!("status_save_failed", { e: &reason });
-                        }
-                    } else {
-                        self.status = match outcome {
-                            SaveOutcome::Saved { rows, path } => tr!(
-                                "status_saved",
-                                { n: &rows.to_string(), path: &path.display().to_string() }
-                            ),
-                            SaveOutcome::Interrupted { rows, path } => tr!(
-                                "status_saved_incomplete",
-                                { n: &rows.to_string(), path: &path.display().to_string() }
-                            ),
-                            SaveOutcome::FileChanged(_) => unreachable!(),
-                            SaveOutcome::Failed(e) => tr!("status_save_failed", { e: &e }),
-                        };
-                    }
-                }
-                Err(crossbeam_channel::TryRecvError::Empty) => {
-                    ctx.request_repaint_after(Duration::from_millis(100));
-                }
-                Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                    // The save thread dropped its sender without sending a result
-                    // (it panicked). Surface a failure rather than spin forever
-                    // treating it as "in progress".
-                    self.status = tr!("status_save_failed", { e: &"save thread terminated unexpectedly".to_string() });
-                    self.save_result_rx = None;
-                }
-            }
-        }
+        self.poll_save_result();
 
         self.poll_device_refresh();
         self.poll_paged();
@@ -4502,6 +4520,117 @@ mod tests {
             app.paged.is_none()
         });
         wait_until(|| app.model.read_recover().entries.len() == total as usize + 2);
+        app.clear();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn stale_paged_export_failure_does_not_recover_the_current_document() {
+        let path_a = tmp_txt("paged_export_stale_a");
+        let path_b = tmp_txt("paged_export_stale_b");
+        std::fs::write(&path_a, b"01-01 00:00:00.000  1  2 I Tag: document A\n").unwrap();
+        std::fs::write(&path_b, b"01-01 00:00:01.000  3  4 W Tag: document B\n").unwrap();
+
+        let mut app = App::new_for_test(&egui::Context::default());
+        app.open_paged_file(&path_a).unwrap();
+        wait_paged_page(&mut app);
+        let epoch_a = app.model.source_epoch().load(Ordering::Acquire);
+
+        // The export for A is still in flight when the user opens B.
+        app.open_paged_file(&path_b).unwrap();
+        wait_paged_page(&mut app);
+        let epoch_b = app.model.source_epoch().load(Ordering::Acquire);
+        assert_ne!(epoch_a, epoch_b, "opening B must replace A's source epoch");
+        let entries_before = app
+            .model
+            .read_recover()
+            .entries
+            .iter()
+            .map(|entry| entry.raw().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(entries_before.len(), 1);
+        assert!(entries_before[0].contains("document B"));
+
+        // Deliver A's delayed failure after B is already on screen.
+        let reason = "file changed during export";
+        let (tx, rx) = bounded(1);
+        app.save_result_rx = Some(rx);
+        tx.send(SaveOutcome::FileChanged {
+            reason: reason.into(),
+            source_epoch: epoch_a,
+        })
+        .unwrap();
+        app.poll_save_result();
+
+        assert!(app.save_result_rx.is_none());
+        assert_eq!(
+            app.model.source_epoch().load(Ordering::Acquire),
+            epoch_b,
+            "a stale export result must not reload the current document"
+        );
+        assert_eq!(app.paged.as_ref().unwrap().path(), path_b.as_path());
+        assert!(
+            !app.paged.as_ref().unwrap().progress().retried,
+            "a stale export result must not rebuild B's index"
+        );
+        assert_eq!(
+            app.model.read_recover().file_path.as_deref(),
+            Some(path_b.as_path())
+        );
+        let entries_after = app
+            .model
+            .read_recover()
+            .entries
+            .iter()
+            .map(|entry| entry.raw().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(entries_after, entries_before);
+        assert_eq!(
+            app.status,
+            tr!("status_save_failed", { e: &reason.to_string() })
+        );
+
+        app.clear();
+        std::fs::remove_file(path_a).unwrap();
+        std::fs::remove_file(path_b).unwrap();
+    }
+
+    #[test]
+    fn matching_paged_export_failure_recovers_the_current_document() {
+        let path = tmp_txt("paged_export_current");
+        std::fs::write(&path, b"01-01 00:00:00.000  1  2 I Tag: current\n").unwrap();
+
+        let mut app = App::new_for_test(&egui::Context::default());
+        app.open_paged_file(&path).unwrap();
+        wait_paged_page(&mut app);
+        let epoch = app.model.source_epoch().load(Ordering::Acquire);
+
+        let reason = "file changed during export";
+        let (tx, rx) = bounded(1);
+        app.save_result_rx = Some(rx);
+        tx.send(SaveOutcome::FileChanged {
+            reason: reason.into(),
+            source_epoch: epoch,
+        })
+        .unwrap();
+        app.poll_save_result();
+
+        assert_ne!(
+            app.model.source_epoch().load(Ordering::Acquire),
+            epoch,
+            "a current export result must replace the changed source"
+        );
+        assert!(app.paged.as_ref().unwrap().progress().retried);
+        assert_eq!(
+            app.status,
+            tr!("status_paged_reloading", { e: &reason.to_string() })
+        );
+        wait_paged_page(&mut app);
+        assert_eq!(app.model.read_recover().entries.len(), 1);
+        assert!(app.model.read_recover().entries[0]
+            .raw()
+            .contains("current"));
+
         app.clear();
         std::fs::remove_file(path).unwrap();
     }
