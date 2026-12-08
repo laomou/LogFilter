@@ -444,7 +444,16 @@ pub fn build_index_with_parser(
     ctx: Notify,
     parser: Parser,
 ) -> io::Result<Arc<PagedIndex>> {
-    let stamp = FileStamp::read(path)?;
+    // Every paged open, including an automatic rebuild after file replacement,
+    // must reject UTF-16 before any worker can index its bytes as UTF-8.
+    let mut file = File::open(path)?;
+    if has_utf16_bom(&mut file)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "paged loading supports UTF-8 only; UTF-16 BOM is not supported",
+        ));
+    }
+    let stamp = FileStamp::from_file(&file)?;
     let page_rows =
         sample_page_rows_with_fields(path, stamp.len, page_budget, parser.extra_bytes())?;
     let mut index = PagedIndex::new(path.to_path_buf(), stamp, page_rows, page_budget);

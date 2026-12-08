@@ -471,6 +471,29 @@ mod tests {
     }
 
     #[test]
+    fn paged_open_and_rebuild_reject_utf16_boms() {
+        for bom in [&[0xff, 0xfe][..], &[0xfe, 0xff][..]] {
+            let fixture = Fixture::new(bom);
+            let error = PagedDocument::open(&fixture.0, 6 * 1024 * 1024, Notify::default())
+                .err()
+                .expect("UTF-16 BOM must not enter UTF-8 paging");
+            assert!(error.to_string().contains("UTF-8"), "{error}");
+        }
+
+        let fixture = Fixture::new(b"one\ntwo\n");
+        let mut document = fixture.open();
+        std::fs::write(
+            &fixture.0,
+            [0xff, 0xfe, b'o', 0, b'n', 0, b'e', 0, b'\n', 0],
+        )
+        .unwrap();
+        let error = document
+            .rebuild_after_change(FilterSpec::default())
+            .expect_err("automatic rebuild must reject a UTF-16 replacement");
+        assert!(error.to_string().contains("UTF-8"), "{error}");
+    }
+
+    #[test]
     fn changed_file_gets_one_rebuild_and_clears_old_bookmarks() {
         let fixture = Fixture::new(b"one\ntwo\n");
         let mut document = fixture.open();
