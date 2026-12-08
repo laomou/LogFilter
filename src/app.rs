@@ -3332,23 +3332,36 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.label(egui::RichText::new("ACTIVE FILTERS").strong().small());
                 if self.ui.find_on && !self.ui.find.trim().is_empty() {
-                    if ui.small_button(format!("Find: {}  ×", self.ui.find.trim())).clicked() {
+                    if ui
+                        .small_button(format!("Find: {}  ×", self.ui.find.trim()))
+                        .clicked()
+                    {
                         self.ui.find_on = false;
                         dirty = true;
                     }
                 }
                 if self.ui.remove_on && !self.ui.remove.trim().is_empty() {
-                    if ui.small_button(format!("Exclude: {}  ×", self.ui.remove.trim())).clicked() {
+                    if ui
+                        .small_button(format!("Exclude: {}  ×", self.ui.remove.trim()))
+                        .clicked()
+                    {
                         self.ui.remove_on = false;
                         dirty = true;
                     }
                 }
                 if self.ui.highlight_on && !self.ui.highlight.trim().is_empty() {
-                    if ui.small_button(format!("Highlight: {}  ×", self.ui.highlight.trim())).clicked() {
+                    if ui
+                        .small_button(format!("Highlight: {}  ×", self.ui.highlight.trim()))
+                        .clicked()
+                    {
                         self.ui.highlight_on = false;
                     }
                 }
-                if self.ui.find_on || self.ui.remove_on || self.ui.highlight_on || self.ui.bookmarks_only {
+                if self.ui.find_on
+                    || self.ui.remove_on
+                    || self.ui.highlight_on
+                    || self.ui.bookmarks_only
+                {
                     if ui.small_button("Clear all").clicked() {
                         dirty |= self.ui.find_on || self.ui.remove_on || self.ui.bookmarks_only;
                         self.ui.find_on = false;
@@ -3757,9 +3770,18 @@ impl App {
                                 'I' => Color32::from_rgb(83, 157, 235),
                                 _ => ui.visuals().text_color(),
                             };
-                            ui.label(egui::RichText::new(level.to_string()).strong().color(level_color));
+                            ui.label(
+                                egui::RichText::new(level.to_string())
+                                    .strong()
+                                    .color(level_color),
+                            );
                             ui.end_row();
-                            for (label, value) in [("PID", entry.pid()), ("TID", entry.tid()), ("UID", entry.uid()), ("Tag", entry.tag())] {
+                            for (label, value) in [
+                                ("PID", entry.pid()),
+                                ("TID", entry.tid()),
+                                ("UID", entry.uid()),
+                                ("Tag", entry.tag()),
+                            ] {
                                 if !value.is_empty() {
                                     ui.label(egui::RichText::new(label).weak());
                                     ui.label(value);
