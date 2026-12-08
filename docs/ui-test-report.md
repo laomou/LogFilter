@@ -2,7 +2,7 @@
 
 ## 范围
 
-按照 [已批准的 UI 规范](<logfilter-ui-spec.md>)，基于 origin/main 的独立 worktree 实现。没有夹带采集进程树修复，也没有改写日志引擎、采集状态机或持久化配置契约。
+按照 [已批准的 UI 规范](<logfilter-ui-spec.md>)，基于 origin/main 的独立 worktree 实现。实施期间已同步后来合并的主线修复；相对最新 main 的 PR 差异不包含采集进程树修复，也没有改写日志引擎、采集状态机或持久化配置契约。
 
 - 宽屏合并为两行工具栏；窄屏恢复两行筛选区，采集/导航按实际尺寸换行。
 - 采集控件按语义分组，预先测量/保留组宽，避免设备控件越界。
@@ -21,6 +21,7 @@
 4. 窄列表头换成多行，挤占日志空间：单行截断并增加完整名称悬停提示。
 5. 新测试误用 label 查询 ComboBox 的 value：改成按 value 查询，保留越界断言。
 6. 原生截图用到了 egui 旧版 ColorImage 字段/API：改成 pixels() / resolution()。
+7. CI 中既有窗口关闭测试假设第一帧后收尾队列必须非空，后台快速完成时误报失败。通过延后一次 UI poll 复现同一断言；改为验证“未收尾完成不得退出”和“最终成功完成”的真实契约，包含首次及稍后调度点，连续 20 次通过。没有修改采集收尾实现。
 
 新增行为测试覆盖：右键命中记录与多选隔离、Esc 与关闭按钮、页/缓存替换后快照稳定、源代际切换关闭、行号按钮与非法输入、宽窄布局、设备/刷新控件边界、Highlight 不触发 refilter、不清空选择，以及元数据/复制整行契约。
 
@@ -31,7 +32,7 @@
 | cargo fmt --check | 通过 |
 | cargo clippy --offline --all-targets --all-features -- -D warnings | 通过 |
 | UI 事件回归 | 70 passed，0 failed；截图测试单独运行 |
-| 全量沙箱可运行回归 | 435 passed，0 failed，6 ignored，1 filtered out |
+| 全量沙箱可运行回归 | 437 passed，0 failed，7 ignored，1 filtered out |
 | 原生截图测试 | 1 passed，生成四张截图 |
 | 系统中文及全角字体测试 | 1 passed |
 

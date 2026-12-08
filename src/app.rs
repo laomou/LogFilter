@@ -7650,15 +7650,30 @@ mod ui_tests {
             .push(egui::ViewportEvent::Close);
         h.step();
 
+        let assert_close_gate = |app: &App| {
+            let close = app.capture.close_state();
+            if app.close_ready {
+                assert!(close.finished, "native exit must wait for finalization");
+                assert!(
+                    close.error.is_none(),
+                    "failed finalization must block native exit"
+                );
+            } else {
+                assert!(
+                    close.finished || !app.capture.test_state().finalizing_sessions.is_empty(),
+                    "unfinished capture must remain tracked for finalization"
+                );
+            }
+        };
+        assert_close_gate(h.state());
+        // A fast background reaper can finish before the next UI poll. Test both
+        // scheduling points instead of requiring a transient pending state.
+        std::thread::sleep(Duration::from_millis(100));
+        h.step();
+        assert_close_gate(h.state());
         assert!(h.state().closing, "native close must be intercepted");
         assert!(h.state().capture.test_state().session.is_none());
-        assert!(!h
-            .state()
-            .capture
-            .test_state()
-            .finalizing_sessions
-            .is_empty());
-        assert!(!h.state().close_ready);
+        assert_close_gate(h.state());
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !h.state().close_ready {
@@ -7666,6 +7681,7 @@ mod ui_tests {
                 std::time::Instant::now() < deadline,
                 "active session was not finalized after native close"
             );
+            assert_close_gate(h.state());
             std::thread::sleep(Duration::from_millis(5));
             h.step();
         }
