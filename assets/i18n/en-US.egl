@@ -1,4 +1,8 @@
 # en-US translations for LogFilter
+invalid_line = Enter a positive line number.
+view_full_log = View full log
+indicator_hover = Left: blue bookmarks; right: red errors. Click or drag to navigate filtered logs.
+clear_preview_hover = Clear preview only; recorded files are preserved.
 m_file = File
 m_format = Format
 m_view = View

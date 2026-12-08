@@ -45,6 +45,8 @@ winresource = "0.1"
 
 [dev-dependencies]
 egui_kittest = { version = "0.38", features = ["eframe"] }
+# Access the native test event-loop hook; already used transitively by eframe.
+winit = { version = "0.30", default-features = false, features = ["x11"] }
 
 [profile.release]
 lto = "thin"
