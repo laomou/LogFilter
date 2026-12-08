@@ -1,6 +1,7 @@
 //! Capture lifecycle: start transaction, preview, process reaping and durable finalization.
 //! A failed start preserves the old view. Stop is nonblocking; close_state reports
-//! when every recording has finished syncing. Clear only advances the preview.
+//! when recordings and terminal transport diagnostics are final. Clear only advances
+//! the preview.
 use crate::filter::FilterSpec;
 use crate::lock::MutexExt;
 use crate::log_view::LogView;
@@ -24,6 +25,7 @@ pub struct CaptureSession {
 #[derive(Default)]
 pub(crate) struct State {
     pub session: Option<transport::Session>,
+    pub finalizing_sessions: Vec<transport::Session>,
     pub recording: Option<Arc<Recording>>,
     pub last_recording: Option<Arc<Recording>>,
     pub previous_recordings: Vec<Arc<Recording>>,
@@ -34,7 +36,19 @@ pub(crate) struct State {
     pub preview_offset: u64,
     pub preview_omitted: u64,
     pub exit_recording_error: Option<String>,
+    pub exit_read_error: Option<String>,
     pub recording_directory: Option<recording::RecordingDirectory>,
+}
+impl State {
+    fn queue_stopped_session(&mut self, mut session: transport::Session) {
+        session.stop();
+        self.finalizing_sessions.push(session);
+    }
+    fn remember_read_error(&mut self, error: &str) {
+        if self.exit_read_error.is_none() {
+            self.exit_read_error = Some(error.to_owned());
+        }
+    }
 }
 pub struct StartOptions<'a> {
     pub transport: TransportConfig,
@@ -115,6 +129,7 @@ impl CaptureSession {
     ) -> Result<(), StartError> {
         self.stop();
         self.state.exit_recording_error = None;
+        self.state.exit_read_error = None;
         self.budget
             .min_free
             .store(options.min_free_bytes, Ordering::Relaxed);
@@ -132,7 +147,7 @@ impl CaptureSession {
         )
         .map_err(StartError::Recording)?;
         let recorded = writer.state.clone();
-        let mut session = match transport::Session::start_recording(
+        let session = match transport::Session::start_recording(
             options.transport,
             None,
             options.device,
@@ -150,7 +165,7 @@ impl CaptureSession {
         let prepared = match prepare(recorded.clone(), 0, self.notify.clone()) {
             Ok(prepared) => prepared,
             Err(error) => {
-                session.stop();
+                self.state.queue_stopped_session(session);
                 // Bytes may already exist: retain them and wait for final sync on close.
                 self.state.previous_recordings.push(recorded);
                 return Err(StartError::Recording(error));
@@ -172,8 +187,8 @@ impl CaptureSession {
         Ok(())
     }
     pub fn stop(&mut self) -> bool {
-        if let Some(mut session) = self.state.session.take() {
-            session.stop();
+        if let Some(session) = self.state.session.take() {
+            self.state.queue_stopped_session(session);
             true
         } else {
             false
@@ -322,6 +337,19 @@ impl CaptureSession {
             );
             false
         });
+        // A protocol failure ends stdout while the child may stay alive. Once
+        // the recording is durable, stop the child instead of waiting for an
+        // exit that may never happen; final diagnostics are drained below.
+        if state.session.as_ref().is_some_and(|session| {
+            session.read_error_text().is_some()
+                && state
+                    .recording
+                    .as_ref()
+                    .is_some_and(|r| r.finished.load(Ordering::Acquire))
+        }) {
+            let session = state.session.take().unwrap();
+            state.queue_stopped_session(session);
+        }
         // EOF is not process exit. Reaping remains nonblocking for quiet sessions.
         let done = if let Some(session) = state.session.as_mut() {
             update.needs_poll = true;
@@ -331,7 +359,9 @@ impl CaptureSession {
                     if let Some(mut session) = state.session.take() {
                         session.stop();
                     }
-                    update.events.push(Event::ReadFailed(error.to_string()));
+                    let error = error.to_string();
+                    state.remember_read_error(&error);
+                    update.events.push(Event::ReadFailed(error));
                     false
                 }
             }
@@ -341,24 +371,44 @@ impl CaptureSession {
         if done {
             let session = state.session.take().unwrap();
             let stderr = session.stderr_text();
-            let exit_error = session.exit_error_text().map(|error| {
-                if stderr.is_empty() {
-                    error
-                } else {
-                    format!("{error}: {stderr}")
-                }
-            });
-            update
-                .events
-                .push(match session.read_error_text().or(exit_error) {
-                    Some(error) => Event::ReadFailed(error),
-                    None => Event::Ended(stderr),
-                });
+            if let Some(error) = terminal_read_error(&session, &stderr) {
+                state.remember_read_error(&error);
+                update.events.push(Event::ReadFailed(error));
+            } else {
+                update.events.push(Event::Ended(stderr));
+            }
         } else if let Some(session) = &state.session {
             if let Some(notice) =
                 next_stderr_notice(&session.stderr_text(), &mut state.session_stderr_notified)
             {
                 update.events.push(Event::Notice(notice));
+            }
+        }
+        // User-requested stops keep the session until its recording has drained
+        // so late protocol failures cannot disappear with the transport handle.
+        // A normal stop emits no extra Ended event that would overwrite its status.
+        let mut index = 0;
+        while index < state.finalizing_sessions.len() {
+            match state.finalizing_sessions[index].try_reap() {
+                Ok(true) => {
+                    let session = state.finalizing_sessions.remove(index);
+                    let stderr = session.stderr_text();
+                    if let Some(error) = terminal_read_error(&session, &stderr) {
+                        state.remember_read_error(&error);
+                        update.events.push(Event::ReadFailed(error));
+                    }
+                }
+                Ok(false) => {
+                    update.needs_poll = true;
+                    index += 1;
+                }
+                Err(error) => {
+                    let mut session = state.finalizing_sessions.remove(index);
+                    session.stop();
+                    let error = error.to_string();
+                    state.remember_read_error(&error);
+                    update.events.push(Event::ReadFailed(error));
+                }
             }
         }
         update.events.extend(
@@ -386,18 +436,23 @@ impl CaptureSession {
     pub fn close_state(&self) -> CloseState {
         let state = &self.state;
         CloseState {
-            finished: state
-                .recording
-                .iter()
-                .chain(&state.previous_recordings)
-                .all(|r| r.finished.load(Ordering::Acquire)),
-            error: state.exit_recording_error.clone().or_else(|| {
-                state
+            finished: state.finalizing_sessions.is_empty()
+                && state
                     .recording
                     .iter()
                     .chain(&state.previous_recordings)
-                    .find_map(|r| r.error.lock_recover().clone())
-            }),
+                    .all(|r| r.finished.load(Ordering::Acquire)),
+            error: state
+                .exit_recording_error
+                .clone()
+                .or_else(|| state.exit_read_error.clone())
+                .or_else(|| {
+                    state
+                        .recording
+                        .iter()
+                        .chain(&state.previous_recordings)
+                        .find_map(|r| r.error.lock_recover().clone())
+                }),
         }
     }
     pub fn export_snapshot(&self, filter: FilterSpec) -> Option<ExportSnapshot> {
@@ -454,6 +509,18 @@ impl Drop for CaptureSession {
         // Session stop and recording finalization run off-thread. Never join here.
     }
 }
+fn terminal_read_error(session: &transport::Session, stderr: &str) -> Option<String> {
+    session.read_error_text().or_else(|| {
+        session.exit_error_text().map(|error| {
+            if stderr.is_empty() {
+                error
+            } else {
+                format!("{error}: {stderr}")
+            }
+        })
+    })
+}
+
 fn next_stderr_notice(err: &str, notified: &mut String) -> Option<String> {
     if err.is_empty() || err == notified.as_str() {
         return None;
@@ -580,12 +647,23 @@ mod tests {
         }
         #[cfg(unix)]
         fn start(&mut self, command: &str) -> Result<(), StartError> {
+            self.start_with_transport(
+                command,
+                TransportConfig {
+                    bin: "/bin/sh".into(),
+                    ..Default::default()
+                },
+            )
+        }
+        #[cfg(unix)]
+        fn start_with_transport(
+            &mut self,
+            command: &str,
+            transport: TransportConfig,
+        ) -> Result<(), StartError> {
             self.capture.start(
                 StartOptions {
-                    transport: TransportConfig {
-                        bin: "/bin/sh".into(),
-                        ..Default::default()
-                    },
+                    transport,
                     device: None,
                     command,
                     directory: Some(self.root.clone()),
@@ -920,6 +998,101 @@ mod tests {
         f.wait(|f| f.capture.close_state().finished);
         assert!(f.capture.close_state().error.is_none());
         assert!(f.capture.status().path.unwrap().exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_reports_protocol_failure_during_recording_drain() {
+        let mut f = Fixture::new();
+        let gate = f.root.join("release_failure");
+        let quote = |p: &Path| shlex::try_quote(p.to_str().unwrap()).unwrap().into_owned();
+        let script = format!(
+            "(while [ ! -e {} ]; do sleep 0.01; done; printf '[Fail]late\\n') & printf 'good\\n'; wait",
+            quote(&gate)
+        );
+        let command = format!("-c {}", shlex::try_quote(&script).unwrap());
+        assert!(f
+            .start_with_transport(
+                &command,
+                TransportConfig {
+                    bin: "/bin/sh".into(),
+                    stdout_error_prefixes: vec!["[Fail]".into()],
+                    ..Default::default()
+                },
+            )
+            .is_ok());
+        let path = f.capture.status().path.unwrap().to_path_buf();
+        f.wait(|_| std::fs::read(&path).is_ok_and(|bytes| bytes == b"good\n"));
+        assert!(f.capture.stop());
+        std::fs::write(&gate, b"").unwrap();
+
+        let mut events = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            events.extend(f.poll().events);
+            if events.iter().any(
+                |event| matches!(event, Event::ReadFailed(error) if error.contains("[Fail]late")),
+            ) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stopped capture did not report protocol failure"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), b"good\n");
+        assert!(f.capture.close_state().finished);
+        assert!(f
+            .capture
+            .close_state()
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("[Fail]late"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protocol_failure_finishes_capture_without_waiting_for_child_exit() {
+        let mut f = Fixture::new();
+        assert!(f
+            .start_with_transport(
+                "-c 'printf \"[Fail]early\\n\"; exec sleep 30'",
+                TransportConfig {
+                    bin: "/bin/sh".into(),
+                    stdout_error_prefixes: vec!["[Fail]".into()],
+                    ..Default::default()
+                },
+            )
+            .is_ok());
+
+        let mut events = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !events
+            .iter()
+            .any(|event| matches!(event, Event::ReadFailed(error) if error.contains("[Fail]early")))
+        {
+            events.extend(f.poll().events);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "protocol failure did not finish capture"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!f.capture.status().running);
+        assert!(f.capture.close_state().finished);
+        assert!(f
+            .capture
+            .close_state()
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("[Fail]early"));
+        assert_eq!(
+            std::fs::read(f.capture.status().path.unwrap()).unwrap(),
+            b""
+        );
     }
 
     #[test]
