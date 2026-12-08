@@ -24,7 +24,7 @@ use egui::text::LayoutJob;
 use egui::{Color32, FontId, TextFormat};
 use egui_extras::{Column, TableBuilder};
 use egui_i18n::tr;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -2646,120 +2646,83 @@ fn build_highlighted(
         return job;
     }
 
-    // A merged span can carry both styles when Find and Highlight overlap.
-    #[derive(Clone, Copy)]
-    struct Hit {
-        start: usize,
-        end: usize,
-        highlight: Option<usize>,
-        find: bool,
-    }
-    let mut hits: Vec<Hit> = Vec::new();
+    // Keep one bounded style slot per displayed byte instead of one allocation
+    // per match. A short line can contain millions of overlapping matches when
+    // users paste duplicate tokens; storing those hits made the display cap
+    // irrelevant to memory use. The winning Highlight key is the same ordering
+    // the endpoint sweep used: start, then end, then configured token order.
+    let mut highlight_at = vec![None; text.len()];
+    let mut find_at = vec![false; text.len()];
 
     // Use the same Unicode-lowercase matcher as Find/Remove filtering so
     // Kelvin signs and one-to-many lowercase expansions behave identically.
     // The matcher maps folded byte ranges back to the original text.
     let matcher = crate::filter::CiText::new(text);
+    let mut seen_highlights = HashSet::new();
     for (ti, tok) in highlights.iter().enumerate() {
-        matcher.for_each_range(tok, |start, end| {
-            hits.push(Hit {
-                start,
-                end,
-                highlight: Some(ti),
-                find: false,
-            });
-        });
-    }
-    for tok in finds {
-        matcher.for_each_range(tok, |start, end| {
-            hits.push(Hit {
-                start,
-                end,
-                highlight: None,
-                find: true,
-            });
-        });
-    }
-
-    hits.sort_by_key(|h| (h.start, h.end));
-
-    // Sweep every match endpoint so each layout section has one exact style.
-    // Background precedence is the first active Highlight in sorted hit order
-    // (start, then end, then configured token order); Find is independent.
-    let mut events = Vec::with_capacity(hits.len().saturating_mul(2));
-    for (order, hit) in hits.iter().enumerate() {
-        if hit.start == hit.end {
+        if !seen_highlights.insert(tok.as_str()) {
             continue;
         }
-        events.push((hit.start, true, order));
-        events.push((hit.end, false, order));
+        matcher.for_each_range(tok, |start, end| {
+            let key = (start, end, ti);
+            for slot in &mut highlight_at[start..end] {
+                if slot.is_none_or(|current| key < current) {
+                    *slot = Some(key);
+                }
+            }
+        });
     }
-    // Ends sort before starts at the same byte position, so adjacent spans do
-    // not inherit each other's styles at their shared boundary.
-    events.sort_unstable_by_key(|&(position, starts, order)| (position, starts, order));
+    let mut seen_finds = HashSet::new();
+    for tok in finds {
+        if !seen_finds.insert(tok.as_str()) {
+            continue;
+        }
+        matcher.for_each_range(tok, |start, end| {
+            for slot in &mut find_at[start..end] {
+                *slot = true;
+            }
+        });
+    }
 
     let base = TextFormat {
         color: fg,
         font_id: font.clone(),
         ..Default::default()
     };
-    let mut active_highlights: BTreeSet<(usize, usize, usize)> = BTreeSet::new();
-    let mut active_finds = 0usize;
-    let mut cursor = 0;
-    let mut event_index = 0;
-    while event_index < events.len() {
-        let position = events[event_index].0;
-        if position > cursor {
-            let mut fmt = base.clone();
-            if let Some((_, _, order)) = active_highlights.first() {
-                let hi = hits[*order]
-                    .highlight
-                    .expect("active highlight hits carry a palette index");
-                if !highlight_palette.is_empty() {
-                    let bg = highlight_palette[hi % highlight_palette.len()];
-                    fmt.background = bg;
-                    let lum = bg.r() as u32 * 299 + bg.g() as u32 * 587 + bg.b() as u32 * 114;
-                    fmt.color = if lum > 128_000 {
-                        Color32::BLACK
-                    } else {
-                        Color32::WHITE
-                    };
+    let mut append_run = |start: usize, end: usize, highlight, find| {
+        let mut fmt = base.clone();
+        if let Some((_, _, hi)) = highlight {
+            if !highlight_palette.is_empty() {
+                let bg = highlight_palette[hi % highlight_palette.len()];
+                fmt.background = bg;
+                let lum = bg.r() as u32 * 299 + bg.g() as u32 * 587 + bg.b() as u32 * 114;
+                fmt.color = if lum > 128_000 {
+                    Color32::BLACK
                 } else {
-                    // Preserve the existing underline fallback when no highlight color exists.
-                    fmt.underline = egui::Stroke::new(0.5, fg);
-                }
-            }
-            if active_finds > 0 {
+                    Color32::WHITE
+                };
+            } else {
+                // Preserve the existing underline fallback when no highlight color exists.
                 fmt.underline = egui::Stroke::new(0.5, fg);
             }
-            job.append(&text[cursor..position], 0.0, fmt);
-            cursor = position;
         }
+        if find {
+            fmt.underline = egui::Stroke::new(0.5, fg);
+        }
+        job.append(&text[start..end], 0.0, fmt);
+    };
 
-        while event_index < events.len() && events[event_index].0 == position {
-            let (_, starts, order) = events[event_index];
-            let hit = hits[order];
-            if starts {
-                if hit.highlight.is_some() {
-                    active_highlights.insert((hit.start, hit.end, order));
-                }
-                if hit.find {
-                    active_finds += 1;
-                }
-            } else {
-                if hit.highlight.is_some() {
-                    active_highlights.remove(&(hit.start, hit.end, order));
-                }
-                if hit.find {
-                    active_finds -= 1;
-                }
-            }
-            event_index += 1;
+    let mut cursor = 0;
+    let mut current = (highlight_at[0], find_at[0]);
+    for position in 1..text.len() {
+        let style = (highlight_at[position], find_at[position]);
+        if style != current {
+            append_run(cursor, position, current.0, current.1);
+            cursor = position;
+            current = style;
         }
     }
-    if cursor < text.len() {
-        job.append(&text[cursor..], 0.0, base.clone());
-    }
+    append_run(cursor, text.len(), current.0, current.1);
     if truncated {
         job.append("…", 0.0, base);
     }
@@ -5045,6 +5008,61 @@ mod tests {
             section.format.underline.width > 0.0,
             "the Find underline must survive an identical Highlight span"
         );
+    }
+
+    #[test]
+    fn duplicate_tokens_do_not_multiply_match_scans() {
+        let text = "a".repeat(64);
+        let highlights = vec!["a".to_string(); 1024];
+        let finds = vec!["a".to_string(); 1024];
+        crate::filter::reset_range_scans();
+
+        let job = build_highlighted(
+            &text,
+            &highlights,
+            &finds,
+            Color32::WHITE,
+            FontId::monospace(14.0),
+            &[Color32::from_rgb(255, 220, 0)],
+        );
+
+        assert_eq!(
+            crate::filter::range_scans(),
+            2,
+            "duplicate tokens must be scanned once per style"
+        );
+        assert_eq!(job.text, text);
+        assert!(!job.sections.is_empty());
+        assert!(job.sections.iter().all(|section| {
+            section.format.background == Color32::from_rgb(255, 220, 0)
+                && section.format.underline.width > 0.0
+        }));
+    }
+
+    #[test]
+    fn long_line_highlighting_stays_bounded_with_duplicate_tokens() {
+        let text = "a".repeat(HIGHLIGHT_TEXT_LIMIT);
+        let highlights = vec!["a".to_string(); 64];
+        let finds = vec!["a".to_string(); 64];
+        crate::filter::reset_range_scans();
+
+        let job = build_highlighted(
+            &text,
+            &highlights,
+            &finds,
+            Color32::WHITE,
+            FontId::monospace(14.0),
+            &[Color32::from_rgb(255, 220, 0)],
+        );
+
+        assert_eq!(crate::filter::range_scans(), 2);
+        assert_eq!(job.text, text);
+        assert_eq!(job.sections.len(), 1);
+        assert_eq!(
+            job.sections[0].format.background,
+            Color32::from_rgb(255, 220, 0)
+        );
+        assert!(job.sections[0].format.underline.width > 0.0);
     }
 
     #[test]
