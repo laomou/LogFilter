@@ -5103,6 +5103,49 @@ mod tests {
     }
 
     #[test]
+    fn ordinary_ascii_highlight_survives_an_active_find_on_a_long_line() {
+        let sha = "0123456789abcdef".repeat(4);
+        let text = format!("request payload={}sha256={sha}", "x".repeat(10_000));
+        let highlights = vec![sha.clone()];
+        let finds = vec!["request".to_string()];
+
+        let job = build_highlighted(
+            &text,
+            &highlights,
+            &finds,
+            Color32::WHITE,
+            FontId::monospace(14.0),
+            &[Color32::from_rgb(255, 220, 0)],
+        );
+
+        assert_eq!(job.text, text);
+        let request = job
+            .sections
+            .iter()
+            .find(|section| {
+                let range = &section.byte_range;
+                &job.text[range.start.0..range.end.0] == "request"
+            })
+            .expect("Find should underline request");
+        assert!(request.format.underline.width > 0.0);
+        assert_eq!(request.format.background, Color32::TRANSPARENT);
+
+        let matched_sha = job
+            .sections
+            .iter()
+            .find(|section| {
+                let range = &section.byte_range;
+                job.text[range.start.0..range.end.0] == *sha
+            })
+            .expect("ordinary Highlight must not be starved by an active Find");
+        assert_eq!(
+            matched_sha.format.background,
+            Color32::from_rgb(255, 220, 0)
+        );
+        assert_eq!(matched_sha.format.underline.width, 0.0);
+    }
+
+    #[test]
     fn distinct_overlapping_tokens_stay_within_highlight_work_budget() {
         let text = "a".repeat(HIGHLIGHT_TEXT_LIMIT);
         let highlights: Vec<String> = (1..=128).map(|len| "a".repeat(len)).collect();

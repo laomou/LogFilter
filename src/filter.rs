@@ -284,10 +284,13 @@ fn for_each_ascii_range(
         return true;
     }
     'outer: for start in 0..=hay.len() - needle.len() {
-        if !budget.spend(needle.len()) {
-            return false;
-        }
         for (j, &nb) in needle.iter().enumerate() {
+            // Charge only comparisons we actually execute. Most candidate
+            // positions mismatch on the first byte, so reserving needle.len()
+            // for every position would exhaust the budget on ordinary text.
+            if !budget.spend(1) {
+                return false;
+            }
             if hay[start + j].to_ascii_lowercase() != nb {
                 continue 'outer;
             }
