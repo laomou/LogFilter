@@ -3838,11 +3838,8 @@ impl App {
                                             .strong()
                                             .color(color),
                                     );
-                                    ui.label(
-                                        egui::RichText::new(nearby.message())
-                                            .strong_if(is_selected)
-                                            .small(),
-                                    );
+                                    let message = egui::RichText::new(nearby.message()).small();
+                                    ui.label(if is_selected { message.strong() } else { message });
                                 });
                             }
                         });
