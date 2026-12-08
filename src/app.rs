@@ -6747,6 +6747,72 @@ mod ui_tests {
         assert_eq!(std::fs::read(&state.path).unwrap(), b"final bytes\n");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn window_close_finalizes_an_active_session_after_recording_finishes() {
+        let mut h = harness();
+        h.step();
+        h.state_mut().cfg.transports.get_mut("adb").unwrap().bin = "/bin/sh".into();
+        h.state_mut().transport = "adb".into();
+        h.state_mut().selected_cmd = "-c 'exec 1>&-; exec sleep 30'".into();
+        h.state_mut().run_session();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !h
+            .state()
+            .capture
+            .test_state()
+            .recording
+            .as_ref()
+            .is_some_and(|recording| recording.finished.load(Ordering::Acquire))
+            || !h
+                .state()
+                .capture
+                .test_state()
+                .session
+                .as_ref()
+                .is_some_and(|session| session.stdout_ended())
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "capture did not finish recording while the child stayed alive"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            h.step();
+        }
+        assert!(h.state().capture.status().running);
+
+        h.input_mut()
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+        h.step();
+
+        assert!(h.state().closing, "native close must be intercepted");
+        assert!(h.state().capture.test_state().session.is_none());
+        assert!(!h
+            .state()
+            .capture
+            .test_state()
+            .finalizing_sessions
+            .is_empty());
+        assert!(!h.state().close_ready);
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !h.state().close_ready {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "active session was not finalized after native close"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            h.step();
+        }
+        assert!(h.state().capture.close_state().finished);
+        assert!(h.state().capture.close_state().error.is_none());
+    }
+
     #[test]
     fn window_close_reports_failure_instead_of_silently_exiting() {
         let mut h = harness();
