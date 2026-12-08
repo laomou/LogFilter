@@ -126,8 +126,13 @@ fn cgroup_available_from(
         } else {
             continue;
         };
-        let Some(relative) = path_relative_to_root(membership, &root) else {
-            continue;
+        let relative = match path_relative_to_root(membership, &root) {
+            Some(relative) => relative,
+            // An inherited mount can be rooted above the cgroup namespace root.
+            // Its mount point is still an ancestor of the process, so keep the
+            // limits readable there instead of discarding the whole mount.
+            None if mount_root_is_namespace_ancestor(&root) => "",
+            None => continue,
         };
         let relative = Path::new(relative);
         if relative
@@ -184,6 +189,17 @@ fn path_relative_to_root<'a>(membership: &'a str, root: &str) -> Option<&'a str>
     } else {
         rest.strip_prefix('/')
     }
+}
+
+/// Whether an inherited cgroup mount is rooted above the cgroup namespace root.
+///
+/// Cgroup namespaces report such roots as `/..` (or deeper). The mount point is
+/// then an ancestor of the process even though a namespace-relative membership
+/// path cannot be stripped of the root prefix.
+#[cfg(target_os = "linux")]
+fn mount_root_is_namespace_ancestor(root: &str) -> bool {
+    let root = root.trim_matches('/');
+    !root.is_empty() && root.split('/').all(|component| component == "..")
 }
 
 #[cfg(target_os = "linux")]
@@ -459,6 +475,33 @@ mod tests {
             cgroup_available_from(membership, mountinfo, |path| files.get(path).cloned());
 
         assert_eq!(available, Some(124 * 1024 * 1024));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cgroup_headroom_keeps_limits_from_a_namespace_ancestor_mount() {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+
+        let mut files = HashMap::new();
+        files.insert(
+            PathBuf::from("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+            (512 * 1024 * 1024).to_string(),
+        );
+        files.insert(
+            PathBuf::from("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+            (256 * 1024 * 1024).to_string(),
+        );
+        // The process is at the cgroup namespace root, while the inherited mount is
+        // rooted at its parent subtree. The mount point still exposes an applicable
+        // ancestor limit even though the membership path cannot be prefixed by `/..`.
+        let mountinfo = "31 22 0:27 /.. /sys/fs/cgroup/memory rw - cgroup cgroup rw,memory\n";
+        let membership = "5:memory:/\n";
+
+        let available =
+            cgroup_available_from(membership, mountinfo, |path| files.get(path).cloned());
+
+        assert_eq!(available, Some(256 * 1024 * 1024));
     }
 
     #[cfg(target_os = "linux")]
