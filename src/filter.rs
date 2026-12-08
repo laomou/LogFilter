@@ -95,6 +95,7 @@ pub(crate) struct CiText<'a> {
 #[cfg(test)]
 thread_local! {
     static RANGE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static WORK_SPENT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -105,6 +106,49 @@ pub(crate) fn reset_range_scans() {
 #[cfg(test)]
 pub(crate) fn range_scans() -> usize {
     RANGE_SCANS.with(|scans| scans.get())
+}
+
+#[cfg(test)]
+pub(crate) fn reset_work_spent() {
+    WORK_SPENT.with(|spent| spent.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn work_spent() -> usize {
+    WORK_SPENT.with(|spent| spent.get())
+}
+
+/// A shared ceiling for matching and style updates in one highlighted cell.
+/// Interior mutability lets the matcher and its visitor charge the same budget.
+pub(crate) struct WorkBudget {
+    limit: usize,
+    remaining: std::cell::Cell<usize>,
+}
+
+impl WorkBudget {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            remaining: std::cell::Cell::new(limit),
+        }
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.remaining.get()
+    }
+
+    pub(crate) fn spent(&self) -> usize {
+        self.limit - self.remaining.get()
+    }
+
+    pub(crate) fn spend(&self, amount: usize) -> bool {
+        let remaining = self.remaining.get();
+        let allowed = amount.min(remaining);
+        self.remaining.set(remaining - allowed);
+        #[cfg(test)]
+        WORK_SPENT.with(|spent| spent.set(spent.get().saturating_add(allowed)));
+        allowed == amount
+    }
 }
 
 struct OriginMap {
@@ -137,18 +181,35 @@ impl<'a> CiText<'a> {
     /// Visit every case-insensitive match as a byte range in the original text.
     /// Overlapping matches are reported. A match that starts or ends inside a
     /// one-to-many lowercase expansion covers the whole original character.
-    pub(crate) fn for_each_range(&self, needle: &str, mut visit: impl FnMut(usize, usize)) {
+    ///
+    /// Returns `false` if the shared work budget is exhausted. Returning
+    /// `false` from `visit` stops this token early without failing the scan.
+    pub(crate) fn for_each_range(
+        &self,
+        needle: &str,
+        budget: &WorkBudget,
+        mut visit: impl FnMut(usize, usize) -> bool,
+    ) -> bool {
         #[cfg(test)]
         RANGE_SCANS.with(|scans| scans.set(scans.get() + 1));
         if needle.is_empty() {
-            return;
+            return true;
         }
         let Some(folded) = self.folded.as_deref() else {
-            for_each_ascii_range(self.original.as_bytes(), needle.as_bytes(), &mut visit);
-            return;
+            return for_each_ascii_range(
+                self.original.as_bytes(),
+                needle.as_bytes(),
+                budget,
+                &mut visit,
+            );
         };
         if needle.len() > folded.len() {
-            return;
+            return true;
+        }
+        // Folded matching shares one scan across all tokens. Charge that scan
+        // once per token, then charge each reported match before style work.
+        if !budget.spend(folded.len()) {
+            return false;
         }
 
         let origins = self.origins.get_or_init(|| OriginMap::new(self.original));
@@ -159,11 +220,17 @@ impl<'a> CiText<'a> {
             };
             let start = search_from + relative;
             let end = start + needle.len();
-            visit(origins.starts[start], origins.ends[end - 1]);
+            if !budget.spend(needle.len()) {
+                return false;
+            }
+            if !visit(origins.starts[start], origins.ends[end - 1]) {
+                return true;
+            }
             // Advance one Unicode character so overlapping matches are found,
             // while keeping the next slice on a UTF-8 boundary.
             search_from = start + folded[start..].chars().next().map_or(1, char::len_utf8);
         }
+        true
     }
 }
 
@@ -207,18 +274,29 @@ fn ascii_contains(hay: &[u8], needle: &[u8]) -> bool {
     false
 }
 
-fn for_each_ascii_range(hay: &[u8], needle: &[u8], visit: &mut impl FnMut(usize, usize)) {
+fn for_each_ascii_range(
+    hay: &[u8],
+    needle: &[u8],
+    budget: &WorkBudget,
+    visit: &mut impl FnMut(usize, usize) -> bool,
+) -> bool {
     if needle.is_empty() || needle.len() > hay.len() {
-        return;
+        return true;
     }
     'outer: for start in 0..=hay.len() - needle.len() {
+        if !budget.spend(needle.len()) {
+            return false;
+        }
         for (j, &nb) in needle.iter().enumerate() {
             if hay[start + j].to_ascii_lowercase() != nb {
                 continue 'outer;
             }
         }
-        visit(start, start + needle.len());
+        if !visit(start, start + needle.len()) {
+            return true;
+        }
     }
+    true
 }
 
 /// Case-insensitive substring search used by the focused matcher tests.

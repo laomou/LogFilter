@@ -1,6 +1,6 @@
 use crate::capture_session::{CaptureSession, Event as CaptureEvent, StartError, StartOptions};
 use crate::config::{self, parse_color, Config};
-use crate::filter::FilterSpec;
+use crate::filter::{FilterSpec, WorkBudget};
 use crate::fonts::{bump_global_text_sizes, install_ui_font, list_user_font_stems};
 use crate::io::{
     file_changed_since, read_appended_checked, send_decoded_lines, send_utf8_lines,
@@ -2607,6 +2607,10 @@ fn page_row(
 /// that the table can only display as a truncated cell anyway.
 const HIGHLIGHT_TEXT_LIMIT: usize = 16 * 1024;
 
+/// Total matcher comparisons plus style-slot writes allowed for one cell.
+/// Distinct overlapping tokens can otherwise multiply work by line length.
+const HIGHLIGHT_WORK_LIMIT: usize = 1_048_576;
+
 /// Build a LayoutJob rendering `text` with highlight tokens as background spans
 /// and find tokens as thin-underlined spans. All tokens are matched case-insensitively.
 /// Only the display prefix is searched; an ellipsis marks omitted text.
@@ -2658,29 +2662,58 @@ fn build_highlighted(
     // Kelvin signs and one-to-many lowercase expansions behave identically.
     // The matcher maps folded byte ranges back to the original text.
     let matcher = crate::filter::CiText::new(text);
+    // Reserve half for Highlight when both styles are present so a pathological
+    // Highlight set cannot starve Find. Find may use whatever Highlight leaves.
+    let highlight_allowance = if highlights.is_empty() || finds.is_empty() {
+        HIGHLIGHT_WORK_LIMIT
+    } else {
+        HIGHLIGHT_WORK_LIMIT / 2
+    };
+    let highlight_budget = WorkBudget::new(highlight_allowance);
     let mut seen_highlights = HashSet::new();
     for (ti, tok) in highlights.iter().enumerate() {
+        if highlight_budget.remaining() == 0 {
+            break;
+        }
         if !seen_highlights.insert(tok.as_str()) {
             continue;
         }
-        matcher.for_each_range(tok, |start, end| {
+        if !highlight_budget.spend(1) {
+            break;
+        }
+        matcher.for_each_range(tok, &highlight_budget, |start, end| {
+            if !highlight_budget.spend(end - start) {
+                return false;
+            }
             let key = (start, end, ti);
             for slot in &mut highlight_at[start..end] {
                 if slot.is_none_or(|current| key < current) {
                     *slot = Some(key);
                 }
             }
+            true
         });
     }
+    let find_budget = WorkBudget::new(HIGHLIGHT_WORK_LIMIT - highlight_budget.spent());
     let mut seen_finds = HashSet::new();
     for tok in finds {
+        if find_budget.remaining() == 0 {
+            break;
+        }
         if !seen_finds.insert(tok.as_str()) {
             continue;
         }
-        matcher.for_each_range(tok, |start, end| {
+        if !find_budget.spend(1) {
+            break;
+        }
+        matcher.for_each_range(tok, &find_budget, |start, end| {
+            if !find_budget.spend(end - start) {
+                return false;
+            }
             for slot in &mut find_at[start..end] {
                 *slot = true;
             }
+            true
         });
     }
 
@@ -5063,6 +5096,61 @@ mod tests {
             Color32::from_rgb(255, 220, 0)
         );
         assert!(job.sections[0].format.underline.width > 0.0);
+    }
+
+    #[test]
+    fn distinct_overlapping_tokens_stay_within_highlight_work_budget() {
+        let text = "a".repeat(HIGHLIGHT_TEXT_LIMIT);
+        let highlights: Vec<String> = (1..=128).map(|len| "a".repeat(len)).collect();
+        crate::filter::reset_work_spent();
+
+        let job = build_highlighted(
+            &text,
+            &highlights,
+            &[],
+            Color32::WHITE,
+            FontId::monospace(14.0),
+            &[Color32::from_rgb(255, 220, 0)],
+        );
+
+        let spent = crate::filter::work_spent();
+        assert!(
+            spent <= HIGHLIGHT_WORK_LIMIT,
+            "overlapping tokens performed {spent} units of highlight work, above the {HIGHLIGHT_WORK_LIMIT} budget"
+        );
+        assert_eq!(job.text, text);
+        assert!(
+            job.sections
+                .iter()
+                .any(|section| section.format.background != Color32::TRANSPARENT),
+            "budgeted highlighting should still paint matches"
+        );
+    }
+
+    #[test]
+    fn pathological_highlights_do_not_starve_find_underlines() {
+        let text = "a".repeat(HIGHLIGHT_TEXT_LIMIT);
+        let highlights: Vec<String> = (1..=128).map(|len| "a".repeat(len)).collect();
+        let finds = vec!["a".to_string()];
+        crate::filter::reset_work_spent();
+
+        let job = build_highlighted(
+            &text,
+            &highlights,
+            &finds,
+            Color32::WHITE,
+            FontId::monospace(14.0),
+            &[Color32::from_rgb(255, 220, 0)],
+        );
+
+        assert!(crate::filter::work_spent() <= HIGHLIGHT_WORK_LIMIT);
+        assert!(
+            job.sections.iter().any(|section| {
+                section.format.underline.width > 0.0
+                    && section.format.background != Color32::TRANSPARENT
+            }),
+            "reserved Find budget should still apply underlines over pathological highlights"
+        );
     }
 
     #[test]
