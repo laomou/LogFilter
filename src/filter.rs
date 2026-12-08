@@ -92,6 +92,21 @@ pub(crate) struct CiText<'a> {
     origins: OnceCell<OriginMap>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static RANGE_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_range_scans() {
+    RANGE_SCANS.with(|scans| scans.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn range_scans() -> usize {
+    RANGE_SCANS.with(|scans| scans.get())
+}
+
 struct OriginMap {
     /// Original byte start for each folded byte, plus the EOF boundary.
     starts: Vec<usize>,
@@ -123,6 +138,8 @@ impl<'a> CiText<'a> {
     /// Overlapping matches are reported. A match that starts or ends inside a
     /// one-to-many lowercase expansion covers the whole original character.
     pub(crate) fn for_each_range(&self, needle: &str, mut visit: impl FnMut(usize, usize)) {
+        #[cfg(test)]
+        RANGE_SCANS.with(|scans| scans.set(scans.get() + 1));
         if needle.is_empty() {
             return;
         }
