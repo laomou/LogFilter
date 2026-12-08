@@ -2945,6 +2945,7 @@ impl eframe::App for App {
         self.ui_options_panel(ui);
         self.ui_status_bar(ui);
         self.ui_indicator(ui);
+        self.ui_detail_panel(ui);
         self.ui_table(ui);
         // Column picker popup (Excel-style) — an Area, shown on the context.
         self.render_picker(&ctx);
@@ -3327,6 +3328,37 @@ impl App {
                 });
             });
 
+            // Active filter chips keep the effective query visible and removable.
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("ACTIVE FILTERS").strong().small());
+                if self.ui.find_on && !self.ui.find.trim().is_empty() {
+                    if ui.small_button(format!("Find: {}  ×", self.ui.find.trim())).clicked() {
+                        self.ui.find_on = false;
+                        dirty = true;
+                    }
+                }
+                if self.ui.remove_on && !self.ui.remove.trim().is_empty() {
+                    if ui.small_button(format!("Exclude: {}  ×", self.ui.remove.trim())).clicked() {
+                        self.ui.remove_on = false;
+                        dirty = true;
+                    }
+                }
+                if self.ui.highlight_on && !self.ui.highlight.trim().is_empty() {
+                    if ui.small_button(format!("Highlight: {}  ×", self.ui.highlight.trim())).clicked() {
+                        self.ui.highlight_on = false;
+                    }
+                }
+                if self.ui.find_on || self.ui.remove_on || self.ui.highlight_on || self.ui.bookmarks_only {
+                    if ui.small_button("Clear all").clicked() {
+                        dirty |= self.ui.find_on || self.ui.remove_on || self.ui.bookmarks_only;
+                        self.ui.find_on = false;
+                        self.ui.remove_on = false;
+                        self.ui.highlight_on = false;
+                        self.ui.bookmarks_only = false;
+                    }
+                }
+            });
+
             // Row 3: platform → connector → command → device. The platform owns
             // its transport, so there is no separate automatic mode or transport picker.
             ui.horizontal_wrapped(|ui| {
@@ -3677,6 +3709,78 @@ impl App {
                 }
             });
         });
+    }
+
+    /// Inspect the selected log entry in a dedicated, resizable side panel.
+    /// The selected row is an index into the filtered view, not the source entries.
+    fn ui_detail_panel(&mut self, ui: &mut egui::Ui) {
+        let selected = {
+            let model = self.model.read_recover();
+            self.selected_rows
+                .iter()
+                .min()
+                .and_then(|row| model.filtered.get(*row))
+                .and_then(|index| model.entries.get(*index as usize))
+                .cloned()
+        };
+
+        egui::SidePanel::right("detail_panel")
+            .default_width(280.0)
+            .min_width(220.0)
+            .max_width(440.0)
+            .resizable(true)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.heading("DETAIL");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(entry) = &selected {
+                            if ui.small_button("Copy").clicked() {
+                                self.copy_text_to_clipboard(entry.raw(), 1);
+                            }
+                        }
+                    });
+                });
+                ui.separator();
+                if let Some(entry) = selected {
+                    egui::Grid::new("selected_log_details")
+                        .num_columns(2)
+                        .spacing([12.0, 8.0])
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new("Time").weak());
+                            ui.label(format!("{} {}", entry.date(), entry.time()).trim());
+                            ui.end_row();
+                            ui.label(egui::RichText::new("Level").weak());
+                            let level = entry.level.as_char();
+                            let level_color = match level {
+                                'E' | 'F' => Color32::from_rgb(235, 83, 83),
+                                'W' => Color32::from_rgb(235, 184, 65),
+                                'I' => Color32::from_rgb(83, 157, 235),
+                                _ => ui.visuals().text_color(),
+                            };
+                            ui.label(egui::RichText::new(level.to_string()).strong().color(level_color));
+                            ui.end_row();
+                            for (label, value) in [("PID", entry.pid()), ("TID", entry.tid()), ("UID", entry.uid()), ("Tag", entry.tag())] {
+                                if !value.is_empty() {
+                                    ui.label(egui::RichText::new(label).weak());
+                                    ui.label(value);
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.label(egui::RichText::new("MESSAGE").strong());
+                    egui::ScrollArea::vertical()
+                        .id_salt("selected_log_message")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add(egui::Label::new(entry.message()).wrap());
+                        });
+                } else {
+                    ui.add_space(8.0);
+                    ui.label(egui::RichText::new("Select a log row to inspect its fields.").weak());
+                }
+            });
     }
 
     fn ui_indicator(&mut self, ui: &mut egui::Ui) {
