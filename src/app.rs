@@ -4310,12 +4310,16 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    fn wait_until(mut ready: impl FnMut() -> bool) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    fn wait_until(ready: impl FnMut() -> bool) {
+        wait_until_with_timeout(Duration::from_secs(5), ready);
+    }
+
+    fn wait_until_with_timeout(timeout: Duration, mut ready: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + timeout;
         while !ready() {
             assert!(
                 std::time::Instant::now() < deadline,
-                "background work timed out"
+                "background work timed out after {timeout:?}"
             );
             thread::sleep(Duration::from_millis(5));
         }
@@ -4490,7 +4494,7 @@ mod tests {
             .write_all(b"01-01 00:00:00.000  1  2 I Tag: appended once\n")
             .unwrap();
         app.request_paged_page(1).unwrap();
-        wait_until(|| {
+        wait_until_with_timeout(Duration::from_secs(15), || {
             app.poll_paged();
             app.paged
                 .as_ref()
@@ -4499,7 +4503,7 @@ mod tests {
         // `retried` is set as soon as the replacement index starts building. Wait
         // for that index to finish before requesting its second page; otherwise a
         // slow rebuild can still reject page 1 as not indexed and never fall back.
-        wait_until(|| {
+        wait_until_with_timeout(Duration::from_secs(15), || {
             app.poll_paged();
             app.paged.as_ref().is_some_and(|paged| {
                 let progress = paged.progress();
@@ -4515,11 +4519,16 @@ mod tests {
             .write_all(b"01-01 00:00:00.000  1  2 I Tag: appended twice\n")
             .unwrap();
         app.request_paged_page(1).unwrap();
-        wait_until(|| {
+        wait_until_with_timeout(Duration::from_secs(15), || {
             app.poll_paged();
             app.paged.is_none()
         });
-        wait_until(|| app.model.read_recover().entries.len() == total as usize + 2);
+        // The fallback performs a second full streaming load. macOS CI can run
+        // this alongside other I/O-heavy tests, so give that work its own budget
+        // instead of treating a slow runner as a deadlock.
+        wait_until_with_timeout(Duration::from_secs(15), || {
+            app.model.read_recover().entries.len() == total as usize + 2
+        });
         app.clear();
         std::fs::remove_file(path).unwrap();
     }
