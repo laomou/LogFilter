@@ -193,6 +193,8 @@ pub struct Recording {
     pub preview_error: Mutex<Option<String>>,
     pub error_reported: AtomicBool,
     pub budget: Arc<DiskBudget>,
+    #[cfg(test)]
+    warning_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Recording {
@@ -211,7 +213,24 @@ impl Recording {
     }
 
     pub fn take_drain_warning(&self) -> bool {
-        self.drain.take_warning()
+        let warning = self.drain.take_warning();
+        self.after_warning_check();
+        warning
+    }
+
+    #[cfg(test)]
+    fn after_warning_check(&self) {
+        if let Some(hook) = self.warning_hook.lock_recover().take() {
+            hook();
+        }
+    }
+
+    #[cfg(not(test))]
+    fn after_warning_check(&self) {}
+
+    #[cfg(test)]
+    pub(crate) fn set_warning_hook(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.warning_hook.lock_recover() = Some(Box::new(hook));
     }
 }
 
@@ -260,6 +279,8 @@ impl Writer {
                             preview_error: Mutex::new(None),
                             error_reported: AtomicBool::new(false),
                             budget,
+                            #[cfg(test)]
+                            warning_hook: Mutex::new(None),
                         }),
                         file,
                     });

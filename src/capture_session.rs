@@ -319,12 +319,18 @@ impl CaptureSession {
             update.needs_poll |= !recorded.finished.load(Ordering::Acquire);
         }
         state.previous_recordings.retain(|recorded| {
-            if recorded.take_drain_warning() {
-                drain_warnings.push(recorded.path.display().to_string());
-            }
             if !recorded.finished.load(Ordering::Acquire) {
+                // Check completion first: a warning published together with the
+                // final write must remain observable on a later poll rather
+                // than being discarded with this recording's retirement.
+                if recorded.take_drain_warning() {
+                    drain_warnings.push(recorded.path.display().to_string());
+                }
                 update.needs_poll = true;
                 return true;
+            }
+            if recorded.take_drain_warning() {
+                drain_warnings.push(recorded.path.display().to_string());
             }
             if !recorded.error_reported.swap(true, Ordering::Relaxed) {
                 if let Some(error) = recorded.error.lock_recover().clone() {
@@ -955,6 +961,35 @@ mod tests {
 
         f.capture.retire(&f.view);
         assert!(f.poll().events.is_empty());
+        assert!(f.capture.state.previous_recordings.is_empty());
+    }
+
+    #[test]
+    fn retired_drain_warning_survives_finish_racing_the_warning_check() {
+        let mut f = Fixture::new();
+        let writer =
+            recording::Writer::create_with_budget(&f.root, recording::DiskBudget::new(0)).unwrap();
+        let recorded = writer.state.clone();
+        f.capture.state.previous_recordings.push(recorded.clone());
+        let hook = recorded.clone();
+        recorded.set_warning_hook(move || {
+            hook.drain.request(std::time::Duration::ZERO);
+            assert!(hook.drain.cancel_if_expired());
+            hook.finished.store(true, Ordering::Release);
+        });
+
+        let first = f.poll();
+        let second = f.poll();
+        let warnings = first
+            .events
+            .into_iter()
+            .chain(second.events)
+            .filter(|event| matches!(event, Event::RecordingDrainTimedOut(_)))
+            .count();
+        assert_eq!(
+            warnings, 1,
+            "a finish racing the check must not erase the warning"
+        );
         assert!(f.capture.state.previous_recordings.is_empty());
     }
 
