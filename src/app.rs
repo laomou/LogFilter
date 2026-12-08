@@ -24,7 +24,7 @@ use egui::text::LayoutJob;
 use egui::{Color32, FontId, TextFormat};
 use egui_extras::{Column, TableBuilder};
 use egui_i18n::tr;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -2683,54 +2683,79 @@ fn build_highlighted(
 
     hits.sort_by_key(|h| (h.start, h.end));
 
-    // Merge overlaps while retaining both visual styles and the first highlight color.
-    let mut merged: Vec<Hit> = Vec::new();
-    for h in hits {
-        if let Some(last) = merged.last_mut() {
-            if h.start < last.end {
-                last.end = last.end.max(h.end);
-                if last.highlight.is_none() {
-                    last.highlight = h.highlight;
-                }
-                last.find |= h.find;
-                continue;
-            }
+    // Sweep every match endpoint so each layout section has one exact style.
+    // Background precedence is the first active Highlight in sorted hit order
+    // (start, then end, then configured token order); Find is independent.
+    let mut events = Vec::with_capacity(hits.len().saturating_mul(2));
+    for (order, hit) in hits.iter().enumerate() {
+        if hit.start == hit.end {
+            continue;
         }
-        merged.push(h);
+        events.push((hit.start, true, order));
+        events.push((hit.end, false, order));
     }
+    // Ends sort before starts at the same byte position, so adjacent spans do
+    // not inherit each other's styles at their shared boundary.
+    events.sort_unstable_by_key(|&(position, starts, order)| (position, starts, order));
 
     let base = TextFormat {
         color: fg,
         font_id: font.clone(),
         ..Default::default()
     };
+    let mut active_highlights: BTreeSet<(usize, usize, usize)> = BTreeSet::new();
+    let mut active_finds = 0usize;
     let mut cursor = 0;
-    for hit in merged {
-        let (s, e) = (hit.start, hit.end);
-        if s > cursor {
-            job.append(&text[cursor..s], 0.0, base.clone());
-        }
-        let mut fmt = base.clone();
-        if let Some(hi) = hit.highlight {
-            if !highlight_palette.is_empty() {
-                let bg = highlight_palette[hi % highlight_palette.len()];
-                fmt.background = bg;
-                let lum = bg.r() as u32 * 299 + bg.g() as u32 * 587 + bg.b() as u32 * 114;
-                fmt.color = if lum > 128_000 {
-                    Color32::BLACK
+    let mut event_index = 0;
+    while event_index < events.len() {
+        let position = events[event_index].0;
+        if position > cursor {
+            let mut fmt = base.clone();
+            if let Some((_, _, order)) = active_highlights.first() {
+                let hi = hits[*order]
+                    .highlight
+                    .expect("active highlight hits carry a palette index");
+                if !highlight_palette.is_empty() {
+                    let bg = highlight_palette[hi % highlight_palette.len()];
+                    fmt.background = bg;
+                    let lum = bg.r() as u32 * 299 + bg.g() as u32 * 587 + bg.b() as u32 * 114;
+                    fmt.color = if lum > 128_000 {
+                        Color32::BLACK
+                    } else {
+                        Color32::WHITE
+                    };
                 } else {
-                    Color32::WHITE
-                };
-            } else {
-                // Preserve the existing underline fallback when no highlight color exists.
+                    // Preserve the existing underline fallback when no highlight color exists.
+                    fmt.underline = egui::Stroke::new(0.5, fg);
+                }
+            }
+            if active_finds > 0 {
                 fmt.underline = egui::Stroke::new(0.5, fg);
             }
+            job.append(&text[cursor..position], 0.0, fmt);
+            cursor = position;
         }
-        if hit.find {
-            fmt.underline = egui::Stroke::new(0.5, fg);
+
+        while event_index < events.len() && events[event_index].0 == position {
+            let (_, starts, order) = events[event_index];
+            let hit = hits[order];
+            if starts {
+                if hit.highlight.is_some() {
+                    active_highlights.insert((hit.start, hit.end, order));
+                }
+                if hit.find {
+                    active_finds += 1;
+                }
+            } else {
+                if hit.highlight.is_some() {
+                    active_highlights.remove(&(hit.start, hit.end, order));
+                }
+                if hit.find {
+                    active_finds -= 1;
+                }
+            }
+            event_index += 1;
         }
-        job.append(&text[s..e], 0.0, fmt);
-        cursor = e;
     }
     if cursor < text.len() {
         job.append(&text[cursor..], 0.0, base.clone());
@@ -5077,8 +5102,53 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_find_and_highlight_spans_keep_both_styles_in_either_order() {
-        for (highlight, find) in [("cde", "def"), ("def", "cde")] {
+    fn partial_find_highlight_overlap_splits_styles_at_endpoints() {
+        let job = build_highlighted(
+            "abc",
+            &["bc".into()],
+            &["ab".into()],
+            Color32::WHITE,
+            FontId::monospace(14.0),
+            &[Color32::from_rgb(255, 220, 0)],
+        );
+        let background = Color32::from_rgb(255, 220, 0);
+        for (text, highlighted, found) in
+            [("a", false, true), ("b", true, true), ("c", true, false)]
+        {
+            let section = job
+                .sections
+                .iter()
+                .find(|section| {
+                    &job.text[section.byte_range.start.0..section.byte_range.end.0] == text
+                })
+                .unwrap_or_else(|| panic!("partial overlap should split out {text}"));
+            assert_eq!(
+                section.format.background == background,
+                highlighted,
+                "background for {text}"
+            );
+            assert_eq!(
+                section.format.underline.width > 0.0,
+                found,
+                "underline for {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_find_and_highlight_spans_split_without_style_bleed_in_either_order() {
+        for (highlight, find, expected) in [
+            (
+                "cde",
+                "def",
+                [("c", true, false), ("de", true, true), ("f", false, true)],
+            ),
+            (
+                "def",
+                "cde",
+                [("c", false, true), ("de", true, true), ("f", true, false)],
+            ),
+        ] {
             let job = build_highlighted(
                 "abcdef",
                 &[highlight.into()],
@@ -5087,23 +5157,26 @@ mod tests {
                 FontId::monospace(14.0),
                 &[Color32::from_rgb(255, 220, 0)],
             );
-
-            let section = job
-                .sections
-                .iter()
-                .find(|section| {
-                    &job.text[section.byte_range.start.0..section.byte_range.end.0] == "cdef"
-                })
-                .expect("overlapping spans should merge into one layout section");
-            assert_eq!(
-                section.format.background,
-                Color32::from_rgb(255, 220, 0),
-                "Highlight background must survive regardless of match order"
-            );
-            assert!(
-                section.format.underline.width > 0.0,
-                "Find underline must survive regardless of match order"
-            );
+            let background = Color32::from_rgb(255, 220, 0);
+            for (text, highlighted, found) in expected {
+                let section = job
+                    .sections
+                    .iter()
+                    .find(|section| {
+                        &job.text[section.byte_range.start.0..section.byte_range.end.0] == text
+                    })
+                    .unwrap_or_else(|| panic!("overlap should split out {text}"));
+                assert_eq!(
+                    section.format.background == background,
+                    highlighted,
+                    "background for {text} must not bleed outside Highlight"
+                );
+                assert_eq!(
+                    section.format.underline.width > 0.0,
+                    found,
+                    "underline for {text} must not bleed outside Find"
+                );
+            }
         }
     }
 
