@@ -4478,11 +4478,15 @@ mod tests {
                 .as_ref()
                 .is_some_and(|paged| paged.progress().retried)
         });
-        // The rebuilt index serves pages again.
+        // `retried` is set as soon as the replacement index starts building. Wait
+        // for that index to finish before requesting its second page; otherwise a
+        // slow rebuild can still reject page 1 as not indexed and never fall back.
         wait_until(|| {
             app.poll_paged();
-            app.paged.is_some()
-                && app.model.read_recover().entries.len() == paged_file::CHECKPOINT_ROWS as usize
+            app.paged.as_ref().is_some_and(|paged| {
+                let progress = paged.progress();
+                progress.retried && progress.complete && !progress.loading
+            }) && app.model.read_recover().entries.len() == paged_file::CHECKPOINT_ROWS as usize
         });
 
         // Second change: the file is still being written, so paging gives up.
