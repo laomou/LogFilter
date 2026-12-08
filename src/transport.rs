@@ -306,26 +306,323 @@ pub fn binary_path(
     Ok(PathBuf::from(&config.bin))
 }
 
+#[cfg(test)]
+thread_local! {
+    static DEVICE_LIST_LIMITS: std::cell::Cell<Option<(std::time::Duration, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn with_device_list_limits<T>(
+    timeout: std::time::Duration,
+    max_output: usize,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Reset;
+
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DEVICE_LIST_LIMITS.with(|limits| limits.set(None));
+        }
+    }
+
+    DEVICE_LIST_LIMITS.with(|limits| limits.set(Some((timeout, max_output))));
+    let _reset = Reset;
+    f()
+}
+
+/// Device enumeration is a short helper probe, not a capture session. A
+/// wedged connector must not keep the UI worker alive forever, and a broken
+/// connector must not be able to grow the process without bound.
+const DEVICE_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const DEVICE_LIST_MAX_OUTPUT: usize = 1024 * 1024;
+const DEVICE_LIST_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
+
+fn device_list_limits() -> (std::time::Duration, usize) {
+    #[cfg(test)]
+    if let Some(limits) = DEVICE_LIST_LIMITS.with(|limits| limits.get()) {
+        return limits;
+    }
+    (DEVICE_LIST_TIMEOUT, DEVICE_LIST_MAX_OUTPUT)
+}
+
+#[derive(Default)]
+struct DeviceListOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    retained: usize,
+    max_output: usize,
+    exceeded: bool,
+}
+
+impl DeviceListOutput {
+    fn new(max_output: usize) -> Self {
+        Self {
+            max_output,
+            ..Self::default()
+        }
+    }
+
+    fn push(&mut self, stdout: bool, bytes: &[u8]) {
+        let remaining = self.max_output.saturating_sub(self.retained);
+        let count = bytes.len().min(remaining);
+        let target = if stdout {
+            &mut self.stdout
+        } else {
+            &mut self.stderr
+        };
+        target.extend_from_slice(&bytes[..count]);
+        self.retained += count;
+        if count < bytes.len() {
+            self.exceeded = true;
+        }
+    }
+}
+
+trait DevicePipe: Read {
+    /// Read currently available bytes without waiting for more. Some(0) is
+    /// EOF; None means the pipe is still open but temporarily empty.
+    fn read_available(&mut self, buf: &mut [u8]) -> std::io::Result<Option<usize>>;
+}
+
+macro_rules! impl_device_pipe {
+    ($($ty:ty),* $(,)?) => {$(
+        impl DevicePipe for $ty {
+            fn read_available(&mut self, buf: &mut [u8]) -> std::io::Result<Option<usize>> {
+                read_device_pipe_available(self, buf)
+            }
+        }
+    )*};
+}
+
+impl_device_pipe!(std::process::ChildStdout, std::process::ChildStderr);
+
+#[cfg(unix)]
+fn read_device_pipe_available<R: Read>(
+    pipe: &mut R,
+    buf: &mut [u8],
+) -> std::io::Result<Option<usize>> {
+    match pipe.read(buf) {
+        Ok(0) => Ok(Some(0)),
+        Ok(count) => Ok(Some(count)),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(Some(0)),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+fn make_device_pipe_nonblocking<R: std::os::fd::AsRawFd>(pipe: &R) -> std::io::Result<()> {
+    let fd = pipe.as_raw_fd();
+    // SAFETY: fd belongs to the live pipe and F_GETFL does not mutate it.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fd belongs to the live pipe and flags includes its current mode.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn read_device_pipe_available<R: Read + std::os::windows::io::AsRawHandle>(
+    pipe: &mut R,
+    buf: &mut [u8],
+) -> std::io::Result<Option<usize>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+    let mut available = 0u32;
+    // SAFETY: the pipe owns a valid handle and available is writable.
+    let ok = unsafe {
+        PeekNamedPipe(
+            pipe.as_raw_handle(),
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            &mut available,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
+            return Ok(Some(0));
+        }
+        return Err(error);
+    }
+    if available == 0 {
+        return Ok(None);
+    }
+    let count = (available as usize).min(buf.len());
+    pipe.read(&mut buf[..count]).map(Some)
+}
+
+#[cfg(windows)]
+fn make_device_pipe_nonblocking<R>(_pipe: &R) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_device_pipe_available<R: Read>(
+    pipe: &mut R,
+    buf: &mut [u8],
+) -> std::io::Result<Option<usize>> {
+    pipe.read(buf).map(Some)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn make_device_pipe_nonblocking<R>(_pipe: &R) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn drain_device_pipe<P: DevicePipe>(
+    pipe: &mut P,
+    output: &mut DeviceListOutput,
+    stdout: bool,
+    open: &mut bool,
+    buf: &mut [u8],
+) -> std::io::Result<()> {
+    while *open && !output.exceeded {
+        match pipe.read_available(buf)? {
+            Some(0) => *open = false,
+            Some(count) => output.push(stdout, &buf[..count]),
+            None => break,
+        }
+    }
+    Ok(())
+}
+
 pub fn list_devices(
     transport: impl Into<TransportConfig>,
     override_path: Option<&str>,
 ) -> Result<Vec<String>> {
     let config = transport.into();
     let bin = config.bin.clone();
-    let out = transport_command(&config, override_path)?
+    let (timeout, max_output) = device_list_limits();
+    let mut command = transport_command(&config, override_path)?;
+    command
         .args(&config.list_args)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let child = command
+        .spawn()
         .map_err(|e| anyhow!("failed to spawn {bin}: {e} (is {bin} on PATH?)"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
+    let mut guard = ChildGuard::new(child);
+    let child = guard.get();
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("failed to capture {bin} enumeration stdout"))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("failed to capture {bin} enumeration stderr"))?;
+    make_device_pipe_nonblocking(&stdout)
+        .and_then(|_| make_device_pipe_nonblocking(&stderr))
+        .map_err(|e| anyhow!("failed to prepare {bin} enumeration pipes: {e}"))?;
+
+    let mut output = DeviceListOutput::new(max_output);
+    let mut stdout_open = true;
+    let mut stderr_open = true;
+    let mut buf = [0u8; 8192];
+    let started = std::time::Instant::now();
+    let mut status = None;
+    let mut read_error = None;
+    loop {
+        if let Err(error) =
+            drain_device_pipe(&mut stdout, &mut output, true, &mut stdout_open, &mut buf)
+        {
+            read_error = Some(error);
+            break;
+        }
+        if let Err(error) =
+            drain_device_pipe(&mut stderr, &mut output, false, &mut stderr_open, &mut buf)
+        {
+            read_error = Some(error);
+            break;
+        }
+        if output.exceeded {
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(exit)) => {
+                status = Some(exit);
+                break;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                read_error = Some(error);
+                break;
+            }
+        }
+        if started.elapsed() >= timeout {
+            break;
+        }
+        thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let timed_out = status.is_none() && read_error.is_none() && !output.exceeded;
+    if timed_out || output.exceeded || read_error.is_some() {
+        let _ = child.kill();
+        let _ = child.wait();
+    } else if status.is_some() {
+        // The direct child may have exited while a descendant still holds a
+        // pipe. Drain briefly, then close our ends rather than waiting forever.
+        let deadline = std::time::Instant::now() + DEVICE_LIST_DRAIN_GRACE;
+        while (stdout_open || stderr_open)
+            && !output.exceeded
+            && std::time::Instant::now() < deadline
+        {
+            let before = output.retained;
+            if let Err(error) =
+                drain_device_pipe(&mut stdout, &mut output, true, &mut stdout_open, &mut buf)
+            {
+                read_error = Some(error);
+                break;
+            }
+            if let Err(error) =
+                drain_device_pipe(&mut stderr, &mut output, false, &mut stderr_open, &mut buf)
+            {
+                read_error = Some(error);
+                break;
+            }
+            if output.retained == before {
+                thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+    }
+    drop(stdout);
+    drop(stderr);
+
+    if let Some(error) = read_error {
+        return Err(anyhow!("failed to read {bin} enumeration output: {error}"));
+    }
+    if timed_out {
+        return Err(anyhow!(
+            "{bin} device enumeration timed out after {timeout:?}"
+        ));
+    }
+    if output.exceeded {
+        return Err(anyhow!(
+            "{bin} device enumeration output limit exceeded ({max_output} bytes); connector stopped"
+        ));
+    }
+    let status = status.expect("enumeration ends only after exit, timeout, or failure");
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(anyhow!(
             "{bin} {} exited with {:?}: {}",
             config.list_args.join(" "),
-            out.status.code(),
+            status.code(),
             stderr.trim()
         ));
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = String::from_utf8_lossy(&output.stdout);
     if let Some(line) = text.lines().map(str::trim).find(|line| {
         config
             .stdout_error_prefixes
@@ -1207,6 +1504,162 @@ mod tests {
 
     fn wait_for_reap(session: &mut Session) {
         wait_until(|| session.try_reap().unwrap());
+    }
+
+    const DEVICE_LIST_HELPER_PID_ENV: &str = "LOGFILTER_DEVICE_LIST_HELPER_PID";
+    static DEVICE_LIST_HELPER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn device_list_helper_config(test_name: &str) -> TransportConfig {
+        TransportConfig {
+            bin: std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            args: Vec::new(),
+            list_args: vec![
+                "--exact".into(),
+                format!("transport::tests::{test_name}"),
+                "--ignored".into(),
+                "--quiet".into(),
+            ],
+            device_flag: "-s".into(),
+            list_format: ListFormat::Lines,
+            stdout_error_prefixes: Vec::new(),
+            list_ignore_prefixes: Vec::new(),
+        }
+    }
+
+    fn record_device_helper_pid() {
+        let Ok(path) = std::env::var(DEVICE_LIST_HELPER_PID_ENV) else {
+            return;
+        };
+        std::fs::write(path, std::process::id().to_string()).unwrap();
+    }
+
+    fn read_device_helper_pid(path: &std::path::Path) -> Option<i32> {
+        std::fs::read_to_string(path).ok()?.trim().parse().ok()
+    }
+
+    fn device_helper_is_running(pid: i32) -> bool {
+        // SAFETY: pid is published by the helper process spawned by this test.
+        unsafe {
+            libc::kill(pid, 0) == 0
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        }
+    }
+
+    fn kill_device_helper(pid: i32) {
+        // SAFETY: pid is published by the helper process spawned by this test.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+
+    struct DeviceHelperCleanup {
+        pid_path: std::path::PathBuf,
+    }
+
+    impl Drop for DeviceHelperCleanup {
+        fn drop(&mut self) {
+            if let Some(pid) = read_device_helper_pid(&self.pid_path) {
+                if device_helper_is_running(pid) {
+                    kill_device_helper(pid);
+                }
+            }
+            let _ = std::fs::remove_file(&self.pid_path);
+        }
+    }
+
+    fn run_device_list_helper(
+        test_name: &str,
+        timeout: std::time::Duration,
+        max_output: usize,
+    ) -> std::result::Result<Vec<String>, String> {
+        let _guard = DEVICE_LIST_HELPER_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let pid_path = gate_path("device_list_helper");
+        let _ = std::fs::remove_file(&pid_path);
+        let cleanup = DeviceHelperCleanup {
+            pid_path: pid_path.clone(),
+        };
+        let config = device_list_helper_config(test_name);
+        std::env::set_var(DEVICE_LIST_HELPER_PID_ENV, &pid_path);
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let worker = thread::spawn(move || {
+            let result =
+                with_device_list_limits(timeout, max_output, || list_devices(&config, None));
+            let _ = tx.send(result.map_err(|error| error.to_string()));
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(3));
+        std::env::remove_var(DEVICE_LIST_HELPER_PID_ENV);
+        if result.is_err() {
+            if let Some(pid) = read_device_helper_pid(&pid_path) {
+                kill_device_helper(pid);
+            }
+        }
+        let result = result.expect("list_devices exceeded the test safety deadline");
+        worker.join().unwrap();
+        let pid = read_device_helper_pid(&pid_path).expect("helper did not publish its pid");
+        assert!(
+            !device_helper_is_running(pid),
+            "enumeration must terminate and reap its child"
+        );
+        drop(cleanup);
+        result
+    }
+
+    #[test]
+    #[ignore = "spawned by the device enumeration regression tests"]
+    fn helper_device_list_stall() {
+        record_device_helper_pid();
+        thread::sleep(std::time::Duration::from_secs(30));
+    }
+
+    #[test]
+    #[ignore = "spawned by the device enumeration regression tests"]
+    fn helper_device_list_flood() {
+        use std::io::Write;
+
+        record_device_helper_pid();
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut stdout = std::io::stdout().lock();
+        let mut stderr = std::io::stderr().lock();
+        for _ in 0..128 {
+            stdout.write_all(&chunk).unwrap();
+            stderr.write_all(&chunk).unwrap();
+        }
+        stdout.flush().unwrap();
+        stderr.flush().unwrap();
+        thread::sleep(std::time::Duration::from_secs(30));
+    }
+
+    #[test]
+    fn device_list_times_out_and_reaps_a_stalled_helper() {
+        let error = run_device_list_helper(
+            "helper_device_list_stall",
+            std::time::Duration::from_millis(500),
+            1024,
+        )
+        .expect_err("a stalled connector must time out");
+        assert!(
+            error.contains("timed out"),
+            "unexpected diagnostic: {error}"
+        );
+    }
+
+    #[test]
+    fn device_list_caps_output_and_reaps_a_flooding_helper() {
+        let error = run_device_list_helper(
+            "helper_device_list_flood",
+            std::time::Duration::from_secs(2),
+            1024,
+        )
+        .expect_err("a flooding connector must hit the output limit");
+        assert!(
+            error.contains("output limit"),
+            "unexpected diagnostic: {error}"
+        );
     }
 
     #[test]
