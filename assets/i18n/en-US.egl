@@ -1,6 +1,5 @@
 # en-US translations for LogFilter
 invalid_line = Enter a positive line number.
-view_full_log = View full log
 indicator_hover = Left: blue bookmarks; right: red errors. Click or drag to navigate filtered logs.
 clear_preview_hover = Clear preview only; recorded files are preserved.
 m_file = File
@@ -86,10 +85,8 @@ filter_this = Filter this column...
 hide_this = Hide this column
 copy_tag = Copy tag
 add_show_tag = Add to Show tag filter
-add_remove_tag = Add to Remove tag filter
 copy_message = Copy message
 copy_row = Copy row
-about_status = LogFilter — Rust port
 
 # keyboard shortcuts window
 sh_find = Focus Find box
@@ -106,7 +103,7 @@ shortcuts_help = F2/F3 bookmarks · Ctrl/Cmd+F2 toggle bookmark · Ctrl/Cmd+C co
 sh_double_click_lbl = Double-click
 sh_double_click = Toggle bookmark
 sh_alt_click_lbl = Alt+click
-sh_alt_click = Show only this tag / exclude this tag
+sh_alt_click = Show only this tag
 
 # formatted status messages
 status_loaded = Loaded {path} — {n} lines

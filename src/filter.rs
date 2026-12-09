@@ -10,11 +10,6 @@ pub struct FilterSpec {
     pub allowed_pids: Option<HashSet<String>>,
     pub allowed_tids: Option<HashSet<String>>,
     pub allowed_tags: Option<HashSet<String>>,
-    /// Tags explicitly excluded via Alt+right-click. Takes effect even when
-    /// `allowed_tags` is None (all-pass), so newly streamed tags are also
-    /// excluded without needing to snapshot the full tag set at click time.
-    pub disallowed_tags: HashSet<String>,
-
     pub find: Vec<String>,
     pub remove: Vec<String>,
 
@@ -27,7 +22,6 @@ impl FilterSpec {
             && self.allowed_pids.is_none()
             && self.allowed_tids.is_none()
             && self.allowed_tags.is_none()
-            && self.disallowed_tags.is_empty()
             && self.find.is_empty()
             && self.remove.is_empty()
             && !self.bookmarks_only
@@ -61,9 +55,6 @@ impl FilterSpec {
             if !set.contains(entry.tag()) {
                 return false;
             }
-        }
-        if !self.disallowed_tags.is_empty() && self.disallowed_tags.contains(entry.tag()) {
-            return false;
         }
         if self.bookmarks_only && !bookmarks.contains(&entry_idx) {
             return false;
@@ -429,29 +420,6 @@ mod tests {
         assert!(spec.matches(&entry, 0, &hs));
         let other = LogEntry::from_fields("", "", LevelMask::I, "1", "999", "T", "m");
         assert!(!spec.matches(&other, 0, &hs));
-    }
-
-    #[test]
-    fn disallowed_tags_rejects() {
-        let spec = FilterSpec {
-            disallowed_tags: ["BAD".into()].into(),
-            ..Default::default()
-        };
-        let hs = HashSet::new();
-        assert!(!spec.matches(&e("m", "BAD", LevelMask::I), 0, &hs));
-        assert!(spec.matches(&e("m", "OK", LevelMask::I), 0, &hs));
-    }
-
-    #[test]
-    fn disallowed_plus_allowed_tags() {
-        let spec = FilterSpec {
-            allowed_tags: Some(["A".into(), "B".into()].into()),
-            disallowed_tags: ["B".into()].into(),
-            ..Default::default()
-        };
-        let hs = HashSet::new();
-        assert!(spec.matches(&e("m", "A", LevelMask::I), 0, &hs));
-        assert!(!spec.matches(&e("m", "B", LevelMask::I), 0, &hs));
     }
 
     #[test]

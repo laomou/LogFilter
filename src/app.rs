@@ -61,14 +61,6 @@ struct DeviceRefresh {
     rx: Receiver<Result<Vec<String>, String>>,
 }
 
-// One owned record only: never retain a page or resolve a stale row index.
-struct FullLog {
-    entry: crate::model::LogEntry,
-    fields: Vec<(String, String)>,
-    row_text: String,
-    source_epoch: u64,
-}
-
 // Reserve a group's measured size before rendering it so a wrapped parent can
 // move the whole group to the next line rather than clip its final controls.
 fn toolbar_group(ui: &mut egui::Ui, salt: &str, estimate: f32, add: impl FnOnce(&mut egui::Ui)) {
@@ -119,7 +111,6 @@ pub struct App {
     pub model: LogView,
     pub status: String,
     platform_error: Option<String>,
-    full_log: Option<FullLog>,
     field_widths: std::collections::HashMap<String, f32>,
     pub ui: UiState,
 
@@ -243,9 +234,6 @@ pub struct UiState {
     pub allowed_pids: Option<std::collections::HashSet<String>>,
     pub allowed_tids: Option<std::collections::HashSet<String>>,
     pub allowed_tags: Option<std::collections::HashSet<String>>,
-    /// Tags explicitly excluded via Alt+right-click — applied even when
-    /// `allowed_tags` is None so newly streamed tags are also blocked.
-    pub disallowed_tags: std::collections::HashSet<String>,
     pub allowed_levels: Option<LevelMask>,
 
     // Encoding (set via Encoding menu)
@@ -262,6 +250,9 @@ pub struct UiState {
 
     // Picker panel state (open only when Some).
     pub picker: Option<PickerState>,
+
+    // Help → About modal.
+    pub show_about: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -326,7 +317,6 @@ impl UiState {
             allowed_pids: None,
             allowed_tids: None,
             allowed_tags: None,
-            disallowed_tags: std::collections::HashSet::new(),
             allowed_levels: None,
             encoding: cfg.view.encoding.clone(),
             hidden_columns: cfg
@@ -335,6 +325,7 @@ impl UiState {
             goto_line: String::new(),
             bookmarks_only: false,
             picker: None,
+            show_about: false,
         }
     }
 
@@ -373,7 +364,6 @@ impl UiState {
             allowed_pids: self.allowed_pids.clone(),
             allowed_tids: self.allowed_tids.clone(),
             allowed_tags: self.allowed_tags.clone(),
-            disallowed_tags: self.disallowed_tags.clone(),
             find: if self.find_on {
                 FilterSpec::tokens(&self.find)
             } else {
@@ -502,7 +492,6 @@ impl App {
         }
         let mut app = Self {
             platform_error,
-            full_log: None,
             field_widths: std::collections::HashMap::new(),
             cfg,
             model,
@@ -1260,7 +1249,6 @@ impl App {
         }
     }
     fn clear(&mut self) {
-        self.full_log = None;
         let had_paged = self.paged.take().is_some();
         if had_paged {
             self.status = tr!("status_cleared_paged");
@@ -1321,7 +1309,6 @@ impl App {
         self.ui.allowed_pids = None;
         self.ui.allowed_tids = None;
         self.ui.allowed_tags = None;
-        self.ui.disallowed_tags.clear();
         self.ui.allowed_levels = None;
     }
 
@@ -1383,7 +1370,6 @@ impl App {
             .map_err(|e| anyhow!(e))?;
         let path = self.model.read_recover().file_path.clone();
         self.capture.reparse(&self.model, parser)?;
-        self.full_log = None;
         // A failed reopen must not later publish pages parsed with the old rules.
         self.paged = None;
         let transport_changed = self.transport != transport;
@@ -1771,20 +1757,6 @@ impl App {
         self.notify_filter();
     }
 
-    /// Alt+right-click on a Tag cell → exclude this tag.
-    fn add_remove_tag(&mut self, tag: &str) {
-        if tag.is_empty() {
-            return;
-        }
-        // Add to the blacklist; also remove from allowed_tags if it's an explicit
-        // allowlist so the two sets stay consistent.
-        self.ui.disallowed_tags.insert(tag.to_string());
-        if let Some(ref mut set) = self.ui.allowed_tags {
-            set.remove(tag);
-        }
-        self.notify_filter();
-    }
-
     /// Reuse an active probe only for the same backend. Dropping an obsolete
     /// receiver prevents its result from overwriting the new backend's devices.
     fn refresh_devices(&mut self, ctx: egui::Context) {
@@ -2112,13 +2084,6 @@ impl App {
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         use egui::{Key, KeyboardShortcut, Modifiers};
 
-        if self.full_log.is_some() {
-            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-                self.full_log = None;
-            }
-            // The reader owns keyboard input, not the underlying table selection.
-            return;
-        }
         let cmd = Modifiers::COMMAND;
         let shortcut = |key| KeyboardShortcut::new(cmd, key);
 
@@ -2387,10 +2352,7 @@ impl App {
                             match picker.col {
                                 PickerCol::Pid => self.ui.allowed_pids = None,
                                 PickerCol::Tid => self.ui.allowed_tids = None,
-                                PickerCol::Tag => {
-                                    self.ui.allowed_tags = None;
-                                    self.ui.disallowed_tags.clear();
-                                }
+                                PickerCol::Tag => self.ui.allowed_tags = None,
                                 PickerCol::Level => self.ui.allowed_levels = None,
                             }
                             close = true;
@@ -2448,16 +2410,7 @@ impl App {
             match picker.col {
                 PickerCol::Pid => self.ui.allowed_pids = Some(selected.clone()),
                 PickerCol::Tid => self.ui.allowed_tids = Some(selected.clone()),
-                PickerCol::Tag => {
-                    // Keep disallowed_tags in sync: anything visible in the picker
-                    // but not selected is explicitly excluded.
-                    self.ui.disallowed_tags = options
-                        .iter()
-                        .map(|(k, _)| k.clone())
-                        .filter(|k| !selected.contains(k))
-                        .collect();
-                    self.ui.allowed_tags = Some(selected.clone());
-                }
+                PickerCol::Tag => self.ui.allowed_tags = Some(selected.clone()),
                 PickerCol::Level => {
                     self.ui.allowed_levels = level_mask_from_selection(&selected);
                 }
@@ -3057,7 +3010,7 @@ impl eframe::App for App {
         self.ui_table(ui);
         // Column picker popup (Excel-style) — an Area, shown on the context.
         self.render_picker(&ctx);
-        self.ui_full_log(&ctx);
+        self.ui_about(&ctx);
 
         // Drag-drop
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
@@ -3139,6 +3092,58 @@ impl App {
         }
     }
 
+    fn ui_about(&mut self, ctx: &egui::Context) {
+        if !self.ui.show_about {
+            return;
+        }
+
+        // Use a regular Window so the dialog gets the standard title-bar close
+        // button, but put it above an interactive modal backdrop to block the
+        // underlying UI.
+        let id = egui::Id::unique("about_dialog");
+        let was_open = ctx.data(|data| data.get_temp::<bool>(id.with("was_open")).unwrap_or(false));
+        let backdrop_id = id.with("about_backdrop");
+        let layer = egui::LayerId::new(egui::Order::Foreground, backdrop_id);
+        ctx.memory_mut(|mem| mem.set_modal_layer(layer));
+
+        let rect = ctx.content_rect();
+        let backdrop = egui::Area::new(backdrop_id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.min)
+            .default_size(rect.size())
+            .sense(egui::Sense::click())
+            .show(ctx, |ui| {
+                ui.allocate_response(rect.size(), egui::Sense::click())
+            });
+        ctx.layer_painter(layer)
+            .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(100));
+
+        let mut open = true;
+        egui::Window::new(tr!("about"))
+            .id(id)
+            .order(egui::Order::Foreground)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .collapsible(false)
+            .resizable(false)
+            .movable(false)
+            .default_size(egui::vec2(420.0, 200.0))
+            .show(ctx, |ui| {
+                ui.heading("LogFilter");
+                ui.label(format!("v{}", env!("CARGO_PKG_VERSION")));
+                ui.hyperlink_to(
+                    "https://github.com/laomou/LogFilter",
+                    "github.com/laomou/LogFilter",
+                );
+            });
+
+        let clicked_outside = was_open && backdrop.inner.clicked();
+        let escape = !egui::Popup::is_any_open(ctx)
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        self.ui.show_about = open && !clicked_outside && !escape;
+        ctx.data_mut(|data| data.insert_temp(id.with("was_open"), self.ui.show_about));
+    }
+
     fn sync_config_from_view(&mut self) {
         self.ui.write_back(&mut self.cfg);
         if let Some(size) = self.last_window_size {
@@ -3153,7 +3158,7 @@ impl App {
 
     fn ui_menu_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        // Menu bar — File · Format · View · Encoding
+        // Menu bar — File · Format · View · Encoding · Help
         let mut recent_open: Option<PathBuf> = None;
         // Set when the Encoding menu changes value; handled after the menu closure
         // to re-decode the currently open file (can't call open_file mid-borrow).
@@ -3348,11 +3353,8 @@ impl App {
                 });
 
                 ui.menu_button(tr!("m_help"), |ui| {
-                    if ui.link("LogFilter").clicked() {
-                        ui.ctx().open_url(egui::OpenUrl {
-                            url: "https://github.com/laomou/LogFilter".into(),
-                            new_tab: true,
-                        });
+                    if ui.button(tr!("about")).clicked() {
+                        self.ui.show_about = true;
                         ui.close();
                     }
                 });
@@ -3372,93 +3374,6 @@ impl App {
                     self.status = tr!("status_failed_open", { e: &format!("{}", e) });
                 }
             }
-        }
-    }
-
-    fn full_log_snapshot(&self, entry: &crate::model::LogEntry) -> FullLog {
-        let fields = self
-            .column_keys()
-            .iter()
-            .filter(|key| key.as_str() != "message" && key.as_str() != "bookmark")
-            .filter_map(|key| {
-                let value = self.cell_text(entry, key);
-                (!value.is_empty()).then(|| (self.column_title(key), value))
-            })
-            .collect();
-        FullLog {
-            entry: entry.clone(),
-            fields,
-            row_text: self.visible_row_text(entry),
-            source_epoch: self.model.source_epoch().load(Ordering::Acquire),
-        }
-    }
-
-    fn ui_full_log(&mut self, ctx: &egui::Context) {
-        if self.full_log.as_ref().is_some_and(|log| {
-            log.source_epoch != self.model.source_epoch().load(Ordering::Acquire)
-        }) {
-            self.full_log = None;
-        }
-        let Some(log) = &self.full_log else {
-            return;
-        };
-        let viewport = ctx.content_rect().size();
-        let mut open = true;
-        let mut copy = None;
-        let mut close_requested = false;
-        let response = egui::Window::new(tr!("view_full_log"))
-            .id(egui::Id::unique("full_log_window"))
-            .open(&mut open)
-            .resizable(true)
-            .collapsible(false)
-            .default_pos(ctx.content_rect().center() - egui::vec2(400.0, 250.0))
-            .min_width(240.0_f32.min((viewport.x - 32.0).max(100.0)))
-            .default_size(egui::vec2(
-                800.0_f32.min(viewport.x - 32.0),
-                500.0_f32.min(viewport.y - 64.0),
-            ))
-            .max_width((viewport.x - 32.0).max(100.0))
-            .max_height((viewport.y - 64.0).max(100.0))
-            .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button(tr!("copy_message")).clicked() {
-                        copy = Some(log.entry.message().to_owned());
-                    }
-                    if ui.button(tr!("copy_row")).clicked() {
-                        copy = Some(log.row_text.clone());
-                    }
-                    if ui.button(tr!("close")).clicked() {
-                        close_requested = true;
-                    }
-                });
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .id_salt("full_log_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for (title, value) in &log.fields {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.strong(title);
-                                ui.add(egui::Label::new(value).selectable(true).wrap());
-                            });
-                        }
-                        ui.separator();
-                        ui.strong(tr!("col_message"));
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(log.entry.message()).monospace())
-                                .selectable(true)
-                                .wrap(),
-                        );
-                    });
-            });
-        if response.is_some_and(|response| response.response.should_close()) {
-            open = false;
-        }
-        if let Some(text) = copy {
-            self.copy_text_to_clipboard(&text, 1);
-        }
-        if !open || close_requested {
-            self.full_log = None;
         }
     }
 
@@ -4061,9 +3976,7 @@ impl App {
             let mut clicked_row: Option<usize> = None;
             let mut double_clicked_row: Option<usize> = None;
             let mut alt_left_tag: Option<String> = None;
-            let mut alt_right_tag: Option<String> = None;
             let mut copy_cell_text: Option<String> = None;
-            let mut full_log = None;
             let alt = ctx.input(|i| i.modifiers.alt);
             let mut open_picker: Option<(PickerCol, egui::Pos2)> = None;
             let mut hide_col_idx: Option<usize> = None;
@@ -4275,9 +4188,6 @@ impl App {
                                     if resp.double_clicked() {
                                         double_clicked_row = Some(row_idx);
                                     }
-                                    if alt && resp.secondary_clicked() {
-                                        alt_right_tag = Some(e.tag().to_string());
-                                    }
                                 }
                                 "bookmark" => {
                                     row.col(|ui| {
@@ -4315,10 +4225,6 @@ impl App {
                                         double_clicked_row = Some(row_idx);
                                     }
                                     resp.context_menu(|ui| {
-                                        if ui.button(tr!("view_full_log")).clicked() {
-                                            full_log = Some(self.full_log_snapshot(e));
-                                            ui.close();
-                                        }
                                         if ui.button(tr!("copy_message")).clicked() {
                                             if self.selected_rows.len() > 1 {
                                                 copy_cell_text =
@@ -4387,9 +4293,6 @@ impl App {
             }
 
             drop(model);
-            if let Some(snapshot) = full_log {
-                self.full_log = Some(snapshot);
-            }
             // Multi-select: Ctrl/Cmd+click toggles; Shift+click selects range;
             // plain click replaces selection with single row.
             if let Some(r) = clicked_row {
@@ -4428,9 +4331,6 @@ impl App {
             }
             if let Some(t) = alt_left_tag {
                 self.add_show_tag(&t);
-            }
-            if let Some(t) = alt_right_tag {
-                self.add_remove_tag(&t);
             }
             if let Some(txt) = copy_cell_text {
                 let n = txt.lines().count();
@@ -6071,61 +5971,6 @@ mod ui_tests {
     use egui_kittest::Harness;
 
     #[test]
-    fn full_log_context_menu_uses_clicked_record_and_escape_preserves_selection() {
-        let mut h = harness();
-        h.run();
-        inject(h.state_mut(), 10);
-        h.state_mut().auto_scroll = false;
-        h.state_mut().selected_rows = HashSet::from([0, 1]);
-        h.run();
-        h.get_by_label("msg 3").click_secondary();
-        h.run();
-        h.get_by_label(&tr!("view_full_log")).click();
-        h.run();
-        assert_eq!(
-            h.state().full_log.as_ref().unwrap().entry.message(),
-            "msg 3"
-        );
-        assert_eq!(h.state().selected_rows, HashSet::from([0, 1]));
-        h.key_press(egui::Key::ArrowDown);
-        h.run();
-        assert_eq!(h.state().selected_rows, HashSet::from([0, 1]));
-        h.key_press(egui::Key::Escape);
-        h.run();
-        assert!(h.state().full_log.is_none());
-        assert_eq!(h.state().selected_rows, HashSet::from([0, 1]));
-    }
-
-    #[test]
-    fn full_log_snapshot_survives_page_replacement_and_clear_closes_it() {
-        let mut h = harness();
-        h.run();
-        inject(h.state_mut(), 5);
-        let snapshot = {
-            let app = h.state();
-            app.full_log_snapshot(&app.model.read_recover().entries[3])
-        };
-        h.state_mut().full_log = Some(snapshot);
-        h.state_mut().model.write_recover().entries.clear();
-        h.state_mut().model.write_recover().filtered.clear();
-        h.run();
-        assert_eq!(
-            h.state().full_log.as_ref().unwrap().entry.message(),
-            "msg 3"
-        );
-        h.get_by_label(&tr!("close")).click();
-        h.run();
-        assert!(h.state().full_log.is_none());
-        inject(h.state_mut(), 5);
-        let snapshot = h
-            .state()
-            .full_log_snapshot(&h.state().model.read_recover().entries[2]);
-        h.state_mut().full_log = Some(snapshot);
-        h.state_mut().clear();
-        assert!(h.state().full_log.is_none());
-    }
-
-    #[test]
     fn goto_click_navigates_to_same_row_as_enter() {
         let mut h = harness();
         h.run();
@@ -6141,6 +5986,58 @@ mod ui_tests {
         h.run();
         assert_eq!(h.state().selection_cursor, Some(41));
         assert_eq!(h.state().status, tr!("invalid_line"));
+    }
+
+    #[test]
+    fn help_about_opens_modal_and_escape_closes_it() {
+        let mut h = harness();
+        h.run();
+        assert!(!h.state().ui.show_about);
+
+        h.get_by_label(&tr!("m_help")).click();
+        h.run();
+        h.get_by_label(&tr!("about")).click();
+        h.run();
+        assert!(h.state().ui.show_about);
+
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(!h.state().ui.show_about);
+    }
+
+    #[test]
+    fn help_about_title_bar_close_button_closes_it() {
+        let mut h = harness();
+        h.run();
+
+        h.get_by_label(&tr!("m_help")).click();
+        h.run();
+        h.get_by_label(&tr!("about")).click();
+        h.run();
+        assert!(h.state().ui.show_about);
+
+        h.get_by_label("Close window").click();
+        h.run();
+        assert!(!h.state().ui.show_about);
+    }
+
+    #[test]
+    fn help_about_backdrop_click_closes_without_touching_underlying_controls() {
+        let mut h = harness();
+        h.run();
+        let auto_scroll = h.state().auto_scroll;
+
+        h.get_by_label(&tr!("m_help")).click();
+        h.run();
+        h.get_by_label(&tr!("about")).click();
+        h.run();
+        assert!(h.state().ui.show_about);
+
+        // The click lands on the modal backdrop, not the control underneath it.
+        h.get_by_label(&tr!("auto_scroll")).click();
+        h.run();
+        assert!(!h.state().ui.show_about);
+        assert_eq!(h.state().auto_scroll, auto_scroll);
     }
 
     #[test]
@@ -6197,12 +6094,7 @@ mod ui_tests {
         impl eframe::App for ScreenshotApp {
             fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
                 let ctx = ui.ctx().clone();
-                let names = [
-                    "wide-dark.png",
-                    "wide-light.png",
-                    "narrow-dark.png",
-                    "full-log-dark.png",
-                ];
+                let names = ["wide-dark.png", "wide-light.png", "narrow-dark.png"];
                 if self.saved.swap(false, Ordering::Acquire) {
                     self.stage += 1;
                     self.frames = 0;
@@ -6221,12 +6113,6 @@ mod ui_tests {
                         egui::vec2(1536.0, 900.0)
                     };
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
-                }
-                if self.stage == 3 && self.frames == 5 {
-                    let entry = LogEntry::from_fields("12-08", "14:32:17.789", LevelMask::E,
-                            "5678", "5700", "ConnectionManager",
-                            "Failed to connect to server: timeout after 30s.\nPlease check network connection and server status.\n详细信息：连接超时，请检查网络和服务器状态。\nRetry request: attempt 1; endpoint=https://example.com/api/sync");
-                    self.app.full_log = Some(self.app.full_log_snapshot(&entry));
                 }
                 self.app.ui(ui, frame);
                 self.frames += 1;
@@ -6290,33 +6176,6 @@ mod ui_tests {
             }),
         )
         .unwrap();
-    }
-
-    #[test]
-    fn full_log_metadata_and_source_changes_use_the_table_contract() {
-        let mut h = harness();
-        h.run();
-        inject(h.state_mut(), 10);
-        let snapshot = h
-            .state()
-            .full_log_snapshot(&h.state().model.read_recover().entries[0]);
-        assert!(snapshot.fields.contains(&("level".into(), "E".into())));
-        assert!(snapshot
-            .fields
-            .iter()
-            .any(|(name, _)| name == &tr!("col_line")));
-        assert_eq!(
-            snapshot.row_text,
-            h.state()
-                .visible_row_text(&h.state().model.read_recover().entries[0])
-        );
-        h.state_mut().full_log = Some(snapshot);
-        h.state()
-            .model
-            .source_epoch()
-            .fetch_add(1, Ordering::AcqRel);
-        h.run();
-        assert!(h.state().full_log.is_none());
     }
 
     fn harness<'a>() -> Harness<'a, App> {
@@ -7045,20 +6904,6 @@ mod ui_tests {
         assert!(spec.bookmarks_only);
     }
 
-    #[test]
-    fn disallowed_tags_propagates_to_spec() {
-        let mut h = harness();
-        h.run();
-        inject(h.state_mut(), 10);
-        h.run();
-
-        h.state_mut().add_remove_tag("BadTag");
-
-        let spec = h.state().model.filter();
-        assert!(spec.disallowed_tags.contains("BadTag"));
-        assert!(h.state().ui.allowed_tags.is_none());
-    }
-
     // ─── Render with data (smoke) ────────────────────────────────────────
 
     #[test]
@@ -7384,7 +7229,6 @@ mod ui_tests {
         h.state_mut().ui.allowed_pids = Some(std::collections::HashSet::from(["100".to_string()]));
         h.state_mut().ui.allowed_tids = Some(std::collections::HashSet::from(["200".to_string()]));
         h.state_mut().ui.allowed_tags = Some(std::collections::HashSet::from(["Tag0".to_string()]));
-        h.state_mut().ui.disallowed_tags.insert("Tag1".to_string());
 
         // Run/Restart re-monitors the same source: filters must survive.
         h.state_mut().run_session();
@@ -7402,7 +7246,6 @@ mod ui_tests {
             h.state().ui.allowed_tags,
             Some(std::collections::HashSet::from(["Tag0".to_string()]))
         );
-        assert!(h.state().ui.disallowed_tags.contains("Tag1"));
     }
 
     #[test]
