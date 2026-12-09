@@ -691,7 +691,7 @@ fn push_preview(
 /// This is an accidental-mutation detector, not an authentication primitive. The
 /// second pass lets append-only recording continue while detecting ordinary
 /// same-length in-place edits to bytes included in the export snapshot.
-fn fingerprint_prefix(mut reader: impl Read, length: u64) -> io::Result<u64> {
+fn fingerprint_prefix(mut reader: impl Read, length: u64) -> io::Result<(u64, u64)> {
     let mut hasher_a = DefaultHasher::new();
     let mut hasher_b = DefaultHasher::new();
     hasher_a.write(b"LogFilter export snapshot fingerprint A");
@@ -758,7 +758,10 @@ pub fn export_with_parser(
     let mut rows = 0u64;
     let mut hint = LogFormat::Unknown;
     let mut raw = Vec::new();
-    let mut snapshot_hasher = DefaultHasher::new();
+    let mut snapshot_hasher_a = DefaultHasher::new();
+    let mut snapshot_hasher_b = DefaultHasher::new();
+    snapshot_hasher_a.write(b"LogFilter export snapshot fingerprint A");
+    snapshot_hasher_b.write(b"LogFilter export snapshot fingerprint B");
     // A BOM at byte 0 belongs to row 1's *text* (it would break the timestamp
     // parse) but the raw export bytes are copied verbatim, BOM included.
     let mut first_line = true;
@@ -773,7 +776,8 @@ pub fn export_with_parser(
         if n == 0 {
             break;
         }
-        snapshot_hasher.write(&raw);
+        snapshot_hasher_a.write(&raw);
+        snapshot_hasher_b.write(&raw);
         // Match on the decoded text but write the *original bytes*: a raw
         // recording deliberately keeps invalid UTF-8, CRLF line endings and
         // any BOM, and a filtered export is a copy of the matching rows.
@@ -816,7 +820,8 @@ pub fn export_with_parser(
             "recording was truncated while validating the export snapshot",
         ));
     }
-    if fingerprint_prefix(current, length)? != snapshot_hasher.finish() {
+    let expected_fingerprint = (snapshot_hasher_a.finish(), snapshot_hasher_b.finish());
+    if fingerprint_prefix(current, length)? != expected_fingerprint {
         return Err(io::Error::other(
             "recording changed in place while the filtered export was running",
         ));
