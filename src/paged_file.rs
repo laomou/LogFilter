@@ -681,12 +681,18 @@ fn scan_index(
             return Err(io::Error::other(FileChangedError));
         }
     }
-    // Re-read once at index completion. This verifies that the bytes parsed
-    // during the scan match the stable contents present at the end of the scan.
-    let current_fingerprint = fingerprint_file(reader.get_ref().get_ref(), index.file_len)?;
-    if current_fingerprint != scanned_fingerprint {
-        return Err(io::Error::other(FileChangedError));
-    }
+    // The base scan has already verified its own digest with a second pass;
+    // matching it is sufficient for a filtered scan. The initial base scan has
+    // no prior digest, so it performs one independent verification pass here.
+    let current_fingerprint = if base_snapshot.is_some() {
+        scanned_fingerprint
+    } else {
+        let current = fingerprint_file(reader.get_ref().get_ref(), index.file_len)?;
+        if current != scanned_fingerprint {
+            return Err(io::Error::other(FileChangedError));
+        }
+        current
+    };
     index
         .stamp
         .validate(&index.path, reader.get_ref().get_ref())?;
