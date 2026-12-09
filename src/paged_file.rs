@@ -233,7 +233,6 @@ pub struct PagedIndex {
     // next page, so filter membership cannot silently change between pages.
     page_fingerprints: Mutex<Vec<ContentFingerprint>>,
     snapshot_fingerprint: Mutex<Option<ContentFingerprint>>,
-    expected_snapshot_fingerprint: Option<ContentFingerprint>,
     cancel: AtomicBool,
 }
 
@@ -243,7 +242,6 @@ impl PagedIndex {
         stamp: FileStamp,
         page_rows: u64,
         page_budget: u64,
-        expected_snapshot_fingerprint: Option<ContentFingerprint>,
     ) -> Arc<Self> {
         Arc::new(Self {
             parser: Parser::default(),
@@ -264,7 +262,6 @@ impl PagedIndex {
             }]),
             page_fingerprints: Mutex::new(Vec::new()),
             snapshot_fingerprint: Mutex::new(None),
-            expected_snapshot_fingerprint,
             cancel: AtomicBool::new(false),
         })
     }
@@ -527,13 +524,13 @@ pub fn build_index_with_parser(
     let stamp = FileStamp::from_file(&file)?;
     let page_rows =
         sample_page_rows_with_fields(path, stamp.len, page_budget, parser.extra_bytes())?;
-    let mut index = PagedIndex::new(path.to_path_buf(), stamp, page_rows, page_budget, None);
+    let mut index = PagedIndex::new(path.to_path_buf(), stamp, page_rows, page_budget);
     Arc::get_mut(&mut index).unwrap().parser = parser;
     let worker = index.clone();
     std::thread::Builder::new()
         .name("large-file-index".into())
         .spawn(move || {
-            if let Err(e) = scan_index(&worker, None, &ctx) {
+            if let Err(e) = scan_index(&worker, None, None, &ctx) {
                 *worker.error.lock_recover() = Some(e.to_string());
                 worker.complete.store(true, Ordering::Release);
                 ctx.notify();
@@ -547,33 +544,27 @@ pub fn build_filter_index(
     spec: FilterSpec,
     ctx: Notify,
 ) -> io::Result<Arc<PagedIndex>> {
-    if !base.complete.load(Ordering::Acquire) || base.error.lock_recover().is_some() {
+    if base.complete.load(Ordering::Acquire) && base.error.lock_recover().is_some() {
         return Err(io::Error::other(
-            "base paged snapshot must finish indexing successfully before filtering",
+            "base paged snapshot failed before filtering could start",
         ));
     }
-    let expected_snapshot_fingerprint = base
-        .snapshot_fingerprint
-        .lock_recover()
-        .as_ref()
-        .copied()
-        .ok_or_else(|| io::Error::other("base paged snapshot has no content fingerprint"))?;
     let mut index = PagedIndex::new(
         base.path.clone(),
         base.stamp,
         base.page_rows,
         base.page_budget,
-        Some(expected_snapshot_fingerprint),
     );
     let state = Arc::get_mut(&mut index).unwrap();
     state.parser = base.parser.clone();
     state.page_gate = base.page_gate.clone();
     state.filter_gate = base.filter_gate.clone();
     let worker = index.clone();
+    let base_snapshot = base.clone();
     std::thread::Builder::new()
         .name("large-file-filter".into())
         .spawn(move || {
-            if let Err(e) = scan_index(&worker, Some(&spec), &ctx) {
+            if let Err(e) = scan_index(&worker, Some(&spec), Some(&base_snapshot), &ctx) {
                 *worker.error.lock_recover() = Some(e.to_string());
                 worker.complete.store(true, Ordering::Release);
                 ctx.notify();
@@ -582,7 +573,12 @@ pub fn build_filter_index(
     Ok(index)
 }
 
-fn scan_index(index: &Arc<PagedIndex>, spec: Option<&FilterSpec>, ctx: &Notify) -> io::Result<()> {
+fn scan_index(
+    index: &Arc<PagedIndex>,
+    spec: Option<&FilterSpec>,
+    base_snapshot: Option<&Arc<PagedIndex>>,
+    ctx: &Notify,
+) -> io::Result<()> {
     let cancelled = || index.cancel.load(Ordering::Acquire);
     let _filter_guard = if spec.is_some() {
         Some(lock_cancellable(&index.filter_gate, &cancelled)?)
@@ -663,12 +659,6 @@ fn scan_index(index: &Arc<PagedIndex>, spec: Option<&FilterSpec>, ctx: &Notify) 
         .lock_recover()
         .push(page_hasher.finish());
     let scanned_fingerprint = snapshot_hasher.finish();
-    if index
-        .expected_snapshot_fingerprint
-        .is_some_and(|expected| expected != scanned_fingerprint)
-    {
-        return Err(io::Error::other(FileChangedError));
-    }
     if offset != index.file_len {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -678,14 +668,29 @@ fn scan_index(index: &Arc<PagedIndex>, spec: Option<&FilterSpec>, ctx: &Notify) 
     index
         .stamp
         .validate(&index.path, reader.get_ref().get_ref())?;
+    // Filter scans can overlap the base index scan. Wait for the base's
+    // snapshot digest before publishing this filtered index, then ensure both
+    // scans observed exactly the same bytes.
+    if let Some(base) = base_snapshot {
+        while !base.complete.load(Ordering::Acquire) {
+            check_cancelled(cancelled())?;
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        check_cancelled(cancelled())?;
+        if base.error.lock_recover().is_some()
+            || base
+                .snapshot_fingerprint
+                .lock_recover()
+                .as_ref()
+                .is_none_or(|expected| *expected != scanned_fingerprint)
+        {
+            return Err(io::Error::other(FileChangedError));
+        }
+    }
     // Re-read once at index completion. This verifies that the bytes parsed
     // during the scan match the stable contents present at the end of the scan.
     let current_fingerprint = fingerprint_file(reader.get_ref().get_ref(), index.file_len)?;
-    if current_fingerprint != scanned_fingerprint
-        || index
-            .expected_snapshot_fingerprint
-            .is_some_and(|expected| expected != current_fingerprint)
-    {
+    if current_fingerprint != scanned_fingerprint {
         return Err(io::Error::other(FileChangedError));
     }
     index
