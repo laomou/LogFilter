@@ -1,4 +1,7 @@
 # zh-CN translations for LogFilter
+invalid_line = 请输入大于零的有效行号。
+indicator_hover = 左侧蓝色：书签；右侧红色：错误。点击或拖动定位当前过滤结果。
+clear_preview_hover = 仅清空预览，已录制的文件不受影响。
 m_file = 文件
 m_format = 格式
 m_view = 视图
@@ -103,11 +106,9 @@ filter_this = 过滤此列...
 hide_this = 隐藏此列
 copy_tag = 复制标签
 add_show_tag = 加入显示标签过滤
-add_remove_tag = 加入排除标签过滤
 copy_message = 复制消息
 copy_row = 复制整行
 sh_copy_selected = 复制选中行
-about_status = LogFilter — Rust 移植版
 shortcuts_help = F2/F3 书签跳转 · Ctrl/Cmd+F2 切换书签 · Ctrl/Cmd+C 复制行 · Ctrl/Cmd+S 保存 · PageUp/PageDown · Ctrl/Cmd+加减调整字号
 
 # keyboard shortcuts window
@@ -123,7 +124,7 @@ sh_page_up_down = 向上 / 向下翻页
 sh_double_click_lbl = 双击
 sh_double_click = 切换书签
 sh_alt_click_lbl = Alt+点击
-sh_alt_click = 仅显示此标签 / 排除此标签
+sh_alt_click = 仅显示此标签
 
 # formatted status messages
 status_loaded = 已加载 {path} — {n} 行

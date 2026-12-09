@@ -61,6 +61,51 @@ struct DeviceRefresh {
     rx: Receiver<Result<Vec<String>, String>>,
 }
 
+// Reserve a group's measured size before rendering it so a wrapped parent can
+// move the whole group to the next line rather than clip its final controls.
+fn toolbar_group(ui: &mut egui::Ui, salt: &str, estimate: f32, add: impl FnOnce(&mut egui::Ui)) {
+    let id = egui::Id::unique(salt);
+    let width = ui.data(|data| data.get_temp::<f32>(id)).unwrap_or(estimate);
+    let response = ui.allocate_ui_with_layout(
+        egui::vec2(width, ui.spacing().interact_size.y),
+        egui::Layout::left_to_right(egui::Align::Center),
+        add,
+    );
+    let measured = response.response.rect.width();
+    ui.data_mut(|data| data.insert_temp(id, measured));
+    if (measured - width).abs() > 0.5 {
+        ui.ctx().request_discard("toolbar group width changed");
+    }
+}
+
+fn filter_checkbox_width(ui: &egui::Ui, label: &str) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let text = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, ui.visuals().text_color());
+    ui.spacing().icon_width + ui.spacing().icon_spacing + text.size().x
+}
+
+fn filter_edit(
+    ui: &mut egui::Ui,
+    enabled: &mut bool,
+    text: &mut String,
+    label: &str,
+    id: &str,
+    width: f32,
+) -> bool {
+    let toggled = ui.checkbox(enabled, label).changed();
+    let response = ui.add(
+        egui::TextEdit::singleline(text)
+            .id(egui::Id::unique(id))
+            .font(FontId::monospace(13.0))
+            .desired_width(width),
+    );
+    let changed = response.changed();
+    response.on_hover_text(text.as_str());
+    toggled || changed
+}
+
 pub struct App {
     pub cfg: Config,
     pub model: LogView,
@@ -189,9 +234,6 @@ pub struct UiState {
     pub allowed_pids: Option<std::collections::HashSet<String>>,
     pub allowed_tids: Option<std::collections::HashSet<String>>,
     pub allowed_tags: Option<std::collections::HashSet<String>>,
-    /// Tags explicitly excluded via Alt+right-click — applied even when
-    /// `allowed_tags` is None so newly streamed tags are also blocked.
-    pub disallowed_tags: std::collections::HashSet<String>,
     pub allowed_levels: Option<LevelMask>,
 
     // Encoding (set via Encoding menu)
@@ -208,6 +250,9 @@ pub struct UiState {
 
     // Picker panel state (open only when Some).
     pub picker: Option<PickerState>,
+
+    // Help → About modal.
+    pub show_about: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,7 +317,6 @@ impl UiState {
             allowed_pids: None,
             allowed_tids: None,
             allowed_tags: None,
-            disallowed_tags: std::collections::HashSet::new(),
             allowed_levels: None,
             encoding: cfg.view.encoding.clone(),
             hidden_columns: cfg
@@ -281,6 +325,7 @@ impl UiState {
             goto_line: String::new(),
             bookmarks_only: false,
             picker: None,
+            show_about: false,
         }
     }
 
@@ -319,7 +364,6 @@ impl UiState {
             allowed_pids: self.allowed_pids.clone(),
             allowed_tids: self.allowed_tids.clone(),
             allowed_tags: self.allowed_tags.clone(),
-            disallowed_tags: self.disallowed_tags.clone(),
             find: if self.find_on {
                 FilterSpec::tokens(&self.find)
             } else {
@@ -1265,7 +1309,6 @@ impl App {
         self.ui.allowed_pids = None;
         self.ui.allowed_tids = None;
         self.ui.allowed_tags = None;
-        self.ui.disallowed_tags.clear();
         self.ui.allowed_levels = None;
     }
 
@@ -1711,20 +1754,6 @@ impl App {
         let mut set = std::collections::HashSet::new();
         set.insert(tag.to_string());
         self.ui.allowed_tags = Some(set);
-        self.notify_filter();
-    }
-
-    /// Alt+right-click on a Tag cell → exclude this tag.
-    fn add_remove_tag(&mut self, tag: &str) {
-        if tag.is_empty() {
-            return;
-        }
-        // Add to the blacklist; also remove from allowed_tags if it's an explicit
-        // allowlist so the two sets stay consistent.
-        self.ui.disallowed_tags.insert(tag.to_string());
-        if let Some(ref mut set) = self.ui.allowed_tags {
-            set.remove(tag);
-        }
         self.notify_filter();
     }
 
@@ -2323,10 +2352,7 @@ impl App {
                             match picker.col {
                                 PickerCol::Pid => self.ui.allowed_pids = None,
                                 PickerCol::Tid => self.ui.allowed_tids = None,
-                                PickerCol::Tag => {
-                                    self.ui.allowed_tags = None;
-                                    self.ui.disallowed_tags.clear();
-                                }
+                                PickerCol::Tag => self.ui.allowed_tags = None,
                                 PickerCol::Level => self.ui.allowed_levels = None,
                             }
                             close = true;
@@ -2384,16 +2410,7 @@ impl App {
             match picker.col {
                 PickerCol::Pid => self.ui.allowed_pids = Some(selected.clone()),
                 PickerCol::Tid => self.ui.allowed_tids = Some(selected.clone()),
-                PickerCol::Tag => {
-                    // Keep disallowed_tags in sync: anything visible in the picker
-                    // but not selected is explicitly excluded.
-                    self.ui.disallowed_tags = options
-                        .iter()
-                        .map(|(k, _)| k.clone())
-                        .filter(|k| !selected.contains(k))
-                        .collect();
-                    self.ui.allowed_tags = Some(selected.clone());
-                }
+                PickerCol::Tag => self.ui.allowed_tags = Some(selected.clone()),
                 PickerCol::Level => {
                     self.ui.allowed_levels = level_mask_from_selection(&selected);
                 }
@@ -2993,6 +3010,7 @@ impl eframe::App for App {
         self.ui_table(ui);
         // Column picker popup (Excel-style) — an Area, shown on the context.
         self.render_picker(&ctx);
+        self.ui_about(&ctx);
 
         // Drag-drop
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
@@ -3074,6 +3092,58 @@ impl App {
         }
     }
 
+    fn ui_about(&mut self, ctx: &egui::Context) {
+        if !self.ui.show_about {
+            return;
+        }
+
+        // Use a regular Window so the dialog gets the standard title-bar close
+        // button, but put it above an interactive modal backdrop to block the
+        // underlying UI.
+        let id = egui::Id::unique("about_dialog");
+        let was_open = ctx.data(|data| data.get_temp::<bool>(id.with("was_open")).unwrap_or(false));
+        let backdrop_id = id.with("about_backdrop");
+        let layer = egui::LayerId::new(egui::Order::Foreground, backdrop_id);
+        ctx.memory_mut(|mem| mem.set_modal_layer(layer));
+
+        let rect = ctx.content_rect();
+        let backdrop = egui::Area::new(backdrop_id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.min)
+            .default_size(rect.size())
+            .sense(egui::Sense::click())
+            .show(ctx, |ui| {
+                ui.allocate_response(rect.size(), egui::Sense::click())
+            });
+        ctx.layer_painter(layer)
+            .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(100));
+
+        let mut open = true;
+        egui::Window::new(tr!("about"))
+            .id(id)
+            .order(egui::Order::Foreground)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .collapsible(false)
+            .resizable(false)
+            .movable(false)
+            .default_size(egui::vec2(420.0, 200.0))
+            .show(ctx, |ui| {
+                ui.heading("LogFilter");
+                ui.label(format!("v{}", env!("CARGO_PKG_VERSION")));
+                ui.hyperlink_to(
+                    "https://github.com/laomou/LogFilter",
+                    "github.com/laomou/LogFilter",
+                );
+            });
+
+        let clicked_outside = was_open && backdrop.inner.clicked();
+        let escape = !egui::Popup::is_any_open(ctx)
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        self.ui.show_about = open && !clicked_outside && !escape;
+        ctx.data_mut(|data| data.insert_temp(id.with("was_open"), self.ui.show_about));
+    }
+
     fn sync_config_from_view(&mut self) {
         self.ui.write_back(&mut self.cfg);
         if let Some(size) = self.last_window_size {
@@ -3088,7 +3158,7 @@ impl App {
 
     fn ui_menu_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        // Menu bar — File · Format · View · Encoding
+        // Menu bar — File · Format · View · Encoding · Help
         let mut recent_open: Option<PathBuf> = None;
         // Set when the Encoding menu changes value; handled after the menu closure
         // to re-decode the currently open file (can't call open_file mid-borrow).
@@ -3283,11 +3353,8 @@ impl App {
                 });
 
                 ui.menu_button(tr!("m_help"), |ui| {
-                    if ui.link("LogFilter").clicked() {
-                        ui.ctx().open_url(egui::OpenUrl {
-                            url: "https://github.com/laomou/LogFilter".into(),
-                            new_tab: true,
-                        });
+                    if ui.button(tr!("about")).clicked() {
+                        self.ui.show_about = true;
                         ui.close();
                     }
                 });
@@ -3311,201 +3378,257 @@ impl App {
     }
 
     fn ui_options_panel(&mut self, ui: &mut egui::Ui) {
-        // Option panel — 3 rows:
-        //   Row 1: 🔍 Find (fills width)
-        //   Row 2: Remove (half) · Highlight (half)
-        //   Row 3: adb toolbar · Goto · Auto-scroll
         let ctx = ui.ctx().clone();
         let mut dirty = false;
         let mut goto_target: Option<usize> = None;
         egui::Panel::top("options").show(ui, |ui| {
-            // Row 1: Find
-            ui.horizontal(|ui| {
-                dirty |= ui.checkbox(&mut self.ui.find_on, tr!("find")).changed();
-                let w = (ui.available_width() - 8.0).max(200.0);
-                let r = ui.add(
-                    egui::TextEdit::singleline(&mut self.ui.find)
-                        .id(egui::Id::unique("filter_find_edit"))
-                        .font(egui::FontId::new(13.0, egui::FontFamily::Monospace))
-                        .desired_width(w),
-                );
-                dirty |= r.changed();
-            });
-
-            // Row 2: Remove | Highlight | Bookmarks-only, all on one line.
-            // Bookmarks-only is right-anchored, so egui reserves exactly its
-            // natural size — it can never be clipped, at any font size / locale,
-            // with no manual width math — while the two inputs fill the space to
-            // its left.
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            // Account for translated labels, active fonts and widget spacing.
+            let widths = [
+                tr!("find"),
+                tr!("remove"),
+                tr!("highlight"),
+                tr!("bookmarks_only"),
+            ]
+            .map(|label| filter_checkbox_width(ui, &label));
+            let gap = ui.spacing().item_spacing.x;
+            let fixed = widths.iter().sum::<f32>() + gap * 7.0;
+            if ui.available_width() >= fixed + 3.0 * 180.0 {
+                let width = (ui.available_width() - fixed) / 3.0;
+                ui.horizontal(|ui| {
+                    dirty |= filter_edit(
+                        ui,
+                        &mut self.ui.find_on,
+                        &mut self.ui.find,
+                        &tr!("find"),
+                        "filter_find_edit",
+                        width,
+                    );
+                    dirty |= filter_edit(
+                        ui,
+                        &mut self.ui.remove_on,
+                        &mut self.ui.remove,
+                        &tr!("remove"),
+                        "filter_remove_edit",
+                        width,
+                    );
+                    // Highlight is visual only; do not refilter or drop selection.
+                    filter_edit(
+                        ui,
+                        &mut self.ui.highlight_on,
+                        &mut self.ui.highlight,
+                        &tr!("highlight"),
+                        "filter_highlight_edit",
+                        width,
+                    );
                     dirty |= ui
                         .checkbox(&mut self.ui.bookmarks_only, tr!("bookmarks_only"))
                         .on_hover_text(tr!("bookmarks_only_hover"))
                         .changed();
-                    ui.separator();
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        let text_w = (ui.available_width() / 2.0 - 100.0).max(120.0);
-                        dirty |= ui.checkbox(&mut self.ui.remove_on, tr!("remove")).changed();
-                        dirty |= ui
-                            .add(
-                                egui::TextEdit::singleline(&mut self.ui.remove)
-                                    .font(egui::FontId::new(13.0, egui::FontFamily::Monospace))
-                                    .desired_width(text_w),
-                            )
-                            .changed();
-                        ui.separator();
-                        // Highlight is purely visual — it must NOT feed
-                        // `dirty`/notify_filter (that clears the row selection and
-                        // forces a full refilter); refresh_highlight_caches() picks
-                        // up the new tokens every frame on its own.
-                        ui.checkbox(&mut self.ui.highlight_on, tr!("highlight"));
-                        // Fill the rest so there's no dead space before the
-                        // right-anchored Bookmarks-only checkbox.
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.ui.highlight)
-                                .id(egui::Id::unique("filter_highlight_edit"))
-                                .font(egui::FontId::new(13.0, egui::FontFamily::Monospace))
-                                .desired_width(ui.available_width()),
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    let width = (ui.available_width() - widths[0] - gap).max(40.0);
+                    dirty |= filter_edit(
+                        ui,
+                        &mut self.ui.find_on,
+                        &mut self.ui.find,
+                        &tr!("find"),
+                        "filter_find_edit",
+                        width,
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let fixed = widths[1] + widths[2] + widths[3] + gap * 5.0;
+                    let width = ((ui.available_width() - fixed) / 2.0).max(80.0);
+                    ui.horizontal(|ui| {
+                        dirty |= filter_edit(
+                            ui,
+                            &mut self.ui.remove_on,
+                            &mut self.ui.remove,
+                            &tr!("remove"),
+                            "filter_remove_edit",
+                            width,
                         );
                     });
+                    ui.horizontal(|ui| {
+                        filter_edit(
+                            ui,
+                            &mut self.ui.highlight_on,
+                            &mut self.ui.highlight,
+                            &tr!("highlight"),
+                            "filter_highlight_edit",
+                            width,
+                        );
+                    });
+                    dirty |= ui
+                        .checkbox(&mut self.ui.bookmarks_only, tr!("bookmarks_only"))
+                        .on_hover_text(tr!("bookmarks_only_hover"))
+                        .changed();
                 });
-            });
+            }
 
-            // Row 3: platform → connector → command → device. The platform owns
+            // Capture/navigation row. Keep labels and their controls together when wrapping.
+            // The platform owns
             // its transport, so there is no separate automatic mode or transport picker.
             ui.horizontal_wrapped(|ui| {
                 if let Some(error) = &self.platform_error {
                     ui.colored_label(Color32::RED, error);
                 }
-                let mut selected = self.cfg.view.platform.clone();
-                let platform_name = |name: &str| {
-                    self.cfg
-                        .platforms
-                        .get(name)
-                        .map(|platform| {
-                            if platform.name.is_empty() {
-                                name.to_owned()
-                            } else {
-                                platform.name.clone()
+                toolbar_group(ui, "capture_platform", 150.0, |ui| {
+                    let mut selected = self.cfg.view.platform.clone();
+                    let platform_name = |name: &str| {
+                        self.cfg
+                            .platforms
+                            .get(name)
+                            .map(|platform| {
+                                if platform.name.is_empty() {
+                                    name.to_owned()
+                                } else {
+                                    platform.name.clone()
+                                }
+                            })
+                            .unwrap_or_else(|| name.to_owned())
+                    };
+                    egui::ComboBox::from_id_salt("log_platform")
+                        .selected_text(platform_name(&selected))
+                        .show_ui(ui, |ui| {
+                            for name in self.cfg.platforms.keys() {
+                                ui.selectable_value(
+                                    &mut selected,
+                                    name.clone(),
+                                    platform_name(name),
+                                );
                             }
-                        })
-                        .unwrap_or_else(|| name.to_owned())
-                };
-                egui::ComboBox::from_id_salt("log_platform")
-                    .selected_text(platform_name(&selected))
-                    .show_ui(ui, |ui| {
-                        for name in self.cfg.platforms.keys() {
-                            ui.selectable_value(&mut selected, name.clone(), platform_name(name));
+                        });
+                    if selected != self.cfg.view.platform {
+                        if let Err(error) = self.select_platform(selected) {
+                            self.platform_error = Some(error.to_string());
                         }
-                    });
-                if selected != self.cfg.view.platform {
-                    if let Err(error) = self.select_platform(selected) {
-                        self.platform_error = Some(error.to_string());
                     }
-                }
+                    ui.label(self.transport_binary());
+                });
                 let running = self.capture.status().running;
-                ui.label(self.transport_binary());
                 ui.separator();
-                let cmds = self.cfg.commands_for(&self.cfg.view.platform);
-                let mut command = self.selected_cmd.clone();
-                ui.label(tr!("cmd"));
-                egui::ComboBox::from_id_salt("cmd")
-                    .selected_text(transport::display_command(&command).as_ref())
-                    .width(260.0)
-                    .show_ui(ui, |ui| {
-                        for c in &cmds {
+                toolbar_group(ui, "capture_command", 300.0, |ui| {
+                    let cmds = self.cfg.commands_for(&self.cfg.view.platform);
+                    let mut command = self.selected_cmd.clone();
+                    ui.label(tr!("cmd"));
+                    egui::ComboBox::from_id_salt("cmd")
+                        .selected_text(transport::display_command(&command).as_ref())
+                        .width(260.0)
+                        .show_ui(ui, |ui| {
+                            for c in &cmds {
+                                ui.selectable_value(
+                                    &mut command,
+                                    c.clone(),
+                                    transport::display_command(c).into_owned(),
+                                );
+                            }
+                        });
+                    if command != self.selected_cmd {
+                        if let Err(error) = self.select_command(command) {
+                            self.platform_error = Some(error.to_string());
+                        }
+                    }
+                });
+                toolbar_group(ui, "capture_device", 240.0, |ui| {
+                    ui.label(tr!("device"));
+                    let devices = self.devices.clone();
+                    egui::ComboBox::from_id_salt("device")
+                        .selected_text(if self.selected_device.is_empty() {
+                            tr!("device_any")
+                        } else {
+                            self.selected_device.clone()
+                        })
+                        .width(160.0)
+                        .show_ui(ui, |ui| {
                             ui.selectable_value(
-                                &mut command,
-                                c.clone(),
-                                transport::display_command(c).into_owned(),
+                                &mut self.selected_device,
+                                String::new(),
+                                tr!("device_any"),
                             );
-                        }
-                    });
-                if command != self.selected_cmd {
-                    if let Err(error) = self.select_command(command) {
-                        self.platform_error = Some(error.to_string());
+                            for d in &devices {
+                                ui.selectable_value(&mut self.selected_device, d.clone(), d);
+                            }
+                        });
+                    let refreshing_devices = self.device_refresh.is_some();
+                    if ui
+                        .add_enabled(!refreshing_devices, egui::Button::new("↻"))
+                        .on_hover_text(tr!("refresh_devices"))
+                        .clicked()
+                    {
+                        self.refresh_devices(ctx.clone());
                     }
-                }
-                ui.label(tr!("device"));
-                let devices = self.devices.clone();
-                egui::ComboBox::from_id_salt("device")
-                    .selected_text(if self.selected_device.is_empty() {
-                        tr!("device_any")
-                    } else {
-                        self.selected_device.clone()
-                    })
-                    .width(160.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.selected_device,
-                            String::new(),
-                            tr!("device_any"),
-                        );
-                        for d in &devices {
-                            ui.selectable_value(&mut self.selected_device, d.clone(), d);
-                        }
-                    });
-                let refreshing_devices = self.device_refresh.is_some();
-                if ui
-                    .add_enabled(!refreshing_devices, egui::Button::new("↻"))
-                    .on_hover_text(tr!("refresh_devices"))
-                    .clicked()
-                {
-                    self.refresh_devices(ctx.clone());
-                }
+                });
                 ui.separator();
-                if ui
-                    .button(if running { tr!("restart") } else { tr!("run") })
-                    .clicked()
-                {
-                    self.run_session();
-                }
-                let paused = self.capture.status().paused;
-                let pause_label = if paused { tr!("resume") } else { tr!("pause") };
-                if ui
-                    .add_enabled(
-                        running || self.capture.status().active,
-                        egui::Button::new(pause_label),
-                    )
-                    .clicked()
-                {
-                    self.toggle_pause();
-                }
-                if ui
-                    .add_enabled(running, egui::Button::new(tr!("stop")))
-                    .clicked()
-                {
-                    self.stop_session();
-                }
-                if ui.button(tr!("clear")).clicked() {
-                    self.clear();
-                }
+                toolbar_group(ui, "capture_actions", 250.0, |ui| {
+                    ui.colored_label(ui.visuals().selection.stroke.color, "▶");
+                    if ui
+                        .button(
+                            egui::RichText::new(if running { tr!("restart") } else { tr!("run") })
+                                .strong(),
+                        )
+                        .clicked()
+                    {
+                        self.run_session();
+                    }
+                    let paused = self.capture.status().paused;
+                    let pause_label = if paused { tr!("resume") } else { tr!("pause") };
+                    ui.label(if paused { "▶" } else { "Ⅱ" });
+                    if ui
+                        .add_enabled(
+                            running || self.capture.status().active,
+                            egui::Button::new(pause_label),
+                        )
+                        .clicked()
+                    {
+                        self.toggle_pause();
+                    }
+                    ui.colored_label(ui.visuals().error_fg_color, "■");
+                    if ui
+                        .add_enabled(running, egui::Button::new(tr!("stop")))
+                        .clicked()
+                    {
+                        self.stop_session();
+                    }
+                    if ui
+                        .button(tr!("clear"))
+                        .on_hover_text(tr!("clear_preview_hover"))
+                        .clicked()
+                    {
+                        self.clear();
+                    }
+                });
                 ui.separator();
-                ui.label(tr!("goto"));
-                let goto_resp =
-                    ui.add(egui::TextEdit::singleline(&mut self.ui.goto_line).desired_width(90.0));
-                if goto_resp.has_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    if let Ok(n) = self.ui.goto_line.trim().parse::<usize>() {
-                        if n > 0 {
-                            goto_target = Some(n - 1);
+                toolbar_group(ui, "capture_navigation", 280.0, |ui| {
+                    ui.label(tr!("goto"));
+                    let goto_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.ui.goto_line).desired_width(90.0),
+                    );
+                    let goto_clicked = ui.button("↵").on_hover_text(tr!("goto")).clicked();
+                    if goto_clicked
+                        || (goto_resp.has_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)))
+                    {
+                        match self.ui.goto_line.trim().parse::<usize>() {
+                            Ok(n) if n > 0 => goto_target = Some(n - 1),
+                            _ => self.status = tr!("invalid_line"),
                         }
                     }
-                }
-                // Toggling Auto-scroll ON jumps to the bottom right away, so the
-                // switch takes effect immediately even when scrolled up (egui's
-                // stick-to-bottom otherwise only re-engages once you're already at
-                // the end). The table consumes pending_scroll later this same frame.
-                if ui
-                    .checkbox(&mut self.auto_scroll, tr!("auto_scroll"))
-                    .changed()
-                    && self.auto_scroll
-                {
-                    let len = self.model.read_recover().filtered.len();
-                    if len > 0 {
-                        self.pending_scroll = Some(len - 1);
+                    // Toggling Auto-scroll ON jumps to the bottom right away, so the
+                    // switch takes effect immediately even when scrolled up (egui's
+                    // stick-to-bottom otherwise only re-engages once you're already at
+                    // the end). The table consumes pending_scroll later this same frame.
+                    if ui
+                        .checkbox(&mut self.auto_scroll, tr!("auto_scroll"))
+                        .changed()
+                        && self.auto_scroll
+                    {
+                        let len = self.model.read_recover().filtered.len();
+                        if len > 0 {
+                            self.pending_scroll = Some(len - 1);
+                        }
                     }
-                }
+                });
             });
             if let Some(paged) = &self.paged {
                 let progress = paged.progress();
@@ -3733,7 +3856,8 @@ impl App {
                 let (rect, response) =
                     ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
                 let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, 0.0, Color32::from_gray(30));
+                painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
+                response.clone().on_hover_text(tr!("indicator_hover"));
                 let model = self.model.read_recover();
                 let total = model.filtered.len();
                 if total > 0 {
@@ -3852,7 +3976,6 @@ impl App {
             let mut clicked_row: Option<usize> = None;
             let mut double_clicked_row: Option<usize> = None;
             let mut alt_left_tag: Option<String> = None;
-            let mut alt_right_tag: Option<String> = None;
             let mut copy_cell_text: Option<String> = None;
             let alt = ctx.input(|i| i.modifiers.alt);
             let mut open_picker: Option<(PickerCol, egui::Pos2)> = None;
@@ -3895,12 +4018,15 @@ impl App {
                             name.to_string()
                         };
                         h.col(|ui| {
-                            let resp = ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&label).font(font.clone()).strong(),
+                            let resp = ui
+                                .add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&label).font(font.clone()).strong(),
+                                    )
+                                    .truncate()
+                                    .sense(egui::Sense::click()),
                                 )
-                                .sense(egui::Sense::click()),
-                            );
+                                .on_hover_text(&label);
                             if let Some(p) = pk {
                                 if resp.clicked() {
                                     open_picker = Some((p, resp.rect.left_bottom()));
@@ -4062,9 +4188,6 @@ impl App {
                                     if resp.double_clicked() {
                                         double_clicked_row = Some(row_idx);
                                     }
-                                    if alt && resp.secondary_clicked() {
-                                        alt_right_tag = Some(e.tag().to_string());
-                                    }
                                 }
                                 "bookmark" => {
                                     row.col(|ui| {
@@ -4208,9 +4331,6 @@ impl App {
             }
             if let Some(t) = alt_left_tag {
                 self.add_show_tag(&t);
-            }
-            if let Some(t) = alt_right_tag {
-                self.add_remove_tag(&t);
             }
             if let Some(txt) = copy_cell_text {
                 let n = txt.lines().count();
@@ -5850,6 +5970,214 @@ mod ui_tests {
     use egui_kittest::kittest::Queryable as _;
     use egui_kittest::Harness;
 
+    #[test]
+    fn goto_click_navigates_to_same_row_as_enter() {
+        let mut h = harness();
+        h.run();
+        inject(h.state_mut(), 100);
+        h.state_mut().ui.goto_line = "42".into();
+        h.run();
+        h.get_by_label("↵").click();
+        h.run();
+        assert_eq!(h.state().selection_cursor, Some(41));
+        h.state_mut().ui.goto_line = "0".into();
+        h.run();
+        h.get_by_label("↵").click();
+        h.run();
+        assert_eq!(h.state().selection_cursor, Some(41));
+        assert_eq!(h.state().status, tr!("invalid_line"));
+    }
+
+    #[test]
+    fn help_about_opens_modal_and_escape_closes_it() {
+        let mut h = harness();
+        h.run();
+        assert!(!h.state().ui.show_about);
+
+        h.get_by_label(&tr!("m_help")).click();
+        h.run();
+        h.get_by_label(&tr!("about")).click();
+        h.run();
+        assert!(h.state().ui.show_about);
+
+        h.key_press(egui::Key::Escape);
+        h.run();
+        assert!(!h.state().ui.show_about);
+    }
+
+    #[test]
+    fn help_about_title_bar_close_button_closes_it() {
+        let mut h = harness();
+        h.run();
+
+        h.get_by_label(&tr!("m_help")).click();
+        h.run();
+        h.get_by_label(&tr!("about")).click();
+        h.run();
+        assert!(h.state().ui.show_about);
+
+        h.get_by_label("Close window").click();
+        h.run();
+        assert!(!h.state().ui.show_about);
+    }
+
+    #[test]
+    fn help_about_backdrop_click_closes_without_touching_underlying_controls() {
+        let mut h = harness();
+        h.run();
+        let auto_scroll = h.state().auto_scroll;
+
+        h.get_by_label(&tr!("m_help")).click();
+        h.run();
+        h.get_by_label(&tr!("about")).click();
+        h.run();
+        assert!(h.state().ui.show_about);
+
+        // The click lands on the modal backdrop, not the control underneath it.
+        h.get_by_label(&tr!("auto_scroll")).click();
+        h.run();
+        assert!(!h.state().ui.show_about);
+        assert_eq!(h.state().auto_scroll, auto_scroll);
+    }
+
+    #[test]
+    fn compact_filters_preserve_highlight_selection_and_wrap_at_narrow_width() {
+        let mut h = harness();
+        h.run();
+        inject(h.state_mut(), 10);
+        h.state_mut().selected_rows = HashSet::from([2, 3]);
+        h.run();
+        let find_y = h.get_by_label(&tr!("find")).rect().center().y;
+        let remove_y = h.get_by_label(&tr!("remove")).rect().center().y;
+        assert!((find_y - remove_y).abs() < 2.0);
+        h.get_by_label(&tr!("highlight")).click();
+        h.run();
+        assert_eq!(h.state().selected_rows, HashSet::from([2, 3]));
+        h.set_size(egui::vec2(650.0, 720.0));
+        h.run();
+        assert!(
+            h.get_by_label(&tr!("remove")).rect().center().y
+                > h.get_by_label(&tr!("find")).rect().center().y
+        );
+        for key in [
+            "find",
+            "remove",
+            "highlight",
+            "bookmarks_only",
+            "auto_scroll",
+        ] {
+            let rect = h.get_by_label(&tr!(key)).rect();
+            assert!(
+                rect.max.x <= 650.0,
+                "{key} must remain inside viewport: {rect:?}"
+            );
+        }
+        let device_rect = h.get_by_value(&tr!("device_any")).rect();
+        assert!(
+            device_rect.max.x <= 650.0,
+            "device selector clipped: {device_rect:?}"
+        );
+        assert!(h.get_by_label("↻").rect().max.x <= 650.0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "Writes native screenshots; run under xvfb-run with --test-threads=1"]
+    fn capture_ui_screenshots() {
+        use winit::platform::x11::EventLoopBuilderExtX11 as _;
+        struct ScreenshotApp {
+            app: App,
+            stage: usize,
+            frames: usize,
+            saved: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl eframe::App for ScreenshotApp {
+            fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+                let ctx = ui.ctx().clone();
+                let names = ["wide-dark.png", "wide-light.png", "narrow-dark.png"];
+                if self.saved.swap(false, Ordering::Acquire) {
+                    self.stage += 1;
+                    self.frames = 0;
+                }
+                if self.stage == names.len() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+                if self.frames == 0 {
+                    let theme = if self.stage == 1 { "light" } else { "dark" };
+                    apply_theme(&ctx, theme);
+                    tune_table_visuals(&ctx);
+                    let size = if self.stage == 2 {
+                        egui::vec2(650.0, 720.0)
+                    } else {
+                        egui::vec2(1536.0, 900.0)
+                    };
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                }
+                self.app.ui(ui, frame);
+                self.frames += 1;
+                if self.frames == 30 {
+                    let path = std::path::Path::new("docs/screenshots").join(names[self.stage]);
+                    let saved = self.saved.clone();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                        egui::ScreenshotCallback::new(move |image| {
+                            let pixels: Vec<u8> = image
+                                .pixels()
+                                .iter()
+                                .flat_map(|pixel| pixel.to_array())
+                                .collect();
+                            image::save_buffer(
+                                path,
+                                &pixels,
+                                image.resolution()[0] as u32,
+                                image.resolution()[1] as u32,
+                                image::ColorType::Rgba8,
+                            )
+                            .unwrap();
+                            saved.store(true, Ordering::Release);
+                        }),
+                    ));
+                }
+                assert!(
+                    self.frames < 300,
+                    "native screenshot callback did not finish"
+                );
+                ctx.request_repaint();
+            }
+        }
+        std::fs::create_dir_all("docs/screenshots").unwrap();
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default().with_inner_size([1536.0, 900.0]),
+            event_loop_builder: Some(Box::new(|builder| {
+                builder.with_any_thread(true);
+            })),
+            ..Default::default()
+        };
+        eframe::run_native(
+            "LogFilter UI screenshots",
+            options,
+            Box::new(|cc| {
+                let mut app = App::new_for_test(&cc.egui_ctx);
+                inject(&mut app, 40);
+                app.auto_scroll = false;
+                app.selected_rows = HashSet::from([3]);
+                app.ui.highlight = "msg 3".into();
+                app.ui.highlight_on = true;
+                app.devices = vec!["Pixel 8".into()];
+                app.selected_device = "Pixel 8".into();
+                app.toggle_bookmark(3);
+                app.toggle_bookmark(12);
+                Ok(Box::new(ScreenshotApp {
+                    app,
+                    stage: 0,
+                    frames: 0,
+                    saved: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                }))
+            }),
+        )
+        .unwrap();
+    }
+
     fn harness<'a>() -> Harness<'a, App> {
         Harness::builder()
             .with_size(egui::vec2(1350.0, 720.0))
@@ -6576,20 +6904,6 @@ mod ui_tests {
         assert!(spec.bookmarks_only);
     }
 
-    #[test]
-    fn disallowed_tags_propagates_to_spec() {
-        let mut h = harness();
-        h.run();
-        inject(h.state_mut(), 10);
-        h.run();
-
-        h.state_mut().add_remove_tag("BadTag");
-
-        let spec = h.state().model.filter();
-        assert!(spec.disallowed_tags.contains("BadTag"));
-        assert!(h.state().ui.allowed_tags.is_none());
-    }
-
     // ─── Render with data (smoke) ────────────────────────────────────────
 
     #[test]
@@ -6915,7 +7229,6 @@ mod ui_tests {
         h.state_mut().ui.allowed_pids = Some(std::collections::HashSet::from(["100".to_string()]));
         h.state_mut().ui.allowed_tids = Some(std::collections::HashSet::from(["200".to_string()]));
         h.state_mut().ui.allowed_tags = Some(std::collections::HashSet::from(["Tag0".to_string()]));
-        h.state_mut().ui.disallowed_tags.insert("Tag1".to_string());
 
         // Run/Restart re-monitors the same source: filters must survive.
         h.state_mut().run_session();
@@ -6933,7 +7246,6 @@ mod ui_tests {
             h.state().ui.allowed_tags,
             Some(std::collections::HashSet::from(["Tag0".to_string()]))
         );
-        assert!(h.state().ui.disallowed_tags.contains("Tag1"));
     }
 
     #[test]
@@ -7181,15 +7493,30 @@ mod ui_tests {
             .push(egui::ViewportEvent::Close);
         h.step();
 
+        let assert_close_gate = |app: &App| {
+            let close = app.capture.close_state();
+            if app.close_ready {
+                assert!(close.finished, "native exit must wait for finalization");
+                assert!(
+                    close.error.is_none(),
+                    "failed finalization must block native exit"
+                );
+            } else {
+                assert!(
+                    close.finished || !app.capture.test_state().finalizing_sessions.is_empty(),
+                    "unfinished capture must remain tracked for finalization"
+                );
+            }
+        };
+        assert_close_gate(h.state());
+        // A fast background reaper can finish before the next UI poll. Test both
+        // scheduling points instead of requiring a transient pending state.
+        std::thread::sleep(Duration::from_millis(100));
+        h.step();
+        assert_close_gate(h.state());
         assert!(h.state().closing, "native close must be intercepted");
         assert!(h.state().capture.test_state().session.is_none());
-        assert!(!h
-            .state()
-            .capture
-            .test_state()
-            .finalizing_sessions
-            .is_empty());
-        assert!(!h.state().close_ready);
+        assert_close_gate(h.state());
 
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while !h.state().close_ready {
@@ -7197,6 +7524,7 @@ mod ui_tests {
                 std::time::Instant::now() < deadline,
                 "active session was not finalized after native close"
             );
+            assert_close_gate(h.state());
             std::thread::sleep(Duration::from_millis(5));
             h.step();
         }
