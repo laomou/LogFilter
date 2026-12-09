@@ -82,7 +82,6 @@ impl std::fmt::Display for FileChangedError {
 
 impl std::error::Error for FileChangedError {}
 
-
 /// A fast, domain-separated 128-bit fingerprint for detecting accidental
 /// same-size rewrites. This is an integrity check, not a cryptographic MAC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,12 +236,7 @@ pub struct PagedIndex {
 }
 
 impl PagedIndex {
-    fn new(
-        path: PathBuf,
-        stamp: FileStamp,
-        page_rows: u64,
-        page_budget: u64,
-    ) -> Arc<Self> {
+    fn new(path: PathBuf, stamp: FileStamp, page_rows: u64, page_budget: u64) -> Arc<Self> {
         Arc::new(Self {
             parser: Parser::default(),
             path,
@@ -1235,7 +1229,10 @@ mod tests {
         wait(&index);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while Arc::strong_count(&index) > 1 {
-            assert!(std::time::Instant::now() < deadline, "index worker did not exit");
+            assert!(
+                std::time::Instant::now() < deadline,
+                "index worker did not exit"
+            );
             std::thread::yield_now();
         }
 
