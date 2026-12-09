@@ -94,8 +94,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Test
         run: cargo test
-      - uses: rust-lang/rustup@1.28.2
-        if: false
       - uses: rust-lang/crates-io-auth-action@v1
         id: auth
       - name: Publish to crates.io
