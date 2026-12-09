@@ -10,6 +10,7 @@ use crate::model::{LogEntry, LogFormat};
 use crate::platform::Parser;
 use std::collections::HashSet;
 use std::fs::File;
+use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -80,6 +81,61 @@ impl std::fmt::Display for FileChangedError {
 }
 
 impl std::error::Error for FileChangedError {}
+
+
+/// A fast, domain-separated 128-bit fingerprint for detecting accidental
+/// same-size rewrites. This is an integrity check, not a cryptographic MAC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ContentFingerprint([u64; 2]);
+
+struct ContentHasher {
+    first: DefaultHasher,
+    second: DefaultHasher,
+}
+
+impl ContentHasher {
+    fn new(domain: &[u8]) -> Self {
+        let mut first = DefaultHasher::new();
+        first.write(b"logfilter-content-fingerprint-v1:first:");
+        first.write(domain);
+        let mut second = DefaultHasher::new();
+        second.write(b"logfilter-content-fingerprint-v1:second:");
+        second.write(domain);
+        Self { first, second }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        self.first.write(bytes);
+        self.second.write(bytes);
+    }
+
+    fn finish(self) -> ContentFingerprint {
+        ContentFingerprint([self.first.finish(), self.second.finish()])
+    }
+}
+
+/// Re-read a fixed snapshot length through an independent file handle.
+/// Callers validate the path identity before and after this read.
+fn fingerprint_file(file: &File, length: u64) -> io::Result<ContentFingerprint> {
+    let mut reader = file.try_clone()?;
+    reader.seek(SeekFrom::Start(0))?;
+    let mut hasher = ContentHasher::new(b"snapshot");
+    let mut remaining = length;
+    let mut buffer = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(buffer.len() as u64) as usize;
+        let read = reader.read(&mut buffer[..want])?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "paged snapshot was truncated while fingerprinting",
+            ));
+        }
+        hasher.update(&buffer[..read]);
+        remaining -= read as u64;
+    }
+    Ok(hasher.finish())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
@@ -172,11 +228,23 @@ pub struct PagedIndex {
     page_gate: PageGate,
     filter_gate: Arc<Mutex<()>>,
     checkpoints: Mutex<Vec<Checkpoint>>,
+    // One fingerprint per page-sized source byte range. A range includes
+    // skipped rows up to (but not including) the first matching row of the
+    // next page, so filter membership cannot silently change between pages.
+    page_fingerprints: Mutex<Vec<ContentFingerprint>>,
+    snapshot_fingerprint: Mutex<Option<ContentFingerprint>>,
+    expected_snapshot_fingerprint: Option<ContentFingerprint>,
     cancel: AtomicBool,
 }
 
 impl PagedIndex {
-    fn new(path: PathBuf, stamp: FileStamp, page_rows: u64, page_budget: u64) -> Arc<Self> {
+    fn new(
+        path: PathBuf,
+        stamp: FileStamp,
+        page_rows: u64,
+        page_budget: u64,
+        expected_snapshot_fingerprint: Option<ContentFingerprint>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             parser: Parser::default(),
             path,
@@ -194,6 +262,9 @@ impl PagedIndex {
                 source_line: 0,
                 offset: 0,
             }]),
+            page_fingerprints: Mutex::new(Vec::new()),
+            snapshot_fingerprint: Mutex::new(None),
+            expected_snapshot_fingerprint,
             cancel: AtomicBool::new(false),
         })
     }
@@ -456,7 +527,7 @@ pub fn build_index_with_parser(
     let stamp = FileStamp::from_file(&file)?;
     let page_rows =
         sample_page_rows_with_fields(path, stamp.len, page_budget, parser.extra_bytes())?;
-    let mut index = PagedIndex::new(path.to_path_buf(), stamp, page_rows, page_budget);
+    let mut index = PagedIndex::new(path.to_path_buf(), stamp, page_rows, page_budget, None);
     Arc::get_mut(&mut index).unwrap().parser = parser;
     let worker = index.clone();
     std::thread::Builder::new()
@@ -476,11 +547,23 @@ pub fn build_filter_index(
     spec: FilterSpec,
     ctx: Notify,
 ) -> io::Result<Arc<PagedIndex>> {
+    if !base.complete.load(Ordering::Acquire) || base.error.lock_recover().is_some() {
+        return Err(io::Error::other(
+            "base paged snapshot must finish indexing successfully before filtering",
+        ));
+    }
+    let expected_snapshot_fingerprint = base
+        .snapshot_fingerprint
+        .lock_recover()
+        .as_ref()
+        .copied()
+        .ok_or_else(|| io::Error::other("base paged snapshot has no content fingerprint"))?;
     let mut index = PagedIndex::new(
         base.path.clone(),
         base.stamp,
         base.page_rows,
         base.page_budget,
+        Some(expected_snapshot_fingerprint),
     );
     let state = Arc::get_mut(&mut index).unwrap();
     state.parser = base.parser.clone();
@@ -517,6 +600,8 @@ fn scan_index(index: &Arc<PagedIndex>, spec: Option<&FilterSpec>, ctx: &Notify) 
     let mut page_count = 0u64;
     let mut page_bytes = 0u64;
     let mut hint = LogFormat::Unknown;
+    let mut page_hasher = ContentHasher::new(b"page");
+    let mut snapshot_hasher = ContentHasher::new(b"snapshot");
     loop {
         let start = offset;
         let n = crate::io::read_line_bounded(
@@ -547,6 +632,11 @@ fn scan_index(index: &Arc<PagedIndex>, spec: Option<&FilterSpec>, ctx: &Notify) 
                 return Err(io::Error::other("log line exceeds the page memory budget"));
             }
             if !index.fits_page(page_count, page_bytes, cost) {
+                index
+                    .page_fingerprints
+                    .lock_recover()
+                    .push(page_hasher.finish());
+                page_hasher = ContentHasher::new(b"page");
                 index.checkpoints.lock_recover().push(Checkpoint {
                     source_line: source_line - 1,
                     offset: start,
@@ -559,6 +649,9 @@ fn scan_index(index: &Arc<PagedIndex>, spec: Option<&FilterSpec>, ctx: &Notify) 
             page_bytes += cost;
             row += 1;
         }
+        // Include filtered-out rows: a rewrite could make them matches later.
+        page_hasher.update(&raw);
+        snapshot_hasher.update(&raw);
         index.indexed_bytes.store(offset, Ordering::Release);
         if source_line.is_multiple_of(100_000) {
             index.total_rows.store(row, Ordering::Release);
@@ -566,14 +659,39 @@ fn scan_index(index: &Arc<PagedIndex>, spec: Option<&FilterSpec>, ctx: &Notify) 
         }
     }
     index
-        .stamp
-        .validate(&index.path, reader.get_ref().get_ref())?;
+        .page_fingerprints
+        .lock_recover()
+        .push(page_hasher.finish());
+    let scanned_fingerprint = snapshot_hasher.finish();
+    if index
+        .expected_snapshot_fingerprint
+        .is_some_and(|expected| expected != scanned_fingerprint)
+    {
+        return Err(io::Error::other(FileChangedError));
+    }
     if offset != index.file_len {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "paged snapshot was truncated",
         ));
     }
+    index
+        .stamp
+        .validate(&index.path, reader.get_ref().get_ref())?;
+    // Re-read once at index completion. This verifies that the bytes parsed
+    // during the scan match the stable contents present at the end of the scan.
+    let current_fingerprint = fingerprint_file(reader.get_ref().get_ref(), index.file_len)?;
+    if current_fingerprint != scanned_fingerprint
+        || index
+            .expected_snapshot_fingerprint
+            .is_some_and(|expected| expected != current_fingerprint)
+    {
+        return Err(io::Error::other(FileChangedError));
+    }
+    index
+        .stamp
+        .validate(&index.path, reader.get_ref().get_ref())?;
+    *index.snapshot_fingerprint.lock_recover() = Some(current_fingerprint);
     index.total_rows.store(row, Ordering::Release);
     index.indexed_bytes.store(offset, Ordering::Release);
     index.complete.store(true, Ordering::Release);
@@ -675,6 +793,19 @@ fn load_page_cancellable(
         && index.error.lock_recover().is_none()
         && index.total_rows.load(Ordering::Acquire) == 0
     {
+        // An empty filtered view still depends on every source byte: a rewrite
+        // could make previously excluded rows match.
+        if let Some(expected) = index
+            .page_fingerprints
+            .lock_recover()
+            .get(usize::try_from(page).unwrap_or(usize::MAX))
+            .copied()
+        {
+            if fingerprint_file(&file, index.file_len)? != expected {
+                return Err(io::Error::other(FileChangedError));
+            }
+        }
+        index.stamp.validate(&index.path, &file)?;
         return Ok(Page {
             page,
             total_rows: 0,
@@ -696,7 +827,8 @@ fn load_page_cancellable(
     let mut bytes = 0u64;
     let mut entries = Vec::new();
     let mut hint = LogFormat::Unknown;
-    while entries.len() < index.page_rows as usize {
+    let mut page_hasher = ContentHasher::new(b"page");
+    loop {
         let n = crate::io::read_line_bounded(
             &mut reader,
             &mut raw,
@@ -720,6 +852,7 @@ fn load_page_cancellable(
                 return Err(io::Error::other("log line exceeds the page memory budget"));
             }
             if !index.fits_page(entries.len() as u64, bytes, cost) {
+                // This is the first matching row of the next page; exclude it.
                 break;
             }
             // Reserve only a bounded chunk, rather than a multi-million-row
@@ -733,8 +866,21 @@ fn load_page_cancellable(
             entry.line_no = source_line;
             entries.push(entry);
         }
+        // Include skipped rows after the last visible entry up to the next
+        // matching row; they determine the filter's membership and page edge.
+        page_hasher.update(&raw);
     }
     check_cancelled(cancelled())?;
+    if let Some(expected) = index
+        .page_fingerprints
+        .lock_recover()
+        .get(usize::try_from(page).unwrap_or(usize::MAX))
+        .copied()
+    {
+        if page_hasher.finish() != expected {
+            return Err(io::Error::other(FileChangedError));
+        }
+    }
     index
         .stamp
         .validate(&index.path, reader.get_ref().get_ref())?;
@@ -821,6 +967,7 @@ fn export_to_bookmarked(
     let mut hint = LogFormat::Unknown;
     let mut rows = 0u64;
     let mut source_line = 0u64;
+    let mut snapshot_hasher = ContentHasher::new(b"snapshot");
     loop {
         // An explicitly requested export may finish after the view is closed.
         let n = crate::io::read_line_bounded(
@@ -834,6 +981,7 @@ fn export_to_bookmarked(
             break;
         }
         source_line += 1;
+        snapshot_hasher.update(&raw);
         let text = decode_line(&raw, source_line == 1);
         let (entry, format) = index.parser.parse(text, hint);
         if hint == LogFormat::Unknown && format != LogFormat::Unknown {
@@ -853,6 +1001,16 @@ fn export_to_bookmarked(
             writer.write_all(&raw)?;
             rows += 1;
         }
+    }
+    let exported_fingerprint = snapshot_hasher.finish();
+    let expected_fingerprint = index
+        .snapshot_fingerprint
+        .lock_recover()
+        .as_ref()
+        .copied()
+        .ok_or_else(|| io::Error::other("paged snapshot indexing is not complete"))?;
+    if exported_fingerprint != expected_fingerprint {
+        return Err(io::Error::other(FileChangedError));
     }
     index
         .stamp
