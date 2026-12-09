@@ -692,7 +692,10 @@ fn push_preview(
 /// second pass lets append-only recording continue while detecting ordinary
 /// same-length in-place edits to bytes included in the export snapshot.
 fn fingerprint_prefix(mut reader: impl Read, length: u64) -> io::Result<u64> {
-    let mut hasher = DefaultHasher::new();
+    let mut hasher_a = DefaultHasher::new();
+    let mut hasher_b = DefaultHasher::new();
+    hasher_a.write(b"LogFilter export snapshot fingerprint A");
+    hasher_b.write(b"LogFilter export snapshot fingerprint B");
     let mut remaining = length;
     let mut buffer = [0u8; 64 * 1024];
     while remaining > 0 {
@@ -704,10 +707,11 @@ fn fingerprint_prefix(mut reader: impl Read, length: u64) -> io::Result<u64> {
                 "recording was truncated while validating the export snapshot",
             ));
         }
-        hasher.write(&buffer[..n]);
+        hasher_a.write(&buffer[..n]);
+        hasher_b.write(&buffer[..n]);
         remaining -= n as u64;
     }
-    Ok(hasher.finish())
+    Ok((hasher_a.finish(), hasher_b.finish()))
 }
 
 /// Export only the byte range already written when the user requested it. The
