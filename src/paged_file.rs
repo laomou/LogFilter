@@ -1229,19 +1229,29 @@ mod tests {
     }
 
     #[test]
-    fn page_load_checks_the_fingerprint_for_its_source_range() {
+    fn page_load_rejects_same_length_rewrite_when_metadata_stamp_matches() {
         let path = file(100);
-        let index = build_index(&path, 6 * 1024 * 1024, Notify::default()).unwrap();
+        let mut index = build_index(&path, 6 * 1024 * 1024, Notify::default()).unwrap();
         wait(&index);
-        {
-            let mut fingerprints = index.page_fingerprints.lock_recover();
-            assert_eq!(fingerprints.len(), 1);
-            fingerprints[0] = ContentFingerprint([0, 0]);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while Arc::strong_count(&index) > 1 {
+            assert!(std::time::Instant::now() < deadline, "index worker did not exit");
+            std::thread::yield_now();
         }
+
+        let original = std::fs::read(&path).unwrap();
+        let mut replacement = original.clone();
+        replacement[0] ^= 1;
+        std::fs::write(&path, &replacement).unwrap();
+        assert_eq!(replacement.len(), original.len());
+
+        // Simulate the metadata-only check being defeated: the baseline stamp
+        // now agrees with the rewritten file's identity, length and mtime.
+        Arc::get_mut(&mut index).unwrap().stamp = FileStamp::read(&path).unwrap();
         let error = load_page_sync(&index, 0, None).unwrap_err();
         assert!(
             error.to_string().contains("changed"),
-            "unexpected error: {error}"
+            "content fingerprint should reject the rewrite: {error}"
         );
         std::fs::remove_file(path).unwrap();
     }
