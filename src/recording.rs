@@ -6,8 +6,8 @@ use crate::model::{LogEntry, LogFormat};
 use crate::platform::Parser;
 use crossbeam_channel::{bounded, Receiver, SendTimeoutError};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::hash::{DefaultHasher, Hasher};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1614,8 +1614,7 @@ mod tests {
         assert_eq!(original.len(), changed.len());
         let original_hash =
             fingerprint_prefix(Cursor::new(original), original.len() as u64).unwrap();
-        let changed_hash =
-            fingerprint_prefix(Cursor::new(changed), changed.len() as u64).unwrap();
+        let changed_hash = fingerprint_prefix(Cursor::new(changed), changed.len() as u64).unwrap();
         assert_ne!(original_hash, changed_hash);
     }
 
