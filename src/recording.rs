@@ -6,6 +6,7 @@ use crate::model::{LogEntry, LogFormat};
 use crate::platform::Parser;
 use crossbeam_channel::{bounded, Receiver, SendTimeoutError};
 use std::fs::{File, OpenOptions};
+use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -685,6 +686,34 @@ fn push_preview(
     line.clear();
 }
 
+/// Hash exactly the requested prefix without depending on the file's current length.
+///
+/// This is an accidental-mutation detector, not an authentication primitive. The
+/// second pass lets append-only recording continue while detecting ordinary
+/// same-length in-place edits to bytes included in the export snapshot.
+fn fingerprint_prefix(mut reader: impl Read, length: u64) -> io::Result<(u64, u64)> {
+    let mut hasher_a = DefaultHasher::new();
+    let mut hasher_b = DefaultHasher::new();
+    hasher_a.write(b"LogFilter export snapshot fingerprint A");
+    hasher_b.write(b"LogFilter export snapshot fingerprint B");
+    let mut remaining = length;
+    let mut buffer = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(buffer.len() as u64) as usize;
+        let n = reader.read(&mut buffer[..want])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "recording was truncated while validating the export snapshot",
+            ));
+        }
+        hasher_a.write(&buffer[..n]);
+        hasher_b.write(&buffer[..n]);
+        remaining -= n as u64;
+    }
+    Ok((hasher_a.finish(), hasher_b.finish()))
+}
+
 /// Export only the byte range already written when the user requested it. The
 /// source file can continue growing, and filter changes cannot alter this job.
 #[cfg(test)]
@@ -720,6 +749,7 @@ pub fn export_with_parser(
             "recording was truncated before export",
         ));
     }
+    let source_identity = crate::io::file_identity(&input)?;
     // A confirmed overwrite is published only after the snapshot is fully
     // written and synced; failures leave any existing export untouched.
     let mut writer = crate::atomic_output::AtomicOutput::create(destination)?;
@@ -728,6 +758,10 @@ pub fn export_with_parser(
     let mut rows = 0u64;
     let mut hint = LogFormat::Unknown;
     let mut raw = Vec::new();
+    let mut snapshot_hasher_a = DefaultHasher::new();
+    let mut snapshot_hasher_b = DefaultHasher::new();
+    snapshot_hasher_a.write(b"LogFilter export snapshot fingerprint A");
+    snapshot_hasher_b.write(b"LogFilter export snapshot fingerprint B");
     // A BOM at byte 0 belongs to row 1's *text* (it would break the timestamp
     // parse) but the raw export bytes are copied verbatim, BOM included.
     let mut first_line = true;
@@ -742,6 +776,8 @@ pub fn export_with_parser(
         if n == 0 {
             break;
         }
+        snapshot_hasher_a.write(&raw);
+        snapshot_hasher_b.write(&raw);
         // Match on the decoded text but write the *original bytes*: a raw
         // recording deliberately keeps invalid UTF-8, CRLF line endings and
         // any BOM, and a filtered export is a copy of the matching rows.
@@ -767,6 +803,27 @@ pub fn export_with_parser(
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "recording was truncated during export",
+        ));
+    }
+
+    // Re-read only the captured prefix: appends are valid, but in-place edits
+    // to bytes in the snapshot must abort before the atomic output is published.
+    let current = File::open(source)?;
+    if crate::io::file_identity(&current)? != source_identity {
+        return Err(io::Error::other(
+            "recording was replaced while the filtered export was running",
+        ));
+    }
+    if current.metadata()?.len() < length {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "recording was truncated while validating the export snapshot",
+        ));
+    }
+    let expected_fingerprint = (snapshot_hasher_a.finish(), snapshot_hasher_b.finish());
+    if fingerprint_prefix(current, length)? != expected_fingerprint {
+        return Err(io::Error::other(
+            "recording changed in place while the filtered export was running",
         ));
     }
     writer.commit()?;
@@ -1548,6 +1605,17 @@ mod tests {
         );
         std::fs::remove_file(filtered).unwrap();
         cleanup(&state);
+    }
+
+    #[test]
+    fn fingerprint_detects_same_length_in_place_changes() {
+        let original = b"first line\nsecond line\n";
+        let changed = b"first line\nSECOND line\n";
+        assert_eq!(original.len(), changed.len());
+        let original_hash =
+            fingerprint_prefix(Cursor::new(original), original.len() as u64).unwrap();
+        let changed_hash = fingerprint_prefix(Cursor::new(changed), changed.len() as u64).unwrap();
+        assert_ne!(original_hash, changed_hash);
     }
 
     #[test]

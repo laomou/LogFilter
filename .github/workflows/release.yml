@@ -4,11 +4,10 @@ on:
   push:
     tags: ['v*']
 
-permissions:
-  contents: write
-
 jobs:
   build:
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
@@ -49,13 +48,29 @@ jobs:
       - name: Rename binary
         run: mv target/${{ matrix.target }}/release/${{ matrix.bin }} ${{ matrix.name }}
 
-      - name: Upload to release
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ matrix.name }}
+          if-no-files-found: error
+
+  publish-release:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download platform binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
-          files: ${{ matrix.name }}
-          # Auto-generate release notes from merged PRs since the previous tag.
-          # The matrix runs 4 jobs against the same release; the first to arrive
-          # creates it with notes, the rest just attach their binary.
+          files: dist/*
           generate_release_notes: true
 
   publish-crate:
@@ -71,6 +86,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
+      contents: read
       id-token: write
     steps:
       - uses: actions/checkout@v5
