@@ -1609,11 +1609,13 @@ mod tests {
 
     #[test]
     fn fingerprint_detects_same_length_in_place_changes() {
-        let original = b"first line\\nsecond line\\n";
-        let changed = b"first line\\nSECOND line\\n";
+        let original = b"first line\nsecond line\n";
+        let changed = b"first line\nSECOND line\n";
         assert_eq!(original.len(), changed.len());
-        let original_hash = fingerprint_prefix(Cursor::new(original), original.len() as u64).unwrap();
-        let changed_hash = fingerprint_prefix(Cursor::new(changed), changed.len() as u64).unwrap();
+        let original_hash =
+            fingerprint_prefix(Cursor::new(original), original.len() as u64).unwrap();
+        let changed_hash =
+            fingerprint_prefix(Cursor::new(changed), changed.len() as u64).unwrap();
         assert_ne!(original_hash, changed_hash);
     }
 
