@@ -1045,6 +1045,45 @@ mod tests {
     }
 
     #[test]
+    fn content_fingerprint_detects_same_length_rewrites() {
+        let path = file(10);
+        let source = File::open(&path).unwrap();
+        let len = source.metadata().unwrap().len();
+        let before = fingerprint_file(&source, len).unwrap();
+
+        let original = std::fs::read(&path).unwrap();
+        let mut replacement = original.clone();
+        replacement[0] ^= 1;
+        std::fs::write(&path, &replacement).unwrap();
+        let after = fingerprint_file(&File::open(&path).unwrap(), len).unwrap();
+
+        assert_eq!(replacement.len(), original.len());
+        assert_ne!(
+            before, after,
+            "same-length in-place content changes must alter the snapshot fingerprint"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn page_load_checks_the_fingerprint_for_its_source_range() {
+        let path = file(100);
+        let index = build_index(&path, 6 * 1024 * 1024, Notify::default()).unwrap();
+        wait(&index);
+        {
+            let mut fingerprints = index.page_fingerprints.lock_recover();
+            assert_eq!(fingerprints.len(), 1);
+            fingerprints[0] = ContentFingerprint([0, 0]);
+        }
+        let error = load_page_sync(&index, 0, None).unwrap_err();
+        assert!(
+            error.to_string().contains("changed"),
+            "unexpected error: {error}"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn page_load_rejects_a_file_changed_after_indexing() {
         let path = file(100);
         let index = build_index(&path, 6 * 1024 * 1024, Notify::default()).unwrap();
