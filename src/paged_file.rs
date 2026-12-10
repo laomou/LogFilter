@@ -10,6 +10,7 @@ use crate::model::{LogEntry, LogFormat};
 use crate::platform::Parser;
 use std::collections::HashSet;
 use std::fs::File;
+use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -80,6 +81,68 @@ impl std::fmt::Display for FileChangedError {
 }
 
 impl std::error::Error for FileChangedError {}
+
+/// A fast, domain-separated 128-bit fingerprint for detecting accidental
+/// same-size rewrites. This is an integrity check, not a cryptographic MAC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ContentFingerprint([u64; 2]);
+
+struct ContentHasher {
+    first: DefaultHasher,
+    second: DefaultHasher,
+}
+
+impl ContentHasher {
+    fn new(domain: &[u8]) -> Self {
+        let mut first = DefaultHasher::new();
+        first.write(b"logfilter-content-fingerprint-v1:first:");
+        first.write(domain);
+        let mut second = DefaultHasher::new();
+        second.write(b"logfilter-content-fingerprint-v1:second:");
+        second.write(domain);
+        Self { first, second }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        self.first.write(bytes);
+        self.second.write(bytes);
+    }
+
+    fn finish(self) -> ContentFingerprint {
+        ContentFingerprint([self.first.finish(), self.second.finish()])
+    }
+}
+
+/// Re-read a fixed snapshot length through an independent file handle.
+/// Callers validate the path identity before and after this read.
+fn fingerprint_file(file: &File, length: u64) -> io::Result<ContentFingerprint> {
+    fingerprint_file_with_domain(file, length, b"snapshot")
+}
+
+fn fingerprint_file_with_domain(
+    file: &File,
+    length: u64,
+    domain: &[u8],
+) -> io::Result<ContentFingerprint> {
+    let mut reader = file.try_clone()?;
+    reader.seek(SeekFrom::Start(0))?;
+    let mut hasher = ContentHasher::new(domain);
+    let mut remaining = length;
+    let mut buffer = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = remaining.min(buffer.len() as u64) as usize;
+        let read = reader.read(&mut buffer[..want])?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "paged snapshot was truncated while fingerprinting",
+            ));
+        }
+        hasher.update(&buffer[..read]);
+        remaining -= read as u64;
+    }
+    Ok(hasher.finish())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
@@ -172,6 +235,11 @@ pub struct PagedIndex {
     page_gate: PageGate,
     filter_gate: Arc<Mutex<()>>,
     checkpoints: Mutex<Vec<Checkpoint>>,
+    // One fingerprint per page-sized source byte range. A range includes
+    // skipped rows up to (but not including) the first matching row of the
+    // next page, so filter membership cannot silently change between pages.
+    page_fingerprints: Mutex<Vec<ContentFingerprint>>,
+    snapshot_fingerprint: Mutex<Option<ContentFingerprint>>,
     cancel: AtomicBool,
 }
 
@@ -194,6 +262,8 @@ impl PagedIndex {
                 source_line: 0,
                 offset: 0,
             }]),
+            page_fingerprints: Mutex::new(Vec::new()),
+            snapshot_fingerprint: Mutex::new(None),
             cancel: AtomicBool::new(false),
         })
     }
@@ -462,7 +532,7 @@ pub fn build_index_with_parser(
     std::thread::Builder::new()
         .name("large-file-index".into())
         .spawn(move || {
-            if let Err(e) = scan_index(&worker, None, &ctx) {
+            if let Err(e) = scan_index(&worker, None, None, &ctx) {
                 *worker.error.lock_recover() = Some(e.to_string());
                 worker.complete.store(true, Ordering::Release);
                 ctx.notify();
@@ -476,6 +546,11 @@ pub fn build_filter_index(
     spec: FilterSpec,
     ctx: Notify,
 ) -> io::Result<Arc<PagedIndex>> {
+    if base.complete.load(Ordering::Acquire) && base.error.lock_recover().is_some() {
+        return Err(io::Error::other(
+            "base paged snapshot failed before filtering could start",
+        ));
+    }
     let mut index = PagedIndex::new(
         base.path.clone(),
         base.stamp,
@@ -487,10 +562,11 @@ pub fn build_filter_index(
     state.page_gate = base.page_gate.clone();
     state.filter_gate = base.filter_gate.clone();
     let worker = index.clone();
+    let base_snapshot = base.clone();
     std::thread::Builder::new()
         .name("large-file-filter".into())
         .spawn(move || {
-            if let Err(e) = scan_index(&worker, Some(&spec), &ctx) {
+            if let Err(e) = scan_index(&worker, Some(&spec), Some(&base_snapshot), &ctx) {
                 *worker.error.lock_recover() = Some(e.to_string());
                 worker.complete.store(true, Ordering::Release);
                 ctx.notify();
@@ -499,7 +575,12 @@ pub fn build_filter_index(
     Ok(index)
 }
 
-fn scan_index(index: &Arc<PagedIndex>, spec: Option<&FilterSpec>, ctx: &Notify) -> io::Result<()> {
+fn scan_index(
+    index: &Arc<PagedIndex>,
+    spec: Option<&FilterSpec>,
+    base_snapshot: Option<&Arc<PagedIndex>>,
+    ctx: &Notify,
+) -> io::Result<()> {
     let cancelled = || index.cancel.load(Ordering::Acquire);
     let _filter_guard = if spec.is_some() {
         Some(lock_cancellable(&index.filter_gate, &cancelled)?)
@@ -517,6 +598,8 @@ fn scan_index(index: &Arc<PagedIndex>, spec: Option<&FilterSpec>, ctx: &Notify) 
     let mut page_count = 0u64;
     let mut page_bytes = 0u64;
     let mut hint = LogFormat::Unknown;
+    let mut page_hasher = ContentHasher::new(b"page");
+    let mut snapshot_hasher = ContentHasher::new(b"snapshot");
     loop {
         let start = offset;
         let n = crate::io::read_line_bounded(
@@ -547,6 +630,11 @@ fn scan_index(index: &Arc<PagedIndex>, spec: Option<&FilterSpec>, ctx: &Notify) 
                 return Err(io::Error::other("log line exceeds the page memory budget"));
             }
             if !index.fits_page(page_count, page_bytes, cost) {
+                index
+                    .page_fingerprints
+                    .lock_recover()
+                    .push(page_hasher.finish());
+                page_hasher = ContentHasher::new(b"page");
                 index.checkpoints.lock_recover().push(Checkpoint {
                     source_line: source_line - 1,
                     offset: start,
@@ -559,6 +647,9 @@ fn scan_index(index: &Arc<PagedIndex>, spec: Option<&FilterSpec>, ctx: &Notify) 
             page_bytes += cost;
             row += 1;
         }
+        // Include filtered-out rows: a rewrite could make them matches later.
+        page_hasher.update(&raw);
+        snapshot_hasher.update(&raw);
         index.indexed_bytes.store(offset, Ordering::Release);
         if source_line.is_multiple_of(100_000) {
             index.total_rows.store(row, Ordering::Release);
@@ -566,14 +657,54 @@ fn scan_index(index: &Arc<PagedIndex>, spec: Option<&FilterSpec>, ctx: &Notify) 
         }
     }
     index
-        .stamp
-        .validate(&index.path, reader.get_ref().get_ref())?;
+        .page_fingerprints
+        .lock_recover()
+        .push(page_hasher.finish());
+    let scanned_fingerprint = snapshot_hasher.finish();
     if offset != index.file_len {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "paged snapshot was truncated",
         ));
     }
+    index
+        .stamp
+        .validate(&index.path, reader.get_ref().get_ref())?;
+    // Filter scans can overlap the base index scan. Wait for the base's
+    // snapshot digest before publishing this filtered index, then ensure both
+    // scans observed exactly the same bytes.
+    if let Some(base) = base_snapshot {
+        while !base.complete.load(Ordering::Acquire) {
+            check_cancelled(cancelled())?;
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        check_cancelled(cancelled())?;
+        if base.error.lock_recover().is_some()
+            || base
+                .snapshot_fingerprint
+                .lock_recover()
+                .as_ref()
+                .is_none_or(|expected| *expected != scanned_fingerprint)
+        {
+            return Err(io::Error::other(FileChangedError));
+        }
+    }
+    // The base scan has already verified its own digest with a second pass;
+    // matching it is sufficient for a filtered scan. The initial base scan has
+    // no prior digest, so it performs one independent verification pass here.
+    let current_fingerprint = if base_snapshot.is_some() {
+        scanned_fingerprint
+    } else {
+        let current = fingerprint_file(reader.get_ref().get_ref(), index.file_len)?;
+        if current != scanned_fingerprint {
+            return Err(io::Error::other(FileChangedError));
+        }
+        current
+    };
+    index
+        .stamp
+        .validate(&index.path, reader.get_ref().get_ref())?;
+    *index.snapshot_fingerprint.lock_recover() = Some(current_fingerprint);
     index.total_rows.store(row, Ordering::Release);
     index.indexed_bytes.store(offset, Ordering::Release);
     index.complete.store(true, Ordering::Release);
@@ -675,6 +806,19 @@ fn load_page_cancellable(
         && index.error.lock_recover().is_none()
         && index.total_rows.load(Ordering::Acquire) == 0
     {
+        // An empty filtered view still depends on every source byte: a rewrite
+        // could make previously excluded rows match.
+        if let Some(expected) = index
+            .page_fingerprints
+            .lock_recover()
+            .get(usize::try_from(page).unwrap_or(usize::MAX))
+            .copied()
+        {
+            if fingerprint_file_with_domain(&file, index.file_len, b"page")? != expected {
+                return Err(io::Error::other(FileChangedError));
+            }
+        }
+        index.stamp.validate(&index.path, &file)?;
         return Ok(Page {
             page,
             total_rows: 0,
@@ -696,7 +840,8 @@ fn load_page_cancellable(
     let mut bytes = 0u64;
     let mut entries = Vec::new();
     let mut hint = LogFormat::Unknown;
-    while entries.len() < index.page_rows as usize {
+    let mut page_hasher = ContentHasher::new(b"page");
+    loop {
         let n = crate::io::read_line_bounded(
             &mut reader,
             &mut raw,
@@ -720,6 +865,7 @@ fn load_page_cancellable(
                 return Err(io::Error::other("log line exceeds the page memory budget"));
             }
             if !index.fits_page(entries.len() as u64, bytes, cost) {
+                // This is the first matching row of the next page; exclude it.
                 break;
             }
             // Reserve only a bounded chunk, rather than a multi-million-row
@@ -733,8 +879,21 @@ fn load_page_cancellable(
             entry.line_no = source_line;
             entries.push(entry);
         }
+        // Include skipped rows after the last visible entry up to the next
+        // matching row; they determine the filter's membership and page edge.
+        page_hasher.update(&raw);
     }
     check_cancelled(cancelled())?;
+    if let Some(expected) = index
+        .page_fingerprints
+        .lock_recover()
+        .get(usize::try_from(page).unwrap_or(usize::MAX))
+        .copied()
+    {
+        if page_hasher.finish() != expected {
+            return Err(io::Error::other(FileChangedError));
+        }
+    }
     index
         .stamp
         .validate(&index.path, reader.get_ref().get_ref())?;
@@ -821,6 +980,7 @@ fn export_to_bookmarked(
     let mut hint = LogFormat::Unknown;
     let mut rows = 0u64;
     let mut source_line = 0u64;
+    let mut snapshot_hasher = ContentHasher::new(b"snapshot");
     loop {
         // An explicitly requested export may finish after the view is closed.
         let n = crate::io::read_line_bounded(
@@ -834,6 +994,7 @@ fn export_to_bookmarked(
             break;
         }
         source_line += 1;
+        snapshot_hasher.update(&raw);
         let text = decode_line(&raw, source_line == 1);
         let (entry, format) = index.parser.parse(text, hint);
         if hint == LogFormat::Unknown && format != LogFormat::Unknown {
@@ -853,6 +1014,16 @@ fn export_to_bookmarked(
             writer.write_all(&raw)?;
             rows += 1;
         }
+    }
+    let exported_fingerprint = snapshot_hasher.finish();
+    let expected_fingerprint = index
+        .snapshot_fingerprint
+        .lock_recover()
+        .as_ref()
+        .copied()
+        .ok_or_else(|| io::Error::other("paged snapshot indexing is not complete"))?;
+    if exported_fingerprint != expected_fingerprint {
+        return Err(io::Error::other(FileChangedError));
     }
     index
         .stamp
@@ -1041,6 +1212,167 @@ mod tests {
             "First",
             "final row must keep its threadtime parse, not degrade to a kernel row"
         );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn content_fingerprint_detects_same_length_rewrites() {
+        let path = file(10);
+        let source = File::open(&path).unwrap();
+        let len = source.metadata().unwrap().len();
+        let before = fingerprint_file(&source, len).unwrap();
+
+        let original = std::fs::read(&path).unwrap();
+        let mut replacement = original.clone();
+        replacement[0] ^= 1;
+        std::fs::write(&path, &replacement).unwrap();
+        let after = fingerprint_file(&File::open(&path).unwrap(), len).unwrap();
+
+        assert_eq!(replacement.len(), original.len());
+        assert_ne!(
+            before, after,
+            "same-length in-place content changes must alter the snapshot fingerprint"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn page_load_rejects_same_length_rewrite_when_metadata_stamp_matches() {
+        let path = file(100);
+        let mut index = build_index(&path, 6 * 1024 * 1024, Notify::default()).unwrap();
+        wait(&index);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while Arc::strong_count(&index) > 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "index worker did not exit"
+            );
+            std::thread::yield_now();
+        }
+
+        let original = std::fs::read(&path).unwrap();
+        let mut replacement = original.clone();
+        replacement[0] ^= 1;
+        std::fs::write(&path, &replacement).unwrap();
+        assert_eq!(replacement.len(), original.len());
+
+        // Simulate the metadata-only check being defeated: the baseline stamp
+        // now agrees with the rewritten file's identity, length and mtime.
+        Arc::get_mut(&mut index).unwrap().stamp = FileStamp::read(&path).unwrap();
+        let error = load_page_sync(&index, 0, None).unwrap_err();
+        assert!(
+            error.to_string().contains("changed"),
+            "content fingerprint should reject the rewrite: {error}"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    fn wait_for_worker_exit(index: &mut Arc<PagedIndex>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while Arc::strong_count(index) > 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "index worker did not exit"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn filtered_page_rejects_changes_to_previously_excluded_rows() {
+        let path = file(100);
+        let base = build_index(&path, 6 * 1024 * 1024, Notify::default()).unwrap();
+        wait(&base);
+        let spec = FilterSpec {
+            allowed_tags: Some(["Tag1".to_string()].into()),
+            ..Default::default()
+        };
+        let mut filtered = build_filter_index(&base, spec.clone(), Notify::default()).unwrap();
+        wait(&filtered);
+        wait_for_worker_exit(&mut filtered);
+
+        // Line zero is excluded (Tag0). Change only its filter membership,
+        // keeping the byte length and file identity unchanged.
+        let original = std::fs::read(&path).unwrap();
+        let mut replacement = original.clone();
+        let offset = replacement
+            .windows(b"Tag0".len())
+            .position(|window| window == b"Tag0")
+            .expect("fixture starts with a Tag0 row");
+        replacement[offset..offset + 4].copy_from_slice(b"Tag1");
+        std::fs::write(&path, &replacement).unwrap();
+        assert_eq!(replacement.len(), original.len());
+
+        // Make metadata validation agree with the rewritten file so this test
+        // specifically exercises the page-range content fingerprint.
+        Arc::get_mut(&mut filtered).unwrap().stamp = FileStamp::read(&path).unwrap();
+        let error = load_page_sync(&filtered, 0, Some(&spec)).unwrap_err();
+        assert!(
+            error.to_string().contains("changed"),
+            "a changed excluded row must invalidate the filtered page: {error}"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn filtered_index_rejects_content_different_from_its_base_snapshot() {
+        let path = file(100);
+        let mut base = build_index(&path, 6 * 1024 * 1024, Notify::default()).unwrap();
+        wait(&base);
+        wait_for_worker_exit(&mut base);
+
+        let original = std::fs::read(&path).unwrap();
+        let mut replacement = original.clone();
+        replacement[0] ^= 1;
+        std::fs::write(&path, &replacement).unwrap();
+        assert_eq!(replacement.len(), original.len());
+        // Bypass metadata-only detection; the base content fingerprint must
+        // still prevent a filter index from adopting the rewritten snapshot.
+        Arc::get_mut(&mut base).unwrap().stamp = FileStamp::read(&path).unwrap();
+
+        let spec = FilterSpec {
+            allowed_tags: Some(["Tag1".to_string()].into()),
+            ..Default::default()
+        };
+        let filtered = build_filter_index(&base, spec, Notify::default()).unwrap();
+        wait(&filtered);
+        let filter_error = filtered.error.lock_recover().clone();
+        assert!(
+            filter_error
+                .as_deref()
+                .is_some_and(|error| error.contains("changed")),
+            "filtered indexing must reject bytes that differ from the base snapshot: {filter_error:?}"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn filtered_export_rejects_same_length_rewrite_and_preserves_destination() {
+        let path = file(100);
+        let mut index = build_index(&path, 6 * 1024 * 1024, Notify::default()).unwrap();
+        wait(&index);
+        wait_for_worker_exit(&mut index);
+
+        let original = std::fs::read(&path).unwrap();
+        let mut replacement = original.clone();
+        replacement[0] ^= 1;
+        std::fs::write(&path, &replacement).unwrap();
+        assert_eq!(replacement.len(), original.len());
+        Arc::get_mut(&mut index).unwrap().stamp = FileStamp::read(&path).unwrap();
+
+        let destination = path.with_extension("export");
+        std::fs::write(&destination, b"keep existing destination").unwrap();
+        let error = export_filtered(&index, &destination, &FilterSpec::default()).unwrap_err();
+        assert!(
+            error.to_string().contains("changed"),
+            "export must reject same-length content changes: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&destination).unwrap(),
+            b"keep existing destination",
+            "a failed export must not replace an existing destination"
+        );
+        std::fs::remove_file(destination).unwrap();
         std::fs::remove_file(path).unwrap();
     }
 
