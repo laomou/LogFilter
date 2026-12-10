@@ -1336,14 +1336,12 @@ mod tests {
         };
         let filtered = build_filter_index(&base, spec, Notify::default()).unwrap();
         wait(&filtered);
+        let filter_error = filtered.error.lock_recover().clone();
         assert!(
-            filtered
-                .error
-                .lock_recover()
+            filter_error
                 .as_deref()
                 .is_some_and(|error| error.contains("changed")),
-            "filtered indexing must reject bytes that differ from the base snapshot: {:?}",
-            filtered.error.lock_recover()
+            "filtered indexing must reject bytes that differ from the base snapshot: {filter_error:?}"
         );
         std::fs::remove_file(path).unwrap();
     }
