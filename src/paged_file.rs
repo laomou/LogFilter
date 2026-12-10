@@ -116,9 +116,17 @@ impl ContentHasher {
 /// Re-read a fixed snapshot length through an independent file handle.
 /// Callers validate the path identity before and after this read.
 fn fingerprint_file(file: &File, length: u64) -> io::Result<ContentFingerprint> {
+    fingerprint_file_with_domain(file, length, b"snapshot")
+}
+
+fn fingerprint_file_with_domain(
+    file: &File,
+    length: u64,
+    domain: &[u8],
+) -> io::Result<ContentFingerprint> {
     let mut reader = file.try_clone()?;
     reader.seek(SeekFrom::Start(0))?;
-    let mut hasher = ContentHasher::new(b"snapshot");
+    let mut hasher = ContentHasher::new(domain);
     let mut remaining = length;
     let mut buffer = [0u8; 64 * 1024];
     while remaining > 0 {
@@ -806,7 +814,7 @@ fn load_page_cancellable(
             .get(usize::try_from(page).unwrap_or(usize::MAX))
             .copied()
         {
-            if fingerprint_file(&file, index.file_len)? != expected {
+            if fingerprint_file_with_domain(&file, index.file_len, b"page")? != expected {
                 return Err(io::Error::other(FileChangedError));
             }
         }
