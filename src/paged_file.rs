@@ -1267,6 +1267,117 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    fn wait_for_worker_exit(index: &mut Arc<PagedIndex>) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while Arc::strong_count(index) > 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "index worker did not exit"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn filtered_page_rejects_changes_to_previously_excluded_rows() {
+        let path = file(100);
+        let base = build_index(&path, 6 * 1024 * 1024, Notify::default()).unwrap();
+        wait(&base);
+        let spec = FilterSpec {
+            allowed_tags: Some(["Tag1".to_string()].into()),
+            ..Default::default()
+        };
+        let mut filtered = build_filter_index(&base, spec.clone(), Notify::default()).unwrap();
+        wait(&filtered);
+        wait_for_worker_exit(&mut filtered);
+
+        // Line zero is excluded (Tag0). Change only its filter membership,
+        // keeping the byte length and file identity unchanged.
+        let original = std::fs::read(&path).unwrap();
+        let mut replacement = original.clone();
+        let offset = replacement
+            .windows(b"Tag0".len())
+            .position(|window| window == b"Tag0")
+            .expect("fixture starts with a Tag0 row");
+        replacement[offset..offset + 4].copy_from_slice(b"Tag1");
+        std::fs::write(&path, &replacement).unwrap();
+        assert_eq!(replacement.len(), original.len());
+
+        // Make metadata validation agree with the rewritten file so this test
+        // specifically exercises the page-range content fingerprint.
+        Arc::get_mut(&mut filtered).unwrap().stamp = FileStamp::read(&path).unwrap();
+        let error = load_page_sync(&filtered, 0, Some(&spec)).unwrap_err();
+        assert!(
+            error.to_string().contains("changed"),
+            "a changed excluded row must invalidate the filtered page: {error}"
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn filtered_index_rejects_content_different_from_its_base_snapshot() {
+        let path = file(100);
+        let mut base = build_index(&path, 6 * 1024 * 1024, Notify::default()).unwrap();
+        wait(&base);
+        wait_for_worker_exit(&mut base);
+
+        let original = std::fs::read(&path).unwrap();
+        let mut replacement = original.clone();
+        replacement[0] ^= 1;
+        std::fs::write(&path, &replacement).unwrap();
+        assert_eq!(replacement.len(), original.len());
+        // Bypass metadata-only detection; the base content fingerprint must
+        // still prevent a filter index from adopting the rewritten snapshot.
+        Arc::get_mut(&mut base).unwrap().stamp = FileStamp::read(&path).unwrap();
+
+        let spec = FilterSpec {
+            allowed_tags: Some(["Tag1".to_string()].into()),
+            ..Default::default()
+        };
+        let filtered = build_filter_index(&base, spec, Notify::default()).unwrap();
+        wait(&filtered);
+        assert!(
+            filtered
+                .error
+                .lock_recover()
+                .as_deref()
+                .is_some_and(|error| error.contains("changed")),
+            "filtered indexing must reject bytes that differ from the base snapshot: {:?}",
+            filtered.error.lock_recover()
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn filtered_export_rejects_same_length_rewrite_and_preserves_destination() {
+        let path = file(100);
+        let mut index = build_index(&path, 6 * 1024 * 1024, Notify::default()).unwrap();
+        wait(&index);
+        wait_for_worker_exit(&mut index);
+
+        let original = std::fs::read(&path).unwrap();
+        let mut replacement = original.clone();
+        replacement[0] ^= 1;
+        std::fs::write(&path, &replacement).unwrap();
+        assert_eq!(replacement.len(), original.len());
+        Arc::get_mut(&mut index).unwrap().stamp = FileStamp::read(&path).unwrap();
+
+        let destination = path.with_extension("export");
+        std::fs::write(&destination, b"keep existing destination").unwrap();
+        let error = export_filtered(&index, &destination, &FilterSpec::default()).unwrap_err();
+        assert!(
+            error.to_string().contains("changed"),
+            "export must reject same-length content changes: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&destination).unwrap(),
+            b"keep existing destination",
+            "a failed export must not replace an existing destination"
+        );
+        std::fs::remove_file(destination).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn page_load_rejects_a_file_changed_after_indexing() {
         let path = file(100);
