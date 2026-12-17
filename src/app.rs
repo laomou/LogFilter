@@ -3361,7 +3361,8 @@ impl App {
                     );
                     let goto_clicked = ui.button("↵").on_hover_text(tr!("goto")).clicked();
                     if goto_clicked
-                        || (goto_resp.has_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)))
+                        || (goto_resp.lost_focus()
+                            && ctx.input(|i| i.key_pressed(egui::Key::Enter)))
                     {
                         match self.ui.goto_line.trim().parse::<usize>() {
                             Ok(n) if n > 0 => goto_target = Some(n - 1),
@@ -5744,21 +5745,44 @@ mod ui_tests {
     use egui_kittest::Harness;
 
     #[test]
-    fn goto_click_navigates_to_same_row_as_enter() {
+    fn goto_click_and_enter_navigate_to_same_row() {
         let mut h = harness();
         h.run();
         inject(h.state_mut(), 100);
+
+        h.state_mut().ui.goto_line = "42".into();
+        h.run();
+        h.get_by(|node| {
+            node.role() == egui::Role::TextInput && node.value().as_deref() == Some("42")
+        })
+        .click();
+        h.run();
+        assert!(h
+            .get_by(|node| {
+                node.role() == egui::Role::TextInput && node.value().as_deref() == Some("42")
+            })
+            .is_focused());
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(h.state().selection_cursor, Some(41));
+
+        h.state_mut().ui.goto_line = "0".into();
+        h.run();
+        h.get_by(|node| {
+            node.role() == egui::Role::TextInput && node.value().as_deref() == Some("0")
+        })
+        .click();
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(h.state().selection_cursor, Some(41));
+        assert_eq!(h.state().status, tr!("invalid_line"));
+
         h.state_mut().ui.goto_line = "42".into();
         h.run();
         h.get_by_label("↵").click();
         h.run();
         assert_eq!(h.state().selection_cursor, Some(41));
-        h.state_mut().ui.goto_line = "0".into();
-        h.run();
-        h.get_by_label("↵").click();
-        h.run();
-        assert_eq!(h.state().selection_cursor, Some(41));
-        assert_eq!(h.state().status, tr!("invalid_line"));
     }
 
     #[test]
