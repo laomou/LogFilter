@@ -211,6 +211,12 @@ pub struct App {
     cached_shortcut_rows: Vec<EmptyShortcutRow>,
     /// Column widths mirrored from the table each frame; persisted to config on exit.
     cached_col_widths: ColumnWidths,
+    #[cfg(test)]
+    last_gutter_rect: Option<egui::Rect>,
+    #[cfg(test)]
+    last_gutter_rows: Vec<(usize, u64, egui::Rangef)>,
+    #[cfg(test)]
+    last_table_scroll_offset_y: f32,
     /// Pending result from a background save_filtered() operation.
     save_result_rx: Option<crossbeam_channel::Receiver<SaveOutcome>>,
     /// Set by the background file-load thread when a mid-stream read error
@@ -543,6 +549,12 @@ impl App {
             cached_picker_entries_len: 0,
             cached_shortcut_rows: empty_shortcut_rows(),
             cached_col_widths: init_col_widths,
+            #[cfg(test)]
+            last_gutter_rect: None,
+            #[cfg(test)]
+            last_gutter_rows: Vec::new(),
+            #[cfg(test)]
+            last_table_scroll_offset_y: 0.0,
             save_result_rx: None,
             load_error: None,
             paged: None,
@@ -875,16 +887,8 @@ impl App {
     }
 
     fn switch_theme(&mut self, ctx: &egui::Context, theme: Theme) {
-        let old_defaults = if self.cfg.view.theme == Theme::Dark {
-            config::ColorsConfig::dark_defaults()
-        } else {
-            config::ColorsConfig::light_defaults()
-        };
-        let new_defaults = if theme == Theme::Dark {
-            config::ColorsConfig::dark_defaults()
-        } else {
-            config::ColorsConfig::light_defaults()
-        };
+        let old_defaults = config::ColorsConfig::defaults_for(self.cfg.view.theme);
+        let new_defaults = config::ColorsConfig::defaults_for(theme);
         self.cfg.colors.migrate(&old_defaults, &new_defaults);
         self.cached_level_colors = parse_level_colors(&self.cfg);
         self.cached_highlight_palette = self
@@ -2168,6 +2172,12 @@ impl App {
             self.ui.picker = None;
         }
     }
+}
+
+fn line_no_digits(line_no: u64) -> usize {
+    line_no
+        .checked_ilog10()
+        .map_or(1, |digits| digits as usize + 1)
 }
 
 fn apply_theme(ctx: &egui::Context, theme: Theme) {
@@ -3664,52 +3674,17 @@ impl App {
     }
 
     fn ui_table(&mut self, ui: &mut egui::Ui) {
+        struct GutterRow {
+            row_idx: usize,
+            line_no: u64,
+            selected: bool,
+            y_range: egui::Rangef,
+        }
+
         // Log table
         let ctx = ui.ctx().clone();
         egui::CentralPanel::default().show(ui, |ui| {
-            let font = FontId::monospace(self.cfg.view.font_size);
-            let max_line_digits = self
-                .model
-                .read_recover()
-                .entries
-                .iter()
-                .map(|entry| entry.line_no)
-                .max()
-                .unwrap_or(0)
-                .to_string()
-                .len()
-                .max(1);
-            let digit_width = ui.ctx().fonts_mut(|fonts| fonts.glyph_width(&font, '0'));
-            let gutter_width = (digit_width * max_line_digits as f32 + 16.0).clamp(36.0, 160.0);
-            let available = ui.available_rect_before_wrap();
-            let gutter_rect = egui::Rect::from_min_size(
-                available.min,
-                egui::vec2(gutter_width, available.height()),
-            );
-            let table_rect = egui::Rect::from_min_size(
-                available.min + egui::vec2(gutter_width, 0.0),
-                egui::vec2(
-                    (available.width() - gutter_width).max(1.0),
-                    available.height(),
-                ),
-            );
-            let row_h = (self.cfg.view.font_size * 1.35).ceil().max(16.0);
-            let header_h = (self.cfg.view.font_size * 1.6).ceil().max(20.0);
-            let row_stride = row_h
-                + ui.visuals().table.cell_margin.sum().y
-                + ui.visuals().table.row_stroke.width;
-            let mut table_output: Option<egui::scroll_area::ScrollAreaOutput<()>> = None;
-
-            ui.scope_builder(
-                egui::UiBuilder::new()
-                    .max_rect(table_rect)
-                    .layout(egui::Layout::top_down(egui::Align::Min)),
-                |ui| {
             self.refresh_highlight_caches();
-            let highlight_palette: &[Color32] = &self.cached_highlight_palette;
-            let highlight_tokens: &[String] = &self.cached_highlight_tokens;
-            let find_tokens: &[String] = &self.cached_find_tokens;
-
             let column_keys = self.column_keys();
             let mut cols_show: Vec<(bool, String, f32)> = column_keys
                 .iter()
@@ -3732,46 +3707,67 @@ impl App {
                 cols_show[fallback].0 = true;
             }
             let last_visible = cols_show.iter().rposition(|(v, _, _)| *v);
-            let table_available_height = ui.available_height();
-            let mut table = TableBuilder::new(ui)
-                .striped(true)
-                .resizable(true)
-                // Follow new rows as they stream in (adb / file tailing) while
-                // "Auto-scroll" is on. egui only pins to the bottom while the view
-                // is already there, releases the moment the user scrolls up, and
-                // defers to an explicit scroll_to_row (goto/arrows) — so it never
-                // fights manual navigation.
-                .stick_to_bottom(self.auto_scroll)
-                // Fill all available vertical space instead of egui_extras'
-                // default 800px cap / content-shrink, so the table uses the whole
-                // available window.
-                .auto_shrink([false, false])
-                .max_scroll_height(f32::INFINITY)
-                // Always show the vertical scrollbar: keeps a stable gutter (no
-                // remainder-column reflow when it would otherwise toggle) and is
-                // the preferred look here.
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                .sense(egui::Sense::click());
-            for (i, (visible, _, w)) in cols_show.iter().enumerate() {
-                if !*visible {
-                    continue;
-                }
-                if Some(i) == last_visible {
-                    table = table.column(Column::remainder().at_least(*w));
-                } else {
-                    table = table.column(Column::initial(*w).at_least(*w * 0.5));
-                }
-            }
-            if let Some(scroll_to) = self.pending_scroll.take() {
-                table = table.scroll_to_row(scroll_to, Some(egui::Align::Center));
-            }
+            let pending_scroll = self.pending_scroll.take();
             let sel = self.selected_rows.clone();
 
+            // Row/header heights scale with the font so larger sizes don't clip.
+            // ~1.35× line-height matches egui's default proportions for tables.
+            let font = FontId::monospace(self.cfg.view.font_size);
+            let row_h = (self.cfg.view.font_size * 1.35).ceil().max(16.0);
+            let header_h = (self.cfg.view.font_size * 1.6).ceil().max(20.0);
+            let table_style = ui.visuals().table;
+            let row_stride = row_h + table_style.cell_margin.sum().y + table_style.row_stroke.width;
+            let header_outer_h =
+                header_h + table_style.cell_margin.sum().y + table_style.header_stroke.width;
+
+            // Acquire the model read lock once per frame so the gutter width,
+            // table rows, and gutter line numbers all observe the same snapshot.
             let model = self.model.read_recover();
             let show_empty_shortcuts = model.entries.is_empty();
             let entries = &model.entries;
             let filtered = &model.filtered;
             let bookmarks = &model.bookmarks;
+
+            let gutter_width = if show_empty_shortcuts {
+                0.0
+            } else {
+                // Entries are strictly ascending by line_no, so the last entry
+                // gives the maximum digit count in O(1).
+                let max_line_digits =
+                    line_no_digits(entries.last().map_or(0, |entry| entry.line_no));
+                let digit_width = ctx.fonts_mut(|fonts| fonts.glyph_width(&font, '0'));
+                (digit_width * max_line_digits as f32 + 16.0).clamp(36.0, 160.0)
+            };
+            let available = ui.available_rect_before_wrap();
+            let gutter_rect = egui::Rect::from_min_size(
+                available.min,
+                egui::vec2(gutter_width, available.height()),
+            );
+            let table_rect = egui::Rect::from_min_size(
+                available.min + egui::vec2(gutter_width, 0.0),
+                egui::vec2(
+                    (available.width() - gutter_width).max(1.0),
+                    available.height(),
+                ),
+            );
+            let available_rows = ((table_rect.height() - header_outer_h) / row_stride)
+                .floor()
+                .max(0.0) as usize;
+
+            // Forward vertical wheel scrolling while hovering the fixed gutter
+            // into the table's scroll area.
+            let gutter_wheel_y = if !show_empty_shortcuts && ui.rect_contains_pointer(gutter_rect) {
+                ctx.input(|i| i.smooth_scroll_delta.y)
+            } else {
+                0.0
+            };
+            if gutter_wheel_y != 0.0 {
+                ctx.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+            }
+
+            let highlight_palette: &[Color32] = &self.cached_highlight_palette;
+            let highlight_tokens: &[String] = &self.cached_highlight_tokens;
+            let find_tokens: &[String] = &self.cached_find_tokens;
             let use_highlight = !highlight_tokens.is_empty() || !find_tokens.is_empty();
 
             let mut clicked_row: Option<usize> = None;
@@ -3784,6 +3780,8 @@ impl App {
             // Widths captured from body.widths() this frame; mapped back to the
             // named cached_col_widths map below (visible columns only).
             let mut new_col_widths: Option<Vec<f32>> = None;
+            let mut gutter_rows: Vec<GutterRow> = Vec::new();
+            let mut table_output: Option<egui::scroll_area::ScrollAreaOutput<()>> = None;
 
             let picker_of = |key: &str| -> Option<PickerCol> {
                 match key {
@@ -3795,295 +3793,456 @@ impl App {
                 }
             };
 
-            // Row/header heights scale with the font so larger sizes don't clip.
-            // ~1.35× line-height matches egui's default proportions for tables.
-            let available_rows = ((table_available_height - header_h) / row_h).floor() as usize;
-            self.visible_table_rows = available_rows.max(1);
-
-            table_output = Some(
-                table
-                    .header(header_h, |mut h| {
-                    for (i, (visible, name, _)) in cols_show.iter().enumerate() {
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(table_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                |ui| {
+                    let mut table = TableBuilder::new(ui)
+                        .striped(true)
+                        .resizable(true)
+                        // Follow new rows as they stream in (adb / file tailing) while
+                        // "Auto-scroll" is on. egui only pins to the bottom while the view
+                        // is already there, releases the moment the user scrolls up, and
+                        // defers to an explicit scroll_to_row (goto/arrows) — so it never
+                        // fights manual navigation.
+                        .stick_to_bottom(self.auto_scroll)
+                        // Fill all available vertical space instead of egui_extras'
+                        // default 800px cap / content-shrink, so the table uses the whole
+                        // available window.
+                        .auto_shrink([false, false])
+                        .max_scroll_height(f32::INFINITY)
+                        // Always show the vertical scrollbar: keeps a stable gutter (no
+                        // remainder-column reflow when it would otherwise toggle) and is
+                        // the preferred look here.
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                        )
+                        .sense(egui::Sense::click());
+                    for (i, (visible, _, w)) in cols_show.iter().enumerate() {
                         if !*visible {
                             continue;
                         }
-                        let pk = picker_of(&column_keys[i]);
-                        // Dropdown marker: use ▼ (U+25BC) — a universally recognized
-                        // "click for menu" symbol rendered from the Proportional
-                        // font fallback chain (Monospace now mirrors Proportional).
-                        let label = if pk.is_some() {
-                            format!("{name} ▼")
+                        if Some(i) == last_visible {
+                            table = table.column(Column::remainder().at_least(*w));
                         } else {
-                            name.to_string()
-                        };
-                        h.col(|ui| {
-                            let resp = ui
-                                .add(
-                                    egui::Label::new(
-                                        egui::RichText::new(&label).font(font.clone()).strong(),
-                                    )
-                                    .truncate()
-                                    .sense(egui::Sense::click()),
-                                )
-                                .on_hover_text(&label);
-                            if let Some(p) = pk {
-                                if resp.clicked() {
-                                    open_picker = Some((p, resp.rect.left_bottom()));
-                                }
-                            }
-                            resp.context_menu(|ui| {
-                                let can_filter = pk.is_some();
-                                if ui
-                                    .add_enabled(can_filter, egui::Button::new(tr!("filter_this")))
-                                    .clicked()
-                                {
-                                    if let Some(p) = pk {
-                                        open_picker = Some((p, resp.rect.left_bottom()));
-                                    }
-                                    ui.close();
-                                }
-                                ui.separator();
-                                // Forbid hiding the last visible column (keeps the
-                                // table and its headers usable).
-                                let only_one_col =
-                                    cols_show.iter().filter(|(v, _, _)| *v).count() == 1;
-                                if ui
-                                    .add_enabled(!only_one_col, egui::Button::new(tr!("hide_this")))
-                                    .clicked()
-                                {
-                                    hide_col_idx = Some(i);
-                                    ui.close();
-                                }
-                            });
-                        });
+                            table = table.column(Column::initial(*w).at_least(*w * 0.5));
+                        }
                     }
-                })
-                .body(|body| {
-                    // Capture current column widths (visible columns only) so we
-                    // can persist them on exit via cached_col_widths.
-                    new_col_widths = Some(body.widths().to_vec());
-                    if show_empty_shortcuts {
-                        let shortcut_rows = &self.cached_shortcut_rows;
-                        let row_count = EMPTY_SHORTCUT_TOP_PADDING_ROWS + shortcut_rows.len();
-                        body.rows(row_h, row_count, |mut row| {
-                            if row.index() < EMPTY_SHORTCUT_TOP_PADDING_ROWS {
-                                for (visible, _, _) in cols_show.iter() {
-                                    if *visible {
-                                        row.col(|_| {});
+                    if let Some(scroll_to) = pending_scroll {
+                        table = table.scroll_to_row(scroll_to, Some(egui::Align::Center));
+                    }
+
+                    table_output = Some(
+                        table
+                            .header(header_h, |mut h| {
+                                for (i, (visible, name, _)) in cols_show.iter().enumerate() {
+                                    if !*visible {
+                                        continue;
                                     }
-                                }
-                                return;
-                            }
-                            let shortcut =
-                                &shortcut_rows[row.index() - EMPTY_SHORTCUT_TOP_PADDING_ROWS];
-                            let text = |s: &str| {
-                                egui::RichText::new(s)
-                                    .font(font.clone())
-                                    .color(Color32::DARK_GRAY)
-                            };
-                            for (key, (visible, _, _)) in column_keys.iter().zip(&cols_show) {
-                                if !visible {
-                                    continue;
-                                }
-                                row.col(|ui| {
-                                    let value = match key.as_str() {
-                                        "level" => "I",
-                                        "tag" => &shortcut.tag,
-                                        "message" => &shortcut.message,
-                                        _ => "",
+                                    let pk = picker_of(&column_keys[i]);
+                                    // Dropdown marker: use ▼ (U+25BC) — a universally recognized
+                                    // "click for menu" symbol rendered from the Proportional
+                                    // font fallback chain (Monospace now mirrors Proportional).
+                                    let label = if pk.is_some() {
+                                        format!("{name} ▼")
+                                    } else {
+                                        name.to_string()
                                     };
-                                    ui.add(egui::Label::new(text(value)).truncate());
-                                });
-                            }
-                        });
-                        return;
-                    }
-                    body.rows(row_h, filtered.len(), |mut row| {
-                        let row_idx = row.index();
-                        let entry_idx = filtered[row_idx];
-                        let e = &entries[entry_idx as usize];
-                        let col = level_color(e.level, &self.cached_level_colors);
-                        let is_selected = sel.contains(&row_idx);
-                        let is_bookmarked = bookmarks.contains(&entry_idx);
-                        row.set_selected(is_selected);
-
-                        // Render each cell with the configured monospace font so
-                        // View → Font size affects *every* column, not just Tag/Message.
-                        // truncate() keeps every cell on a single line (… on overflow).
-                        let render = |ui: &mut egui::Ui, s: &str| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(s).font(font.clone()).color(col),
-                                )
-                                .truncate(),
-                            );
-                        };
-
-                        for (key, (visible, _, _)) in column_keys.iter().zip(&cols_show) {
-                            if !visible {
-                                continue;
-                            }
-                            match key.as_str() {
-                                "date" => {
-                                    row.col(|ui| {
-                                        render(ui, e.date());
+                                    h.col(|ui| {
+                                        let resp = ui
+                                            .add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&label)
+                                                        .font(font.clone())
+                                                        .strong(),
+                                                )
+                                                .truncate()
+                                                .sense(egui::Sense::click()),
+                                            )
+                                            .on_hover_text(&label);
+                                        if let Some(p) = pk {
+                                            if resp.clicked() {
+                                                open_picker = Some((p, resp.rect.left_bottom()));
+                                            }
+                                        }
+                                        resp.context_menu(|ui| {
+                                            let can_filter = pk.is_some();
+                                            if ui
+                                                .add_enabled(
+                                                    can_filter,
+                                                    egui::Button::new(tr!("filter_this")),
+                                                )
+                                                .clicked()
+                                            {
+                                                if let Some(p) = pk {
+                                                    open_picker =
+                                                        Some((p, resp.rect.left_bottom()));
+                                                }
+                                                ui.close();
+                                            }
+                                            ui.separator();
+                                            // Forbid hiding the last visible column (keeps the
+                                            // table and its headers usable).
+                                            let only_one_col =
+                                                cols_show.iter().filter(|(v, _, _)| *v).count()
+                                                    == 1;
+                                            if ui
+                                                .add_enabled(
+                                                    !only_one_col,
+                                                    egui::Button::new(tr!("hide_this")),
+                                                )
+                                                .clicked()
+                                            {
+                                                hide_col_idx = Some(i);
+                                                ui.close();
+                                            }
+                                        });
                                     });
                                 }
-                                "time" => {
-                                    row.col(|ui| {
-                                        render(ui, e.time());
-                                    });
+                            })
+                            .body(|mut body| {
+                                // Capture current column widths (visible columns only) so we
+                                // can persist them on exit via cached_col_widths.
+                                new_col_widths = Some(body.widths().to_vec());
+                                if gutter_wheel_y != 0.0 {
+                                    body.ui_mut().scroll_with_delta_animation(
+                                        egui::vec2(0.0, gutter_wheel_y),
+                                        egui::style::ScrollAnimation::none(),
+                                    );
                                 }
-                                "level" => {
-                                    row.col(|ui| {
-                                        render(ui, &self.cell_text(e, "level"));
-                                    });
-                                }
-                                "pid" => {
-                                    row.col(|ui| {
-                                        render(ui, e.pid());
-                                    });
-                                }
-                                "tid" => {
-                                    row.col(|ui| {
-                                        render(ui, e.tid());
-                                    });
-                                }
-                                "uid" => {
-                                    row.col(|ui| {
-                                        render(ui, e.uid());
-                                    });
-                                }
-                                "tag" => {
-                                    // Render a plain (non-interactive) label so the *cell*
-                                    // keeps the pointer hover — an inner Sense::click label
-                                    // would steal it and kill the row-hover highlight.
-                                    let (_, resp) = row.col(|ui| {
-                                        if use_highlight {
-                                            let job = build_highlighted(
-                                                e.tag(),
-                                                highlight_tokens,
-                                                find_tokens,
-                                                col,
-                                                font.clone(),
-                                                highlight_palette,
-                                            );
-                                            ui.add(egui::Label::new(job).truncate());
-                                        } else {
-                                            render(ui, e.tag());
+                                if show_empty_shortcuts {
+                                    let shortcut_rows = &self.cached_shortcut_rows;
+                                    let row_count =
+                                        EMPTY_SHORTCUT_TOP_PADDING_ROWS + shortcut_rows.len();
+                                    body.rows(row_h, row_count, |mut row| {
+                                        if row.index() < EMPTY_SHORTCUT_TOP_PADDING_ROWS {
+                                            for (visible, _, _) in cols_show.iter() {
+                                                if *visible {
+                                                    row.col(|_| {});
+                                                }
+                                            }
+                                            return;
+                                        }
+                                        let shortcut = &shortcut_rows
+                                            [row.index() - EMPTY_SHORTCUT_TOP_PADDING_ROWS];
+                                        let text = |s: &str| {
+                                            egui::RichText::new(s)
+                                                .font(font.clone())
+                                                .color(Color32::DARK_GRAY)
+                                        };
+                                        for (key, (visible, _, _)) in
+                                            column_keys.iter().zip(&cols_show)
+                                        {
+                                            if !visible {
+                                                continue;
+                                            }
+                                            row.col(|ui| {
+                                                let value = match key.as_str() {
+                                                    "level" => "I",
+                                                    "tag" => &shortcut.tag,
+                                                    "message" => &shortcut.message,
+                                                    _ => "",
+                                                };
+                                                ui.add(egui::Label::new(text(value)).truncate());
+                                            });
                                         }
                                     });
-                                    if alt && resp.clicked() {
-                                        alt_left_tag = Some(e.tag().to_string());
-                                    } else if resp.clicked() {
-                                        // Plain click on the Tag cell selects the row.
-                                        clicked_row = Some(row_idx);
-                                    }
-                                    if resp.double_clicked() {
-                                        double_clicked_row = Some(row_idx);
-                                    }
+                                    return;
                                 }
-                                "bookmark" => {
-                                    row.col(|ui| {
-                                        if is_bookmarked {
-                                            ui.add(egui::Label::new(
-                                                egui::RichText::new("★")
+                                body.rows(row_h, filtered.len(), |mut row| {
+                                    let row_idx = row.index();
+                                    let entry_idx = filtered[row_idx];
+                                    let e = &entries[entry_idx as usize];
+                                    let col = level_color(e.level, &self.cached_level_colors);
+                                    let is_selected = sel.contains(&row_idx);
+                                    let is_bookmarked = bookmarks.contains(&entry_idx);
+                                    row.set_selected(is_selected);
+
+                                    // Render each cell with the configured monospace font so
+                                    // View → Font size affects *every* column, not just Tag/Message.
+                                    // truncate() keeps every cell on a single line (… on overflow).
+                                    let render = |ui: &mut egui::Ui, s: &str| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(s)
                                                     .font(font.clone())
-                                                    .color(Color32::from_rgb(80, 140, 255)),
-                                            ));
+                                                    .color(col),
+                                            )
+                                            .truncate(),
+                                        );
+                                    };
+
+                                    for (key, (visible, _, _)) in column_keys.iter().zip(&cols_show)
+                                    {
+                                        if !visible {
+                                            continue;
                                         }
-                                    });
-                                }
-                                "message" => {
-                                    let (_, resp) = row.col(|ui| {
-                                        if use_highlight {
-                                            let job = build_highlighted(
-                                                e.message(),
-                                                highlight_tokens,
-                                                find_tokens,
-                                                col,
-                                                font.clone(),
-                                                highlight_palette,
-                                            );
-                                            ui.add(egui::Label::new(job).truncate());
-                                        } else {
-                                            render(ui, e.message());
+                                        match key.as_str() {
+                                            "date" => {
+                                                row.col(|ui| {
+                                                    render(ui, e.date());
+                                                });
+                                            }
+                                            "time" => {
+                                                row.col(|ui| {
+                                                    render(ui, e.time());
+                                                });
+                                            }
+                                            "level" => {
+                                                row.col(|ui| {
+                                                    render(ui, &self.cell_text(e, "level"));
+                                                });
+                                            }
+                                            "pid" => {
+                                                row.col(|ui| {
+                                                    render(ui, e.pid());
+                                                });
+                                            }
+                                            "tid" => {
+                                                row.col(|ui| {
+                                                    render(ui, e.tid());
+                                                });
+                                            }
+                                            "uid" => {
+                                                row.col(|ui| {
+                                                    render(ui, e.uid());
+                                                });
+                                            }
+                                            "tag" => {
+                                                // Render a plain (non-interactive) label so the *cell*
+                                                // keeps the pointer hover — an inner Sense::click label
+                                                // would steal it and kill the row-hover highlight.
+                                                let (_, resp) = row.col(|ui| {
+                                                    if use_highlight {
+                                                        let job = build_highlighted(
+                                                            e.tag(),
+                                                            highlight_tokens,
+                                                            find_tokens,
+                                                            col,
+                                                            font.clone(),
+                                                            highlight_palette,
+                                                        );
+                                                        ui.add(egui::Label::new(job).truncate());
+                                                    } else {
+                                                        render(ui, e.tag());
+                                                    }
+                                                });
+                                                if alt && resp.clicked() {
+                                                    alt_left_tag = Some(e.tag().to_string());
+                                                } else if resp.clicked() {
+                                                    // Plain click on the Tag cell selects the row.
+                                                    clicked_row = Some(row_idx);
+                                                }
+                                                if resp.double_clicked() {
+                                                    double_clicked_row = Some(row_idx);
+                                                }
+                                            }
+                                            "bookmark" => {
+                                                row.col(|ui| {
+                                                    if is_bookmarked {
+                                                        ui.add(egui::Label::new(
+                                                            egui::RichText::new("★")
+                                                                .font(font.clone())
+                                                                .color(Color32::from_rgb(
+                                                                    80, 140, 255,
+                                                                )),
+                                                        ));
+                                                    }
+                                                });
+                                            }
+                                            "message" => {
+                                                let (_, resp) = row.col(|ui| {
+                                                    if use_highlight {
+                                                        let job = build_highlighted(
+                                                            e.message(),
+                                                            highlight_tokens,
+                                                            find_tokens,
+                                                            col,
+                                                            font.clone(),
+                                                            highlight_palette,
+                                                        );
+                                                        ui.add(egui::Label::new(job).truncate());
+                                                    } else {
+                                                        render(ui, e.message());
+                                                    }
+                                                });
+                                                // The cell senses clicks (table Sense::click); a plain
+                                                // left-click selects the row.
+                                                if resp.clicked() {
+                                                    clicked_row = Some(row_idx);
+                                                }
+                                                if resp.double_clicked() {
+                                                    double_clicked_row = Some(row_idx);
+                                                }
+                                                resp.context_menu(|ui| {
+                                                    if ui.button(tr!("copy_message")).clicked() {
+                                                        if self.selected_rows.len() > 1 {
+                                                            copy_cell_text = Some(
+                                                                Self::copy_selected_column_text(
+                                                                    entries,
+                                                                    filtered,
+                                                                    &self.selected_rows,
+                                                                    |e| e.message(),
+                                                                ),
+                                                            );
+                                                        } else {
+                                                            copy_cell_text =
+                                                                Some(e.message().to_string());
+                                                        }
+                                                        ui.close();
+                                                    }
+                                                    if ui.button(tr!("copy_row")).clicked() {
+                                                        if self.selected_rows.len() > 1 {
+                                                            copy_cell_text = Some(
+                                                                self.selected_rows_text(&model),
+                                                            );
+                                                        } else {
+                                                            copy_cell_text =
+                                                                Some(self.visible_row_text(e));
+                                                        }
+                                                        ui.close();
+                                                    }
+                                                });
+                                            }
+                                            _ => {
+                                                let (_, response) =
+                                                    row.col(|ui| render(ui, e.field(key)));
+                                                response.context_menu(|ui| {
+                                                    if ui.button(tr!("copy_cell")).clicked() {
+                                                        copy_cell_text =
+                                                            Some(e.field(key).to_owned());
+                                                        ui.close();
+                                                    }
+                                                });
+                                            }
                                         }
+                                    }
+
+                                    let response = row.response();
+                                    gutter_rows.push(GutterRow {
+                                        row_idx,
+                                        line_no: e.line_no,
+                                        selected: is_selected,
+                                        y_range: response.rect.y_range(),
                                     });
-                                    // The cell senses clicks (table Sense::click); a plain
-                                    // left-click selects the row.
-                                    if resp.clicked() {
+                                    if response.clicked() {
                                         clicked_row = Some(row_idx);
                                     }
-                                    if resp.double_clicked() {
+                                    if response.double_clicked() {
                                         double_clicked_row = Some(row_idx);
                                     }
-                                    resp.context_menu(|ui| {
-                                        if ui.button(tr!("copy_message")).clicked() {
-                                            if self.selected_rows.len() > 1 {
-                                                copy_cell_text =
-                                                    Some(Self::copy_selected_column_text(
-                                                        entries,
-                                                        filtered,
-                                                        &self.selected_rows,
-                                                        |e| e.message(),
-                                                    ));
-                                            } else {
-                                                copy_cell_text = Some(e.message().to_string());
-                                            }
-                                            ui.close();
-                                        }
-                                        if ui.button(tr!("copy_row")).clicked() {
-                                            if self.selected_rows.len() > 1 {
-                                                copy_cell_text =
-                                                    Some(self.selected_rows_text(&model));
-                                            } else {
-                                                copy_cell_text = Some(self.visible_row_text(e));
-                                            }
-                                            ui.close();
-                                        }
-                                    });
-                                }
-                                _ => {
-                                    let (_, response) = row.col(|ui| render(ui, e.field(key)));
-                                    response.context_menu(|ui| {
-                                        if ui.button(tr!("copy_cell")).clicked() {
-                                            copy_cell_text = Some(e.field(key).to_owned());
-                                            ui.close();
-                                        }
-                                    });
-                                }
+                                });
+                            }),
+                    );
+                },
+            );
+
+            drop(model);
+            self.visible_table_rows = available_rows.max(1);
+
+            #[cfg(test)]
+            {
+                self.last_gutter_rect = (!show_empty_shortcuts).then_some(gutter_rect);
+                self.last_gutter_rows = gutter_rows
+                    .iter()
+                    .map(|row| (row.row_idx, row.line_no, row.y_range))
+                    .collect();
+                self.last_table_scroll_offset_y = table_output
+                    .as_ref()
+                    .map_or(0.0, |output| output.state.unclamped_offset().y);
+            }
+
+            // Render the fixed source-line gutter at the exact screen-space y
+            // ranges painted by the table this frame so scrolling and selection
+            // highlights never desync by a frame.
+            if !show_empty_shortcuts {
+                if let Some(output) = table_output {
+                    let body_top = output.inner_rect.top();
+                    let body_bottom = output.inner_rect.bottom();
+                    let full_gutter = egui::Rect::from_min_max(
+                        gutter_rect.min,
+                        egui::pos2(gutter_rect.right(), body_bottom),
+                    );
+                    let body_clip = egui::Rect::from_min_max(
+                        egui::pos2(gutter_rect.left(), body_top),
+                        egui::pos2(gutter_rect.right(), body_bottom),
+                    );
+                    let divider = ui.visuals().widgets.noninteractive.bg_stroke;
+                    let full_painter = ui.painter().with_clip_rect(full_gutter);
+                    full_painter.rect_filled(full_gutter, 0.0, ui.visuals().faint_bg_color);
+
+                    let body_painter = ui.painter().with_clip_rect(body_clip);
+                    let selected_fill = ui.visuals().table_selected_row_fill();
+                    let selected_text = ui.visuals().selection.stroke.color;
+                    let normal_text = ui.visuals().text_color();
+                    for row in &gutter_rows {
+                        let row_rect =
+                            egui::Rect::from_x_y_ranges(gutter_rect.x_range(), row.y_range);
+                        let hit_rect = row_rect.intersect(body_clip);
+                        if hit_rect.is_positive() {
+                            let resp = ui.interact(
+                                hit_rect,
+                                ui.scope_id().with(("gutter_row", row.row_idx)),
+                                egui::Sense::click(),
+                            );
+
+                            if resp.clicked() {
+                                clicked_row = Some(row.row_idx);
+                            }
+                            if resp.double_clicked() {
+                                double_clicked_row = Some(row.row_idx);
                             }
                         }
-
-                        let response = row.response();
-                        if response.clicked() {
-                            clicked_row = Some(row_idx);
+                        if row.selected {
+                            body_painter.rect_filled(row_rect, 0.0, selected_fill);
                         }
-                        if response.double_clicked() {
-                            double_clicked_row = Some(row_idx);
-                        }
-                    });
-                }),
-            );
+                        body_painter.text(
+                            egui::pos2(gutter_rect.right() - 8.0, row_rect.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            row.line_no.to_string(),
+                            font.clone(),
+                            if row.selected {
+                                selected_text
+                            } else {
+                                normal_text
+                            },
+                        );
+                    }
+                    if !divider.is_empty() {
+                        let divider_x = full_gutter.right() - divider.width * 0.5;
+                        full_painter.line_segment(
+                            [
+                                egui::pos2(divider_x, full_gutter.top()),
+                                egui::pos2(divider_x, full_gutter.bottom()),
+                            ],
+                            divider,
+                        );
+                    }
+                }
+            }
 
             let ctrl_or_cmd = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
             let shift = ctx.input(|i| i.modifiers.shift);
 
-            // Persist visible-column widths by field name, including custom fields.
+            // Persist visible-column widths by field name, keeping only overrides.
             if let Some(widths) = new_col_widths {
                 let mut wi = 0usize;
                 for (i, (visible, _, _)) in cols_show.iter().enumerate() {
                     if *visible {
                         if let Some(&width) = widths.get(wi) {
-                            self.cached_col_widths.insert(column_keys[i].clone(), width);
+                            let key = &column_keys[i];
+                            if width == config::default_column_width(key) {
+                                self.cached_col_widths.remove(key);
+                            } else {
+                                self.cached_col_widths.insert(key.clone(), width);
+                            }
                         }
                         wi += 1;
                     }
                 }
             }
 
-            drop(model);
             // Multi-select: Ctrl/Cmd+click toggles; Shift+click selects range;
             // plain click replaces selection with single row.
             if let Some(r) = clicked_row {
@@ -4140,59 +4299,6 @@ impl App {
                     anchor,
                     just_opened: true,
                 });
-            }
-                });
-
-            if let Some(output) = table_output {
-                let body_top = output.inner_rect.top();
-                let body_bottom = output.inner_rect.bottom();
-                let offset_y = output.state.unclamped_offset().y;
-                let body_clip = egui::Rect::from_min_max(
-                    egui::pos2(gutter_rect.left(), body_top),
-                    egui::pos2(gutter_rect.right(), body_bottom),
-                );
-                let painter = ui.painter().with_clip_rect(body_clip);
-                painter.rect_filled(body_clip, 0.0, ui.visuals().faint_bg_color);
-                painter.line_segment(
-                    [
-                        egui::pos2(gutter_rect.right(), body_top),
-                        egui::pos2(gutter_rect.right(), body_bottom),
-                    ],
-                    ui.visuals().widgets.noninteractive.bg_stroke,
-                );
-
-                let model = self.model.read_recover();
-                if !model.entries.is_empty() {
-                    let first_row = (offset_y / row_stride).floor().max(0.0) as usize;
-                    let last_row = (((offset_y + output.inner_rect.height()) / row_stride).ceil()
-                        as usize)
-                        .saturating_add(1);
-                    for row_idx in first_row..last_row.min(model.filtered.len()) {
-                        let entry_idx = model.filtered[row_idx] as usize;
-                        let line_no = model.entries[entry_idx].line_no;
-                        let row_top = body_top + row_idx as f32 * row_stride - offset_y;
-                        let row_rect = egui::Rect::from_min_size(
-                            egui::pos2(gutter_rect.left(), row_top),
-                            egui::vec2(gutter_rect.width(), row_stride),
-                        );
-                        let selected = self.selected_rows.contains(&row_idx);
-                        if selected {
-                            painter.rect_filled(row_rect, 0.0, ui.visuals().selection.bg_fill);
-                        }
-                        let color = if selected {
-                            ui.visuals().selection.stroke.color
-                        } else {
-                            ui.visuals().text_color()
-                        };
-                        painter.text(
-                            egui::pos2(gutter_rect.right() - 8.0, row_top + row_stride * 0.5),
-                            egui::Align2::RIGHT_CENTER,
-                            line_no.to_string(),
-                            font.clone(),
-                            color,
-                        );
-                    }
-                }
             }
         });
     }
@@ -5778,11 +5884,129 @@ mod ui_tests {
         assert_eq!(h.state().selection_cursor, Some(41));
         assert_eq!(h.state().status, tr!("invalid_line"));
 
-        h.state_mut().ui.goto_line = "42".into();
+        h.state_mut().ui.goto_line = "15".into();
         h.run();
         h.get_by_label("↵").click();
         h.run();
-        assert_eq!(h.state().selection_cursor, Some(41));
+        assert_eq!(h.state().selection_cursor, Some(14));
+    }
+
+    #[test]
+    fn line_no_digits_counts_base10_width_without_allocation() {
+        assert_eq!(line_no_digits(0), 1);
+        assert_eq!(line_no_digits(1), 1);
+        assert_eq!(line_no_digits(9), 1);
+        assert_eq!(line_no_digits(10), 2);
+        assert_eq!(line_no_digits(999), 3);
+        assert_eq!(line_no_digits(1_000), 4);
+        assert_eq!(line_no_digits(u64::MAX), 20);
+    }
+
+    #[test]
+    fn fixed_gutter_is_hidden_when_empty_and_interactive_with_rows() {
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1350.0, 720.0))
+            // Realistic 60fps frame step so two clicks fall inside egui's
+            // double-click window (0.3s) instead of kittest's 0.25s default.
+            .with_step_dt(1.0 / 60.0)
+            .with_max_steps(20)
+            .with_accessibility_check(false)
+            .build_eframe(|cc| App::new_for_test(&cc.egui_ctx));
+        h.run();
+        assert!(
+            h.state().last_gutter_rect.is_none(),
+            "empty table should not show a line-number gutter"
+        );
+
+        h.state_mut().auto_scroll = false;
+        inject(h.state_mut(), 120);
+        h.run();
+        let gutter = h
+            .state()
+            .last_gutter_rect
+            .expect("non-empty table must render the gutter");
+        assert!(gutter.width() >= 36.0);
+        let target = h
+            .state()
+            .last_gutter_rows
+            .iter()
+            .copied()
+            .find(|&(row_idx, _, _)| row_idx == 2)
+            .expect("row 2 should be visible in the gutter");
+        assert_eq!(target.1, 3);
+
+        let click_pos = egui::pos2(gutter.center().x, target.2.center());
+        h.hover_at(click_pos);
+        h.event(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.event(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run();
+        assert_eq!(
+            h.state().selection_cursor,
+            Some(2),
+            "clicking a gutter line number must select that row"
+        );
+
+        // Let egui's double-click window expire after the prior click on row 2
+        // before double-clicking row 4 (otherwise egui classifies the second
+        // click on row 4 as a triple-click).
+        h.run_steps(25);
+
+        // Double-clicking a gutter line number must toggle the row's bookmark.
+        let bookmark_target = h
+            .state()
+            .last_gutter_rows
+            .iter()
+            .copied()
+            .find(|&(row_idx, _, _)| row_idx == 4)
+            .expect("row 4 should be visible in the gutter");
+        let dbl_pos = egui::pos2(gutter.center().x, bookmark_target.2.center());
+        h.hover_at(dbl_pos);
+        for _ in 0..2 {
+            h.event(egui::Event::PointerButton {
+                pos: dbl_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.event(egui::Event::PointerButton {
+                pos: dbl_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        h.run();
+        assert!(
+            h.state().model.read_recover().bookmarks.contains(&4),
+            "double-clicking a gutter line number must bookmark that row"
+        );
+
+        // Hovering over the gutter and scrolling the mouse wheel must scroll the table.
+        let before_scroll = h.state().last_table_scroll_offset_y;
+        h.hover_at(click_pos);
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -120.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        h.run();
+        assert!(
+            h.state().last_table_scroll_offset_y > before_scroll,
+            "mouse-wheel scrolling over the gutter should scroll the table (before={before_scroll}, after={})",
+            h.state().last_table_scroll_offset_y
+        );
     }
 
     #[test]
@@ -6623,7 +6847,7 @@ mod ui_tests {
         app.set_column_visible("date", false);
         app.selected_device = "new-device".into();
         app.sync_config_from_view();
-        let text = toml::to_string(&app.cfg).unwrap();
+        let text = config::to_toml(&app.cfg).unwrap();
         let saved: Config = toml::from_str(&text).unwrap();
         assert_eq!(saved.filters.find, "new find");
         assert_eq!(saved.filters.remove, "new remove");
@@ -6638,6 +6862,8 @@ mod ui_tests {
         assert_eq!(saved.view.columns.get("message"), Some(&155.0));
         assert_eq!(saved.view.columns.get("custom_field"), Some(&222.0));
         assert!(!saved.view.columns.contains_key("line"));
+        assert!(!saved.view.columns.contains_key("bookmark"));
+        assert!(!saved.view.columns.contains_key("uid"));
         assert_eq!((saved.window.width, saved.window.height), (1500.0, 850.0));
         let value: toml::Value = toml::from_str(&text).unwrap();
         assert!(value["device"].get("transport").is_none());

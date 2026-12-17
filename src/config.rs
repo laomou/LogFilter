@@ -5,40 +5,109 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-#[derive(Default)]
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(from = "ConfigWire")]
 pub struct Config {
-    #[serde(skip_serializing_if = "is_default")]
     pub window: WindowConfig,
-    #[serde(skip_serializing_if = "is_default")]
     pub view: ViewConfig,
-    #[serde(skip_serializing_if = "is_default")]
     pub filters: FiltersConfig,
-    #[serde(skip_serializing_if = "is_default")]
     pub colors: ColorsConfig,
-    #[serde(skip_serializing_if = "is_default")]
     pub device: DeviceConfig,
-    #[serde(skip_serializing_if = "is_default")]
     pub recent: RecentConfig,
-    #[serde(skip_serializing_if = "is_default")]
     pub recording: RecordingConfig,
-    #[serde(
-        default,
-        rename = "platform",
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
     pub platforms: std::collections::BTreeMap<String, crate::platform::PlatformConfig>,
-    #[serde(
-        default,
-        rename = "transport",
-        skip_serializing_if = "BTreeMap::is_empty"
-    )]
     pub transports: std::collections::BTreeMap<String, crate::transport::TransportConfig>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct ConfigWire {
+    window: WindowConfig,
+    view: ViewConfig,
+    filters: FiltersConfig,
+    colors: Option<PartialColorsConfig>,
+    device: DeviceConfig,
+    recent: RecentConfig,
+    recording: RecordingConfig,
+    #[serde(default, rename = "platform")]
+    platforms: std::collections::BTreeMap<String, crate::platform::PlatformConfig>,
+    #[serde(default, rename = "transport")]
+    transports: std::collections::BTreeMap<String, crate::transport::TransportConfig>,
+}
+
+impl From<ConfigWire> for Config {
+    fn from(wire: ConfigWire) -> Self {
+        let colors = match wire.colors {
+            Some(partial) => partial.resolve(wire.view.theme),
+            None => ColorsConfig::defaults_for(wire.view.theme),
+        };
+        Self {
+            window: wire.window,
+            view: wire.view,
+            filters: wire.filters,
+            colors,
+            device: wire.device,
+            recent: wire.recent,
+            recording: wire.recording,
+            platforms: wire.platforms,
+            transports: wire.transports,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ConfigWireRef<'a> {
+    #[serde(skip_serializing_if = "is_default_ref")]
+    window: &'a WindowConfig,
+    #[serde(skip_serializing_if = "is_default_ref")]
+    view: &'a ViewConfig,
+    #[serde(skip_serializing_if = "is_default_ref")]
+    filters: &'a FiltersConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    colors: Option<PartialColorsConfig>,
+    #[serde(skip_serializing_if = "is_device_persisted_empty")]
+    device: &'a DeviceConfig,
+    #[serde(skip_serializing_if = "is_default_ref")]
+    recent: &'a RecentConfig,
+    #[serde(skip_serializing_if = "is_default_ref")]
+    recording: &'a RecordingConfig,
+    #[serde(rename = "platform", skip_serializing_if = "BTreeMap::is_empty")]
+    platforms: &'a std::collections::BTreeMap<String, crate::platform::PlatformConfig>,
+    #[serde(rename = "transport", skip_serializing_if = "BTreeMap::is_empty")]
+    transports: &'a std::collections::BTreeMap<String, crate::transport::TransportConfig>,
+}
+
+impl Serialize for Config {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let defaults = ColorsConfig::defaults_for(self.view.theme);
+        let wire = ConfigWireRef {
+            window: &self.window,
+            view: &self.view,
+            filters: &self.filters,
+            colors: PartialColorsConfig::from_diff(&self.colors, &defaults),
+            device: &self.device,
+            recent: &self.recent,
+            recording: &self.recording,
+            platforms: &self.platforms,
+            transports: &self.transports,
+        };
+        wire.serialize(serializer)
+    }
 }
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     value == &T::default()
+}
+
+fn is_default_ref<T: Default + PartialEq>(value: &&T) -> bool {
+    *value == &T::default()
+}
+
+fn is_device_persisted_empty(value: &&DeviceConfig) -> bool {
+    value.is_persisted_empty()
 }
 
 fn is_false(value: &bool) -> bool {
@@ -63,10 +132,6 @@ fn is_default_window_height(value: &f32) -> bool {
 
 fn is_default_font_size(value: &f32) -> bool {
     *value == ViewConfig::default().font_size
-}
-
-fn is_default_columns(value: &ColumnWidths) -> bool {
-    *value == default_column_widths()
 }
 
 /// The bundled TOML is the single runtime source for platform and transport
@@ -188,17 +253,8 @@ pub(crate) fn default_column_width(key: &str) -> f32 {
         .unwrap_or(DEFAULT_CUSTOM_COLUMN_WIDTH)
 }
 
-fn default_column_widths() -> ColumnWidths {
-    STANDARD_COLUMN_KEYS
-        .iter()
-        .copied()
-        .zip(DEFAULT_COLUMN_WIDTHS)
-        .map(|(key, width)| (key.to_owned(), width))
-        .collect()
-}
-
 /// Accept the former positional array so existing current-format configs keep
-/// their widths, while all new writes use the named representation.
+/// their widths, while all new writes store only non-default named overrides.
 fn deserialize_column_widths<'de, D>(deserializer: D) -> Result<ColumnWidths, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -210,16 +266,18 @@ where
         Positional([f32; 10]),
     }
 
-    Ok(match Representation::deserialize(deserializer)? {
+    let mut widths = match Representation::deserialize(deserializer)? {
         Representation::Named(widths) => widths,
         Representation::Positional(widths) => LEGACY_POSITIONAL_COLUMN_KEYS
             .iter()
             .copied()
             .zip(widths)
-            .filter(|(key, _)| *key != "line")
             .map(|(key, width)| (key.to_owned(), width))
             .collect(),
-    })
+    };
+    widths.remove("line");
+    widths.retain(|key, width| *width != default_column_width(key));
+    Ok(widths)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -232,9 +290,9 @@ pub struct ViewConfig {
     #[serde(skip_serializing_if = "is_default_font_size")]
     pub font_size: f32,
     #[serde(
-        default = "default_column_widths",
+        default,
         deserialize_with = "deserialize_column_widths",
-        skip_serializing_if = "is_default_columns"
+        skip_serializing_if = "ColumnWidths::is_empty"
     )]
     pub columns: ColumnWidths,
     /// Authoritative per-platform/command hidden field names.
@@ -261,7 +319,7 @@ impl Default for ViewConfig {
         Self {
             platform: String::new(),
             font_size: 13.0,
-            columns: default_column_widths(),
+            columns: ColumnWidths::new(),
             hidden_columns: BTreeMap::new(),
             encoding: crate::model::EncodingChoice::default(),
             font: String::new(),
@@ -306,7 +364,89 @@ impl Default for ColorsConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct PartialColorsConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    level_v: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    level_d: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    level_i: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    level_w: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    level_e: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    level_f: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    highlights: Option<Vec<String>>,
+}
+
+impl PartialColorsConfig {
+    fn from_diff(colors: &ColorsConfig, defaults: &ColorsConfig) -> Option<Self> {
+        let diff = Self {
+            level_v: (colors.level_v != defaults.level_v).then(|| colors.level_v.clone()),
+            level_d: (colors.level_d != defaults.level_d).then(|| colors.level_d.clone()),
+            level_i: (colors.level_i != defaults.level_i).then(|| colors.level_i.clone()),
+            level_w: (colors.level_w != defaults.level_w).then(|| colors.level_w.clone()),
+            level_e: (colors.level_e != defaults.level_e).then(|| colors.level_e.clone()),
+            level_f: (colors.level_f != defaults.level_f).then(|| colors.level_f.clone()),
+            highlights: (colors.highlights != defaults.highlights)
+                .then(|| colors.highlights.clone()),
+        };
+        if diff.is_empty() {
+            None
+        } else {
+            Some(diff)
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.level_v.is_none()
+            && self.level_d.is_none()
+            && self.level_i.is_none()
+            && self.level_w.is_none()
+            && self.level_e.is_none()
+            && self.level_f.is_none()
+            && self.highlights.is_none()
+    }
+
+    fn resolve(self, theme: Theme) -> ColorsConfig {
+        let mut colors = ColorsConfig::defaults_for(theme);
+        if let Some(level_v) = self.level_v {
+            colors.level_v = level_v;
+        }
+        if let Some(level_d) = self.level_d {
+            colors.level_d = level_d;
+        }
+        if let Some(level_i) = self.level_i {
+            colors.level_i = level_i;
+        }
+        if let Some(level_w) = self.level_w {
+            colors.level_w = level_w;
+        }
+        if let Some(level_e) = self.level_e {
+            colors.level_e = level_e;
+        }
+        if let Some(level_f) = self.level_f {
+            colors.level_f = level_f;
+        }
+        if let Some(highlights) = self.highlights {
+            colors.highlights = highlights;
+        }
+        colors
+    }
+}
+
 impl ColorsConfig {
+    pub fn defaults_for(theme: Theme) -> Self {
+        match theme {
+            Theme::Light => Self::light_defaults(),
+            Theme::Dark => Self::dark_defaults(),
+        }
+    }
+
     pub fn light_defaults() -> Self {
         Self {
             level_v: "0x000000".into(),
@@ -362,6 +502,12 @@ pub struct DeviceConfig {
     pub selected_cmd: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub selected_device: String,
+}
+
+impl DeviceConfig {
+    fn is_persisted_empty(&self) -> bool {
+        self.selected_cmd.is_empty() && self.selected_device.is_empty()
+    }
 }
 
 impl Default for DeviceConfig {
@@ -758,9 +904,16 @@ fn recover_config(text: &str) -> Config {
         };
     }
     section!("window", window);
-    section!("view", view);
+    if let Some(section) = table.get("view") {
+        cfg.view = recover_view(section);
+    }
     section!("filters", filters);
-    section!("colors", colors);
+    cfg.colors = ColorsConfig::defaults_for(cfg.view.theme);
+    if let Some(section) = table.get("colors") {
+        if let Ok(parsed) = section.clone().try_into::<PartialColorsConfig>() {
+            cfg.colors = parsed.resolve(cfg.view.theme);
+        }
+    }
     section!("device", device);
     section!("recent", recent);
     section!("recording", recording);
@@ -787,6 +940,41 @@ fn recover_config(text: &str) -> Config {
         }
     }
     cfg
+}
+
+/// Recover readable fields of `[view]` individually when the whole section fails
+/// deserialization (e.g. one invalid `lang`, `theme`, or `encoding` value) so
+/// unrelated settings like platform, font, and column widths are preserved.
+fn recover_view(value: &toml::Value) -> ViewConfig {
+    if let Ok(parsed) = value.clone().try_into() {
+        return parsed;
+    }
+    let mut view = ViewConfig::default();
+    let Some(table) = value.as_table() else {
+        return view;
+    };
+    macro_rules! field {
+        ($name:literal, $target:ident) => {
+            if let Some(raw) = table.get($name) {
+                if let Ok(parsed) = raw.clone().try_into() {
+                    view.$target = parsed;
+                }
+            }
+        };
+    }
+    field!("platform", platform);
+    field!("font_size", font_size);
+    field!("hidden_columns", hidden_columns);
+    field!("encoding", encoding);
+    field!("font", font);
+    field!("lang", lang);
+    field!("theme", theme);
+    if let Some(raw_columns) = table.get("columns") {
+        if let Ok(parsed) = deserialize_column_widths(raw_columns.clone()) {
+            view.columns = parsed;
+        }
+    }
+    view
 }
 
 /// Table font-size bounds. These are the *only* definition of a valid font
@@ -819,15 +1007,16 @@ fn sanitize_view(view: &mut ViewConfig) {
         defaults.font_size
     };
     // Line numbers are rendered in a fixed viewer gutter, not as a configurable
-    // table column. Drop width overrides left by older configurations.
+    // table column. Drop width overrides left by older configurations, non-finite
+    // values (which fall back to defaults), and entries equal to the default.
     view.columns.remove("line");
-    for (key, width) in view.columns.iter_mut() {
-        *width = if width.is_finite() {
-            width.clamp(0.0, MAX_COLUMN_WIDTH)
-        } else {
-            default_column_width(key)
-        };
-    }
+    view.columns.retain(|key, width| {
+        if !width.is_finite() {
+            return false;
+        }
+        *width = width.clamp(0.0, MAX_COLUMN_WIDTH);
+        *width != default_column_width(key)
+    });
 }
 
 pub fn save(cfg: &Config) -> Result<()> {
@@ -844,6 +1033,10 @@ pub fn save(cfg: &Config) -> Result<()> {
 pub fn to_toml(cfg: &Config) -> Result<String> {
     let mut persisted = cfg.clone();
     let defaults = bundled_config();
+    persisted
+        .view
+        .columns
+        .retain(|key, width| key != "line" && *width != default_column_width(key));
     persisted
         .platforms
         .retain(|name, platform| defaults.platforms.get(name) != Some(platform));
@@ -1791,21 +1984,29 @@ mod tests {
             assert_eq!(view.font_size, defaults.font_size);
         }
 
-        // Columns: clamped when finite, replaced per-column when not.
+        // Columns: "line" dropped, finite overrides clamped, non-finite and
+        // default-valued entries removed so they fall back to defaults.
         let mut view = defaults.clone();
-        view.columns.insert("line".into(), -5.0);
+        view.columns.insert("line".into(), 80.0);
+        view.columns.insert("pid".into(), -5.0);
         view.columns.insert("date".into(), 1.0e9);
         view.columns.insert("time".into(), f32::NAN);
+        view.columns
+            .insert("tag".into(), default_column_width("tag"));
         sanitize_view(&mut view);
         assert!(!view.columns.contains_key("line"));
+        assert_eq!(view.columns["pid"], 0.0);
         assert_eq!(view.columns["date"], MAX_COLUMN_WIDTH);
-        assert_eq!(view.columns["time"], defaults.columns["time"]);
+        assert!(!view.columns.contains_key("time"));
+        assert!(!view.columns.contains_key("tag"));
 
-        // A valid config must pass through untouched.
+        // A valid config with non-default overrides must pass through untouched.
         let mut view = defaults.clone();
+        view.columns.insert("message".into(), 720.0);
         sanitize_view(&mut view);
         assert_eq!(view.font_size, defaults.font_size);
-        assert_eq!(view.columns, defaults.columns);
+        assert_eq!(view.columns.get("message"), Some(&720.0));
+        assert_eq!(view.columns.len(), 1);
     }
 
     #[test]
@@ -1847,6 +2048,8 @@ encoding = "ascii""#,
         let named: Config = toml::from_str(
             r#"
                 [view.columns]
+                line = 90.0
+                date = 50.0
                 message = 155.0
                 custom_field = 222.0
             "#,
@@ -1855,12 +2058,16 @@ encoding = "ascii""#,
         assert_eq!(named.view.columns.get("message"), Some(&155.0));
         assert_eq!(named.view.columns.get("custom_field"), Some(&222.0));
         assert!(!named.view.columns.contains_key("line"));
+        assert!(!named.view.columns.contains_key("date"));
 
-        let serialized = toml::to_string_pretty(&named).unwrap();
+        let serialized = to_toml(&named).unwrap();
         assert!(serialized.contains("[view.columns]"));
+        assert!(!serialized.contains("date ="));
+        assert!(!serialized.contains("bookmark ="));
         let round_trip: Config = toml::from_str(&serialized).unwrap();
         assert_eq!(round_trip.view.columns, named.view.columns);
 
+        // Legacy positional array with only `date` changed must persist only `date`.
         let positional: Config = toml::from_str(
             r#"
                 [view]
@@ -1868,12 +2075,102 @@ encoding = "ascii""#,
             "#,
         )
         .unwrap();
+        assert_eq!(positional.view.columns.len(), 1);
         assert_eq!(positional.view.columns.get("date"), Some(&75.0));
         assert!(!positional.view.columns.contains_key("line"));
-        let serialized = toml::to_string_pretty(&positional).unwrap();
+        let serialized = to_toml(&positional).unwrap();
         assert!(serialized.contains("[view.columns]"));
         assert!(serialized.contains("date = 75.0"));
+        assert!(!serialized.contains("time ="));
+        assert!(!serialized.contains("bookmark ="));
         assert!(!serialized.contains("columns = ["));
+
+        // Default-only column overrides are stripped completely on save.
+        let mut defaults_only = Config::default();
+        defaults_only.view.columns.insert("date".into(), 50.0);
+        defaults_only
+            .view
+            .columns
+            .insert("custom".into(), DEFAULT_CUSTOM_COLUMN_WIDTH);
+        let serialized = to_toml(&defaults_only).unwrap();
+        assert!(!serialized.contains("columns"));
+    }
+
+    #[test]
+    fn device_section_is_omitted_when_only_derived_transport_differs() {
+        let mut cfg = Config::default();
+        cfg.device.transport = "hdc".into();
+        let text = to_toml(&cfg).unwrap();
+        assert!(
+            !text.contains("[device]"),
+            "empty [device] section must not be emitted: {text}"
+        );
+    }
+
+    #[test]
+    fn dark_theme_uses_and_omits_dark_default_colors() {
+        let cfg: Config = toml::from_str(
+            r#"
+                [view]
+                theme = "dark"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.view.theme, Theme::Dark);
+        assert_eq!(cfg.colors, ColorsConfig::dark_defaults());
+
+        let text = to_toml(&cfg).unwrap();
+        assert!(text.contains(r#"theme = "dark""#));
+        assert!(
+            !text.contains("[colors]"),
+            "unchanged dark theme defaults must be omitted: {text}"
+        );
+
+        let partial: Config = toml::from_str(
+            r#"
+                [view]
+                theme = "dark"
+                [colors]
+                level_e = "0x112233"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(partial.colors.level_e, "0x112233");
+        assert_eq!(
+            partial.colors.level_v,
+            ColorsConfig::dark_defaults().level_v
+        );
+        let partial_text = to_toml(&partial).unwrap();
+        assert!(partial_text.contains(r#"level_e = "0x112233""#));
+        assert!(!partial_text.contains("level_v"));
+        let round_trip: Config = toml::from_str(&partial_text).unwrap();
+        assert_eq!(round_trip.colors, partial.colors);
+    }
+
+    #[test]
+    fn recover_config_preserves_valid_view_fields_when_one_enum_is_invalid() {
+        let cfg = recover_config(
+            r#"
+                [view]
+                platform = "harmonyos"
+                font_size = 16.0
+                font = "SarasaMonoSC-Regular"
+                theme = "dark"
+                encoding = "local"
+                lang = "klingon"
+
+                [view.columns]
+                message = 720.0
+            "#,
+        );
+        assert_eq!(cfg.view.platform, "harmonyos");
+        assert_eq!(cfg.view.font_size, 16.0);
+        assert_eq!(cfg.view.font, "SarasaMonoSC-Regular");
+        assert_eq!(cfg.view.theme, Theme::Dark);
+        assert_eq!(cfg.view.encoding, crate::model::EncodingChoice::Local);
+        assert_eq!(cfg.view.lang, Language::Auto);
+        assert_eq!(cfg.view.columns.get("message"), Some(&720.0));
+        assert_eq!(cfg.colors, ColorsConfig::dark_defaults());
     }
 
     #[test]
