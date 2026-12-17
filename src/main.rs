@@ -10,6 +10,7 @@ mod config;
 mod filter;
 mod fonts;
 mod io;
+mod local_file_source;
 mod lock;
 mod log_view;
 mod memory;

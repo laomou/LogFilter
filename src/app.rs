@@ -2,10 +2,11 @@ use crate::capture_session::{CaptureSession, Event as CaptureEvent, StartError, 
 use crate::config::{self, parse_color, Config};
 use crate::filter::{FilterSpec, WorkBudget};
 use crate::fonts::{bump_global_text_sizes, install_ui_font, list_user_font_stems};
-use crate::io::{
-    file_changed_since, read_appended_checked, send_decoded_lines, send_utf8_lines,
-    PermanentTailReadError, Tail,
-};
+#[cfg(test)]
+use crate::io::send_utf8_lines;
+#[cfg(test)]
+use crate::local_file_source::FailFileLoadSpawnGuard;
+use crate::local_file_source::{LocalFileRequest, LocalFileSource};
 use crate::lock::MutexExt;
 use crate::log_view::{ExportEnd, ExportSnapshot, ExportSnapshotError, LogView};
 use crate::memory;
@@ -26,7 +27,9 @@ use egui_extras::{Column, TableBuilder};
 use egui_i18n::tr;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -178,6 +181,9 @@ pub struct App {
     /// egui context, kept so background loaders/tail pollers can request a
     /// repaint and hand reload requests back to the UI thread.
     ctx: egui::Context,
+    /// Resident local-file loader/follower. Dropping it after a source change
+    /// supersedes the old worker through the shared source epoch.
+    file_source: Option<LocalFileSource>,
     /// Set by the tail poller when the followed file is rotated/truncated (or
     /// grows under a reload-only encoding). Carries the load's epoch so the UI
     /// can discard a request superseded by a newer open/clear before it lands.
@@ -532,6 +538,7 @@ impl App {
             show_replace_config_confirm: false,
             device_refresh: None,
             ctx: ctx.clone(),
+            file_source: None,
             reload_request: Arc::new(Mutex::new(None)),
             detected_encoding: Arc::new(Mutex::new(None)),
             cached_highlight_palette: init_palette,
@@ -641,77 +648,24 @@ impl App {
         // the stored path below.
         let source_changed = self.model.read_recover().file_path.as_deref() != Some(path);
 
-        // Background reader: read + decode, then feed lines through the existing
-        // ingest channel so parsing/appending/repaint happen incrementally on
-        // the ingest thread — the UI stays responsive for large files. The
-        // reader bails out early if a newer load supersedes this epoch. After the
-        // initial read it keeps the thread alive to follow (tail) appends.
-        let tx = self.line_tx.clone();
-        let source_epoch = self.model.source_epoch();
-        let choice = self.encoding_choice();
-        let load_error = self.load_error.clone();
-        let reload_request = self.reload_request.clone();
-        let detected_encoding = self.detected_encoding.clone();
-        let ctx = self.ctx.clone();
-        let follow_path = path.to_path_buf();
-        let src = path.display().to_string();
-        let (start_tx, start_rx) = std::sync::mpsc::sync_channel(1);
-        spawn_file_loader(move || {
-            let epoch = match start_rx.recv() {
-                Ok(epoch) => epoch,
-                Err(_) => return,
-            };
-            let res = match choice {
-                EncodingChoice::Utf8 => send_utf8_lines(
-                    file,
-                    tx.clone(),
-                    epoch,
-                    source_epoch.clone(),
-                    hold_partial_tail,
-                ),
-                EncodingChoice::Local => send_decoded_lines(
-                    file,
-                    tx.clone(),
-                    epoch,
-                    source_epoch.clone(),
-                    choice,
-                    hold_partial_tail,
-                ),
-            };
-            let tail = match res {
-                Ok(t) => t,
-                Err(e) => {
-                    // A mid-stream read error truncated the load; record it so
-                    // the UI surfaces "partially loaded" rather than silence.
-                    let mut slot = load_error.lock_recover();
-                    if source_epoch.load(Ordering::Acquire) == epoch {
-                        *slot = Some(format!("{src}: {e}"));
-                        ctx.request_repaint();
-                    }
-                    return;
-                }
-            };
-            // Publish the encoding actually used (resolves "Local" to the
-            // sniffed codepage) so the status bar can show it.
-            if !publish_detected_encoding(
-                &detected_encoding,
-                &source_epoch,
-                epoch,
-                tail.encoding_name(),
-            ) {
-                return;
-            }
-            ctx.request_repaint();
-            follow_file(
-                &follow_path,
-                tail,
-                &tx,
-                epoch,
-                &source_epoch,
-                &reload_request,
-                &load_error,
-                &ctx,
-            );
+        // Prepare the reader before committing the new source. Thread creation
+        // is the only fallible step: a failure leaves the current document,
+        // capture session, and view state untouched. The worker waits until the
+        // model has committed the new epoch below.
+        let prepared = LocalFileSource::prepare(LocalFileRequest {
+            file,
+            path: path.to_path_buf(),
+            encoding: self.encoding_choice(),
+            hold_partial_tail,
+            lines: self.line_tx.clone(),
+            source_epoch: self.model.source_epoch(),
+            reload_request: self.reload_request.clone(),
+            detected_encoding: self.detected_encoding.clone(),
+            load_error: self.load_error.clone(),
+            notify: {
+                let ctx = self.ctx.clone();
+                Arc::new(move || ctx.request_repaint())
+            },
         })?;
 
         // Commit the new source only after the loader thread exists. A spawn
@@ -738,9 +692,7 @@ impl App {
         // Clear the previous file's detected encoding until this load resolves it.
         *self.detected_encoding.lock_recover() = None;
         self.notify_filter();
-        start_tx
-            .send(epoch)
-            .expect("newly spawned file loader is waiting for its source epoch");
+        self.file_source = Some(prepared.activate(epoch));
         Ok(())
     }
 
@@ -758,6 +710,7 @@ impl App {
         let source_changed = self.model.read_recover().file_path.as_deref() != Some(path);
         self.model
             .replace_source(Some(path.to_path_buf()), Some(LogFormat::Unknown), |_| {});
+        self.file_source = None;
         self.reset_row_view();
         // Unlike the in-memory and recording views, the paged view does not
         // follow appends, so tailing has nothing to do here.
@@ -973,185 +926,6 @@ impl App {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    static FAIL_FILE_LOAD_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-#[cfg(test)]
-struct FailFileLoadSpawnGuard;
-
-#[cfg(test)]
-impl FailFileLoadSpawnGuard {
-    fn new() -> Self {
-        FAIL_FILE_LOAD_SPAWN.with(|fail| fail.set(true));
-        Self
-    }
-}
-
-#[cfg(test)]
-impl Drop for FailFileLoadSpawnGuard {
-    fn drop(&mut self) {
-        FAIL_FILE_LOAD_SPAWN.with(|fail| fail.set(false));
-    }
-}
-
-fn spawn_file_loader<F>(f: F) -> std::io::Result<thread::JoinHandle<()>>
-where
-    F: FnOnce() + Send + 'static,
-{
-    #[cfg(test)]
-    if FAIL_FILE_LOAD_SPAWN.with(|fail| fail.get()) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::WouldBlock,
-            "forced file-load thread spawn failure",
-        ));
-    }
-    thread::Builder::new().name("file-load".into()).spawn(f)
-}
-
-/// Poll a followed file every 500 ms and stream appended lines through `tx`,
-/// keeping the current epoch. Runs on the file-load thread after the initial
-/// read. Exits when the epoch changes (a new file/adb load superseded this one)
-/// or the receiver is gone. On rotation/truncation (or growth under a
-/// reload-only encoding like UTF-16) it records a reload request and exits;
-/// the UI thread performs the actual `open_file` reload. On a permanent read
-/// failure it records the error and stops, so the UI can report it instead of
-/// silently retrying a read that can never succeed.
-#[allow(clippy::too_many_arguments)]
-fn follow_file(
-    path: &Path,
-    tail: Tail,
-    tx: &Sender<(u64, String)>,
-    epoch: u64,
-    source_epoch: &Arc<AtomicU64>,
-    reload_request: &Arc<Mutex<Option<(PathBuf, u64)>>>,
-    load_error: &Arc<Mutex<Option<String>>>,
-    ctx: &egui::Context,
-) {
-    const POLL: Duration = Duration::from_millis(500);
-    // The epoch is carried so the UI can discard the request if a newer load
-    // (open or clear) superseded this follower before it got to the slot.
-    let request_reload = || {
-        *reload_request.lock_recover() = Some((path.to_path_buf(), epoch));
-        ctx.request_repaint();
-    };
-    match tail {
-        Tail::Append {
-            mut offset,
-            enc,
-            identity,
-        } => {
-            // `Appended::more` means the file still holds data this poll
-            // deliberately did not read (reads are chunked). Drain that backlog
-            // without waiting for the next tick: the memory per read stays
-            // bounded while the tail still catches up at disk speed.
-            //
-            // The bytes just before `offset`, re-captured after every advance:
-            // they prove the consumed prefix is still the same file content, so a
-            // `copytruncate` rewrite (same inode, possibly the same length) is
-            // detected instead of being spliced onto the old offset.
-            let mut anchor = crate::io::tail_anchor(path, offset);
-            // Carries the fragment-terminator state between reads: after a read
-            // emits an over-long line's fragment, the next read must drop one
-            // leading newline if the stream happens to start exactly there.
-            let mut fragment_pending_newline = false;
-            let mut wait = POLL;
-            loop {
-                if !wait.is_zero() {
-                    thread::sleep(wait);
-                }
-                wait = POLL;
-                if source_epoch.load(Ordering::Acquire) != epoch {
-                    return; // superseded by a newer load
-                }
-                let skip = fragment_pending_newline;
-                match read_appended_checked(
-                    path,
-                    offset,
-                    enc,
-                    tx,
-                    epoch,
-                    Some(identity),
-                    &anchor,
-                    skip,
-                ) {
-                    Ok(a) if a.truncated => {
-                        request_reload();
-                        return;
-                    }
-                    Ok(a) => {
-                        fragment_pending_newline = a.fragment_pending_newline;
-                        if a.offset != offset {
-                            offset = a.offset;
-                            anchor = crate::io::tail_anchor(path, offset);
-                            ctx.request_repaint();
-                        }
-                        if a.more {
-                            wait = Duration::ZERO;
-                        }
-                    }
-                    // A permanent failure — the buffer for the next chunk could
-                    // not be allocated, or the range is unaddressable — cannot
-                    // resolve by waiting: the file only grows, so retrying every
-                    // 500 ms would spin forever without showing anything. Report
-                    // it and stop following.
-                    Err(e) if permanent_read_error(&e) => {
-                        *load_error.lock_recover() = Some(format!("{}: {e}", path.display()));
-                        ctx.request_repaint();
-                        return;
-                    }
-                    // Transient read error (e.g. file briefly missing during
-                    // rotation): keep polling rather than giving up.
-                    Err(_) => {}
-                }
-            }
-        }
-        Tail::ReloadOnChange {
-            loaded_len,
-            modified,
-            identity,
-            ..
-        } => loop {
-            thread::sleep(POLL);
-            if source_epoch.load(Ordering::Acquire) != epoch {
-                return;
-            }
-            if let Ok(true) = file_changed_since(path, loaded_len, modified, identity) {
-                request_reload();
-                return;
-            }
-        },
-    }
-}
-
-/// Whether a tail read failure is one we deliberately marked as permanent.
-///
-/// Classification is by *origin*, not by `std::io::ErrorKind`. The kind is a
-/// coarse vocabulary shared with the OS, so a `read`/`seek` failure that happens
-/// to report `InvalidData` (or even `OutOfMemory`) would otherwise stop the
-/// follower even though reloading the file can recover it. Only errors built
-/// with `io::permanent_io_error` stop the follower; every other failure keeps
-/// polling, exactly as a transient rotation gap does.
-fn publish_detected_encoding(
-    detected: &Mutex<Option<String>>,
-    source_epoch: &AtomicU64,
-    epoch: u64,
-    encoding: &str,
-) -> bool {
-    let mut slot = detected.lock_recover();
-    if source_epoch.load(Ordering::Acquire) != epoch {
-        return false;
-    }
-    *slot = Some(encoding.to_string());
-    true
-}
-
-fn permanent_read_error(e: &std::io::Error) -> bool {
-    e.get_ref()
-        .is_some_and(|inner| inner.is::<PermanentTailReadError>())
-}
-
 fn missing_transport_error(key: &str) -> String {
     tr!("status_transport_missing", { transport: key })
 }
@@ -1221,6 +995,7 @@ impl App {
         match result {
             Ok(()) => {
                 self.paged = None;
+                self.file_source = None;
                 self.record_full_reported = false;
                 self.reset_row_view();
                 self.notify_filter();
@@ -1256,6 +1031,9 @@ impl App {
         if let Err(e) = self.capture.clear(&self.model) {
             self.status = tr!("status_preview_failed", { e: &e.to_string() });
         }
+        // clear commits a fresh source epoch even when preview preparation
+        // fails, so the old resident follower is no longer current.
+        self.file_source = None;
         self.record_full_reported = false;
         self.reset_row_view();
         self.notify_filter();
@@ -5170,45 +4948,6 @@ mod tests {
     }
 
     #[test]
-    fn an_allocation_failure_stops_the_follower_instead_of_looping() {
-        // Chain both halves of the guarantee: the tail read really does report a
-        // refused buffer reservation, and that error is classified permanent — so
-        // `follow_file` returns instead of retrying a range that only grows.
-        let err = crate::io::reserve_buffer(usize::MAX).unwrap_err();
-        assert!(
-            permanent_read_error(&err),
-            "a failed reservation must stop the follower, not loop on it"
-        );
-    }
-
-    #[test]
-    fn permanent_read_errors_stop_the_follower_instead_of_retrying_forever() {
-        use crate::io::permanent_io_error;
-        use std::io::{Error, ErrorKind};
-
-        // Our own marker: the tail buffer could not be allocated. Reported and
-        // stopped rather than retried in silence.
-        assert!(permanent_read_error(&permanent_io_error("no memory")));
-
-        // Anything the OS reports must keep the follower polling, even when the
-        // kind *looks* permanent. Classification is by origin, not by
-        // `ErrorKind`: a failure we did not construct may well be recoverable by
-        // reloading the file, so stopping would be wrong.
-        for kind in [
-            ErrorKind::NotFound,
-            ErrorKind::PermissionDenied,
-            ErrorKind::InvalidData,
-            ErrorKind::OutOfMemory,
-            ErrorKind::Interrupted,
-        ] {
-            assert!(
-                !permanent_read_error(&Error::from(kind)),
-                "{kind:?} did not come from our permanent-error marker"
-            );
-        }
-    }
-
-    #[test]
     fn send_utf8_lines_replaces_invalid_bytes_and_continues() {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -5725,16 +5464,6 @@ mod tests {
         assert_eq!(page_row(Some(95), 100, 10, true), Some(99));
         assert_eq!(page_row(Some(5), 100, 10, false), Some(0));
         assert_eq!(page_row(Some(5), 100, 0, true), Some(6));
-    }
-
-    #[test]
-    fn superseded_load_cannot_publish_detected_encoding() {
-        let detected = Mutex::new(Some("UTF-8 (paged)".into()));
-        let epoch = AtomicU64::new(2);
-        assert!(!publish_detected_encoding(&detected, &epoch, 1, "GBK"));
-        assert_eq!(detected.lock_recover().as_deref(), Some("UTF-8 (paged)"));
-        assert!(publish_detected_encoding(&detected, &epoch, 2, "UTF-16LE"));
-        assert_eq!(detected.lock_recover().as_deref(), Some("UTF-16LE"));
     }
 
     #[test]
