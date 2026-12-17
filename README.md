@@ -85,7 +85,7 @@ Install the latest release with Cargo (needs a Rust toolchain):
 cargo install logfilter
 ```
 
-Or download a prebuilt binary for Windows / Linux / macOS from the [releases page](https://github.com/laomou/LogFilter/releases).
+Or download a prebuilt binary for Windows / Linux, or a zipped `.app` bundle for macOS, from the [releases page](https://github.com/laomou/LogFilter/releases).
 
 ## Build
 
