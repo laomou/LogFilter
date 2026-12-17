@@ -1,12 +1,12 @@
 use crate::lock::MutexExt;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use crate::model::LogFormat;
 use crate::recording;
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{Receiver, Sender};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -106,7 +106,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn with_device_list_limits<T>(
     timeout: std::time::Duration,
     max_output: usize,
@@ -795,7 +795,7 @@ fn child_exit_error(status: std::process::ExitStatus) -> Option<String> {
 /// Graceful recording stops drain until EOF or the deadline; the test-only
 /// line sink keeps its historical immediate-cancellation behavior.
 enum StdoutStop {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     Immediate(Arc<AtomicBool>),
     Drain(Arc<recording::DrainControl>),
 }
@@ -803,7 +803,7 @@ enum StdoutStop {
 impl StdoutStop {
     fn cancelled(&self) -> bool {
         match self {
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             Self::Immediate(stop) => stop.load(Ordering::Acquire),
             Self::Drain(drain) => drain.cancel_if_expired(),
         }
@@ -998,7 +998,7 @@ impl<R: Read> Read for FailureGuard<R> {
 
 enum Output {
     Recording(recording::Writer),
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     Lines(Sender<(u64, String)>),
 }
 
@@ -1007,7 +1007,7 @@ impl Session {
     /// lines into `tx`, each tagged with `epoch` so the ingest side can drop
     /// lines from a superseded source. Blank lines are preserved; the reader
     /// thread exits when stdout closes.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn start(
         transport: impl Into<TransportConfig>,
         override_path: Option<&str>,
@@ -1114,10 +1114,10 @@ impl Session {
             .ok_or_else(|| anyhow!("no stdout"))?;
         let paused = match &output {
             Output::Recording(writer) => writer.state.paused.clone(),
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             Output::Lines(_) => Arc::new(AtomicBool::new(false)),
         };
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         let paused_thr = paused.clone();
         let read_error = Arc::new(Mutex::new(None));
         let read_error_thr = read_error.clone();
@@ -1130,7 +1130,7 @@ impl Session {
                     Some(state),
                 )
             }
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             Output::Lines(_) => {
                 let stop = Arc::new(AtomicBool::new(false));
                 (stop.clone(), StdoutStop::Immediate(stop), None)
@@ -1140,10 +1140,10 @@ impl Session {
             pipe: stdout,
             stop: stdout_stop,
         };
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         let reader_stop_requested = stop_requested.clone();
         let epoch = Arc::new(AtomicU64::new(epoch));
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         let reader_epoch = epoch.clone();
         // Configured connectors may report protocol failures on stdout while
         // exiting successfully. Surface those as capture failures, not log rows.
@@ -1171,7 +1171,7 @@ impl Session {
                             *read_error_thr.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
                         }
                     }
-                    #[cfg(test)]
+                    #[cfg(all(test, unix))]
                     Output::Lines(tx) => {
                         let reader = BufReader::new(stdout);
                         let outcome = stream_lossy_lines(reader, |line| {
@@ -1519,7 +1519,7 @@ pub fn log_channel() -> (Sender<LogLine>, Receiver<LogLine>) {
 /// first line with a non-UTF-8 byte, and the previous `map_while(Result::ok)`
 /// turned that single bad line into a premature end-of-stream — silently losing
 /// it and everything after. Lossy decoding keeps the line and the stream alive.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn stream_lossy_lines<R: BufRead>(
     mut reader: R,
     mut emit: impl FnMut(String) -> bool,

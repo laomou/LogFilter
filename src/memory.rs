@@ -57,6 +57,7 @@ fn combine_limits(
 }
 
 /// One `/proc/meminfo` field, in bytes.
+#[cfg(target_os = "linux")]
 fn meminfo_kib(field: &str) -> Option<u64> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
     parse_meminfo_kib(&meminfo, field).map(|kib| kib.saturating_mul(1024))

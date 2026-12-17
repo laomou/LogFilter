@@ -547,6 +547,7 @@ fn next_stderr_notice(err: &str, notified: &mut String) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     fn test_transport() -> TransportConfig {
         TransportConfig {
             bin: "/bin/sh".into(),
@@ -634,6 +635,7 @@ mod tests {
         fn poll(&mut self) -> Update {
             self.capture.poll(&self.view, 1024 * 1024)
         }
+        #[cfg(unix)]
         fn wait(&mut self, ready: impl Fn(&Self) -> bool) {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {

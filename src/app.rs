@@ -7,7 +7,7 @@ use crate::io::send_utf8_lines;
 #[cfg(test)]
 use crate::local_file_source::FailFileLoadSpawnGuard;
 use crate::local_file_source::{LocalFileEvent, LocalFileRequest, LocalFileSource};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 use crate::lock::MutexExt;
 use crate::log_view::{ExportEnd, ExportSnapshot, ExportSnapshotError, LogView};
 use crate::memory;
@@ -4405,6 +4405,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     pub(super) fn shell_test_transport() -> transport::TransportConfig {
         transport::TransportConfig {
             bin: "custom-tool".into(),
