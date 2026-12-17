@@ -30,17 +30,17 @@ pub enum ListFormat {
 pub struct TransportConfig {
     pub bin: String,
     /// Fixed arguments inserted before the device selector.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
     pub list_args: Vec<String>,
     pub device_flag: String,
     pub list_format: ListFormat,
     /// Protocol errors printed on stdout with a successful exit status.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stdout_error_prefixes: Vec<String>,
     /// Non-device markers in list output, such as hdc's [Empty] or adb's
     /// "List of devices" header and daemon notices.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub list_ignore_prefixes: Vec<String>,
 }
 

@@ -184,7 +184,7 @@ failures, records nothing, and reports the failure instead of an ordinary
 
 ## Filtering
 
-The main Find, Remove, and Highlight fields accept `|` separated terms. Matching is case-insensitive.
+The main Find, Remove, and Highlight fields accept `|` separated terms. Matching is case-insensitive. Each field has an enable checkbox; disabled fields keep their text but do not filter. Omitted enable flags default to off.
 
 - Find: keep rows whose message contains any term.
 - Remove: exclude rows whose message contains any term.
@@ -202,14 +202,41 @@ Configuration is stored using the platform config directory:
 
 Custom fonts can be dropped into the `fonts` subdirectory under the same config directory. The app loads `.ttf`, `.otf`, `.ttc`, and `.otc` files at startup and exposes them in the Format > Font menu.
 
+### View settings
+
+The finite-choice view settings are typed: `lang` accepts `auto`, `en`, or `zh`;
+`theme` accepts `light` or `dark`; and `encoding` accepts `utf-8` or `local`.
+Other values are rejected instead of being silently coerced.
+
+Line numbers are rendered in a fixed viewer gutter, not as a configurable table column.
+Column widths are keyed by column name. The command's `columns` array still defines
+display order, while `[view.columns]` stores only width overrides. Missing widths use
+the built-in defaults, and custom fields default to 120 pixels. Older positional width
+arrays are accepted on load and rewritten as named tables on the next save; their old
+line-number width is ignored.
+
+```toml
+[view]
+lang = "zh"
+theme = "dark"
+encoding = "utf-8"
+
+[view.columns]
+message = 720.0
+custom_field = 180.0
+```
+
 ### Platforms, commands, and transports
 
 The complete defaults are in [config.default.toml](config.default.toml) at the repository root;
-the application embeds this file as its default rule source. For a new setup, copy it
-to the config directory above as `config.toml`. For an existing setup, merge or edit
-only the relevant sections rather than replacing your other settings. **Exit before
-editing, then restart**: there is no live reload, and autosave may overwrite external
-edits while the app is running.
+the application embeds this file as its default rule source and writes a compact
+`config.toml` containing only overrides and non-default settings. Unchanged bundled
+platforms and transports are omitted and restored at load time; modified builtins and
+custom entries remain explicit. `device.transport` is derived from the selected
+platform and is not persisted. For a new setup, an absent config is enough, or you can
+copy `config.default.toml` to that path. For an existing setup, merge or edit only the
+relevant sections rather than replacing your other settings. **Exit before editing, then restart**: there
+is no live reload, and autosave may overwrite external edits while the app is running.
 
 Platforms and connectors are both data. Adding another device ecosystem normally
 requires only configuration changes: a `[transport.NAME]` table describes how to enumerate

@@ -9,7 +9,7 @@ use std::sync::Arc;
 pub struct PlatformConfig {
     pub name: String,
     pub transport: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commands: Vec<CommandConfig>,
 }
 
@@ -28,9 +28,9 @@ pub struct CommandConfig {
     /// them, but they are hidden from selection and parsing.
     #[serde(default = "default_enabled", skip_serializing_if = "is_enabled")]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub columns: Vec<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub patterns: Vec<String>,
 }
 

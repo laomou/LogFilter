@@ -1,5 +1,5 @@
 use crate::capture_session::{CaptureSession, Event as CaptureEvent, StartError, StartOptions};
-use crate::config::{self, parse_color, Config};
+use crate::config::{self, parse_color, ColumnWidths, Config, Language, Theme};
 use crate::filter::{FilterSpec, WorkBudget};
 use crate::fonts::{bump_global_text_sizes, install_ui_font, list_user_font_stems};
 #[cfg(test)]
@@ -113,7 +113,6 @@ pub struct App {
     pub model: LogView,
     pub status: String,
     platform_error: Option<String>,
-    field_widths: std::collections::HashMap<String, f32>,
     pub ui: UiState,
 
     pub selected_rows: HashSet<usize>,
@@ -211,7 +210,13 @@ pub struct App {
     /// Cached shortcut-rows for the empty-table view. Invalidated on language switch.
     cached_shortcut_rows: Vec<EmptyShortcutRow>,
     /// Column widths mirrored from the table each frame; persisted to config on exit.
-    cached_col_widths: [f32; 10],
+    cached_col_widths: ColumnWidths,
+    #[cfg(test)]
+    last_gutter_rect: Option<egui::Rect>,
+    #[cfg(test)]
+    last_gutter_rows: Vec<(usize, u64, egui::Rangef)>,
+    #[cfg(test)]
+    last_table_scroll_offset_y: f32,
     /// Pending result from a background save_filtered() operation.
     save_result_rx: Option<crossbeam_channel::Receiver<SaveOutcome>>,
     /// Set by the background file-load thread when a mid-stream read error
@@ -237,7 +242,7 @@ pub struct UiState {
     pub allowed_levels: Option<LevelMask>,
 
     // Encoding (set via Encoding menu)
-    pub encoding: String,
+    pub encoding: EncodingChoice,
 
     // Column visibility (View → Columns / right-click column header),
     // scoped by platform and command just like the configured field list.
@@ -303,22 +308,16 @@ impl UiState {
     fn from_config(cfg: &Config) -> Self {
         Self {
             find: cfg.filters.find.clone(),
-            find_on: cfg.filters.find_on.unwrap_or(!cfg.filters.find.is_empty()),
+            find_on: cfg.filters.find_on,
             remove: cfg.filters.remove.clone(),
-            remove_on: cfg
-                .filters
-                .remove_on
-                .unwrap_or(!cfg.filters.remove.is_empty()),
+            remove_on: cfg.filters.remove_on,
             highlight: cfg.filters.highlight.clone(),
-            highlight_on: cfg
-                .filters
-                .highlight_on
-                .unwrap_or(!cfg.filters.highlight.is_empty()),
+            highlight_on: cfg.filters.highlight_on,
             allowed_pids: None,
             allowed_tids: None,
             allowed_tags: None,
             allowed_levels: None,
-            encoding: cfg.view.encoding.clone(),
+            encoding: cfg.view.encoding,
             hidden_columns: cfg.view.hidden_columns.clone(),
             goto_line: String::new(),
             bookmarks_only: false,
@@ -380,10 +379,10 @@ impl UiState {
         cfg.filters.find = self.find.clone();
         cfg.filters.remove = self.remove.clone();
         cfg.filters.highlight = self.highlight.clone();
-        cfg.filters.find_on = Some(self.find_on);
-        cfg.filters.remove_on = Some(self.remove_on);
-        cfg.filters.highlight_on = Some(self.highlight_on);
-        cfg.view.encoding = self.encoding.clone();
+        cfg.filters.find_on = self.find_on;
+        cfg.filters.remove_on = self.remove_on;
+        cfg.filters.highlight_on = self.highlight_on;
+        cfg.view.encoding = self.encoding;
         cfg.view.hidden_columns = self.hidden_columns.clone();
     }
 }
@@ -422,11 +421,11 @@ impl App {
         ctx.add_font_provider(Arc::new(
             egui_system_font_provider::SystemFontProvider::new(),
         ));
-        apply_theme(ctx, &cfg.view.theme);
+        apply_theme(ctx, cfg.view.theme);
         tune_table_visuals(ctx);
         init_i18n();
         // Apply the stored language (or auto-detect) at startup.
-        resolve_startup_lang(&cfg.view.lang);
+        resolve_startup_lang(cfg.view.lang);
         let font_stems = list_user_font_stems();
         install_ui_font(ctx, &cfg.view.font, &font_stems);
         bump_global_text_sizes(ctx);
@@ -455,7 +454,7 @@ impl App {
         let (line_tx, line_rx) = transport::log_channel();
         // Snapshot of the settings as loaded, so the autosave below only writes
         // when something actually changed.
-        let last_saved_config = toml::to_string(&cfg).unwrap_or_default();
+        let last_saved_config = config::to_toml(&cfg).unwrap_or_default();
         let selected_device = cfg.device.selected_device.clone();
         // Prime caches from the initial config so the first frame doesn't reallocate.
         let init_hl_raw = if ui.highlight_on {
@@ -476,7 +475,7 @@ impl App {
             .collect();
         let init_palette_raw = cfg.colors.highlights.clone();
         let init_level_colors = parse_level_colors(&cfg);
-        let init_col_widths = cfg.view.columns;
+        let init_col_widths = cfg.view.columns.clone();
         let disk_budget =
             recording::DiskBudget::new(cfg.recording.min_free_mib.max(64).saturating_mul(1048576));
         let log_budget = memory::log_budget();
@@ -489,7 +488,6 @@ impl App {
         }
         let mut app = Self {
             platform_error,
-            field_widths: std::collections::HashMap::new(),
             cfg,
             model,
             status: String::new(),
@@ -551,6 +549,12 @@ impl App {
             cached_picker_entries_len: 0,
             cached_shortcut_rows: empty_shortcut_rows(),
             cached_col_widths: init_col_widths,
+            #[cfg(test)]
+            last_gutter_rect: None,
+            #[cfg(test)]
+            last_gutter_rows: Vec::new(),
+            #[cfg(test)]
+            last_table_scroll_offset_y: 0.0,
             save_result_rx: None,
             load_error: None,
             paged: None,
@@ -830,10 +834,7 @@ impl App {
     }
 
     fn encoding_choice(&self) -> EncodingChoice {
-        match self.ui.encoding.as_str() {
-            "local" => EncodingChoice::Local,
-            _ => EncodingChoice::Utf8,
-        }
+        self.ui.encoding
     }
 
     fn notify_filter(&mut self) {
@@ -863,14 +864,13 @@ impl App {
         }
     }
 
-    /// Resolve and apply the UI language from a stored config value
-    /// ("auto"/"en"/"zh"). "auto" detects from the system locale.
-    fn set_lang(&mut self, stored: &str) {
-        self.cfg.view.lang = stored.into();
+    /// Resolve and apply the typed UI language. Auto detects the system locale.
+    fn set_lang(&mut self, stored: Language) {
+        self.cfg.view.lang = stored;
         let code = match stored {
-            "zh" => "zh-CN",
-            "en" => "en-US",
-            _ => {
+            Language::Zh => "zh-CN",
+            Language::En => "en-US",
+            Language::Auto => {
                 let loc = sys_locale::get_locale()
                     .unwrap_or_default()
                     .to_ascii_lowercase();
@@ -886,17 +886,9 @@ impl App {
         self.cached_shortcut_rows = empty_shortcut_rows();
     }
 
-    fn switch_theme(&mut self, ctx: &egui::Context, theme: &str) {
-        let old_defaults = if self.cfg.view.theme == "dark" {
-            config::ColorsConfig::dark_defaults()
-        } else {
-            config::ColorsConfig::light_defaults()
-        };
-        let new_defaults = if theme == "dark" {
-            config::ColorsConfig::dark_defaults()
-        } else {
-            config::ColorsConfig::light_defaults()
-        };
+    fn switch_theme(&mut self, ctx: &egui::Context, theme: Theme) {
+        let old_defaults = config::ColorsConfig::defaults_for(self.cfg.view.theme);
+        let new_defaults = config::ColorsConfig::defaults_for(theme);
         self.cfg.colors.migrate(&old_defaults, &new_defaults);
         self.cached_level_colors = parse_level_colors(&self.cfg);
         self.cached_highlight_palette = self
@@ -907,7 +899,7 @@ impl App {
             .map(|s| parse_color(s))
             .collect();
         self.cached_highlight_palette_raw = self.cfg.colors.highlights.clone();
-        self.cfg.view.theme = theme.into();
+        self.cfg.view.theme = theme;
         apply_theme(ctx, theme);
     }
 }
@@ -1007,6 +999,7 @@ impl App {
             } else {
                 tr!("status_preview_resumed")
             };
+            self.ctx.request_repaint();
         }
     }
     fn clear(&mut self) {
@@ -1168,10 +1161,12 @@ impl App {
             .and_then(|platform| platform.command(&self.selected_cmd))
             .map(|command| command.columns.as_slice())
             .unwrap_or_default();
-        std::iter::once("line".to_owned())
-            .chain(std::iter::once("bookmark".to_owned()))
-            .chain(columns.iter().cloned())
-            .collect()
+        let mut keys = vec!["bookmark".to_owned()];
+        keys.extend(columns.iter().cloned());
+        if columns.is_empty() {
+            keys.push("message".into());
+        }
+        keys
     }
     fn column_visible(&self, key: &str) -> bool {
         self.ui
@@ -1183,25 +1178,16 @@ impl App {
         self.ui
             .set_column_visible(&platform, &command, key, visible);
     }
-    fn column_slot(key: &str) -> Option<usize> {
-        [
-            "line", "date", "time", "level", "pid", "tid", "uid", "tag", "bookmark", "message",
-        ]
-        .iter()
-        .position(|k| *k == key)
-    }
     fn column_title(&self, key: &str) -> String {
         // Columns come from the selected command, so custom and standard field
         // names are shown verbatim. Only viewer-owned columns are translated.
         match key {
-            "line" => tr!("col_line"),
             "bookmark" => tr!("col_mark"),
             _ => key.to_owned(),
         }
     }
     fn cell_text(&self, entry: &crate::model::LogEntry, key: &str) -> String {
         match key {
-            "line" => entry.line_no.to_string(),
             // `level` is a standard capture, not a custom field; show the parsed
             // severity when the command exposes it as a column.
             "level" if entry.field("level").is_empty() => entry.level.as_char().to_string(),
@@ -2188,8 +2174,14 @@ impl App {
     }
 }
 
-fn apply_theme(ctx: &egui::Context, theme: &str) {
-    if theme == "dark" {
+fn line_no_digits(line_no: u64) -> usize {
+    line_no
+        .checked_ilog10()
+        .map_or(1, |digits| digits as usize + 1)
+}
+
+fn apply_theme(ctx: &egui::Context, theme: Theme) {
+    if theme == Theme::Dark {
         ctx.set_theme(egui::Theme::Dark);
     } else {
         ctx.set_theme(egui::Theme::Light);
@@ -2211,11 +2203,11 @@ fn init_i18n() {
     egui_i18n::load_translations_from_text("zh-CN", zh).unwrap();
 }
 
-fn resolve_startup_lang(stored: &str) {
+fn resolve_startup_lang(stored: Language) {
     let code = match stored {
-        "zh" => "zh-CN",
-        "en" => "en-US",
-        _ => {
+        Language::Zh => "zh-CN",
+        Language::En => "en-US",
+        Language::Auto => {
             let loc = sys_locale::get_locale()
                 .unwrap_or_default()
                 .to_ascii_lowercase();
@@ -2731,7 +2723,7 @@ impl eframe::App for App {
             if now >= self.next_config_save {
                 self.sync_config_from_view();
                 self.next_config_save = now + Duration::from_secs(5);
-                let current = toml::to_string(&self.cfg).unwrap_or_default();
+                let current = config::to_toml(&self.cfg).unwrap_or_default();
                 if current != self.last_saved_config && config::save(&self.cfg).is_ok() {
                     self.last_saved_config = current;
                 }
@@ -2847,7 +2839,7 @@ impl App {
                                 self.config_save_allowed = true;
                                 self.config_unreadable = None;
                                 self.last_saved_config =
-                                    toml::to_string(&self.cfg).unwrap_or_default();
+                                    config::to_toml(&self.cfg).unwrap_or_default();
                                 self.next_config_save =
                                     std::time::Instant::now() + Duration::from_secs(5);
                                 self.status = tr!("status_config_replaced", {
@@ -2926,7 +2918,7 @@ impl App {
             self.cfg.window.width = size.x;
             self.cfg.window.height = size.y;
         }
-        self.cfg.view.columns = self.cached_col_widths;
+        self.cfg.view.columns = self.cached_col_widths.clone();
         self.cfg.device.selected_cmd = self.selected_cmd.clone();
         self.cfg.device.selected_device = self.selected_device.clone();
         self.cfg.device.transport = self.transport.clone();
@@ -3088,25 +3080,27 @@ impl App {
                         }
                     });
                     ui.menu_button(tr!("language"), |ui| {
-                        let cur = self.cfg.view.lang.clone();
-                        let opts: [(String, &str); 3] = [
-                            (tr!("lang_auto"), "auto"),
-                            (tr!("lang_en"), "en"),
-                            (tr!("lang_zh"), "zh"),
+                        let cur = self.cfg.view.lang;
+                        let opts = [
+                            (tr!("lang_auto"), Language::Auto),
+                            (tr!("lang_en"), Language::En),
+                            (tr!("lang_zh"), Language::Zh),
                         ];
-                        for (label, code) in &opts {
-                            if ui.selectable_label(cur == *code, label.as_str()).clicked() {
-                                self.set_lang(code);
+                        for (label, value) in opts {
+                            if ui.selectable_label(cur == value, label).clicked() {
+                                self.set_lang(value);
                                 ui.close();
                             }
                         }
                     });
                     ui.menu_button(tr!("theme"), |ui| {
-                        let cur = self.cfg.view.theme.clone();
-                        let opts: [(&str, &str); 2] =
-                            [("theme_light", "light"), ("theme_dark", "dark")];
-                        for (label_key, value) in &opts {
-                            if ui.selectable_label(cur == *value, tr!(label_key)).clicked() {
+                        let cur = self.cfg.view.theme;
+                        let opts = [
+                            (tr!("theme_light"), Theme::Light),
+                            (tr!("theme_dark"), Theme::Dark),
+                        ];
+                        for (label, value) in opts {
+                            if ui.selectable_label(cur == value, label).clicked() {
                                 self.switch_theme(&ctx, value);
                                 ui.close();
                             }
@@ -3115,12 +3109,14 @@ impl App {
                 });
 
                 ui.menu_button(tr!("m_encoding"), |ui| {
-                    for (label, value) in [(tr!("local"), "local"), ("UTF-8".to_string(), "utf-8")]
-                    {
+                    for (label, value) in [
+                        (tr!("local"), EncodingChoice::Local),
+                        ("UTF-8".to_string(), EncodingChoice::Utf8),
+                    ] {
                         let selected = self.ui.encoding == value;
                         if ui.selectable_label(selected, label).clicked() {
                             if self.ui.encoding != value {
-                                self.ui.encoding = value.into();
+                                self.ui.encoding = value;
                                 encoding_changed = true;
                             }
                             ui.close();
@@ -3334,31 +3330,27 @@ impl App {
                 });
                 ui.separator();
                 toolbar_group(ui, "capture_actions", 250.0, |ui| {
-                    ui.colored_label(ui.visuals().selection.stroke.color, "▶");
+                    let run_text = if running { tr!("restart") } else { tr!("run") };
                     if ui
-                        .button(
-                            egui::RichText::new(if running { tr!("restart") } else { tr!("run") })
-                                .strong(),
-                        )
+                        .button(egui::RichText::new(format!("▶ {run_text}")).strong())
                         .clicked()
                     {
                         self.run_session();
                     }
                     let paused = self.capture.status().paused;
-                    let pause_label = if paused { tr!("resume") } else { tr!("pause") };
-                    ui.label(if paused { "▶" } else { "Ⅱ" });
+                    let pause_icon = if paused { "▶" } else { "Ⅱ" };
+                    let pause_text = if paused { tr!("resume") } else { tr!("pause") };
                     if ui
                         .add_enabled(
                             running || self.capture.status().active,
-                            egui::Button::new(pause_label),
+                            egui::Button::new(format!("{pause_icon} {pause_text}")),
                         )
                         .clicked()
                     {
                         self.toggle_pause();
                     }
-                    ui.colored_label(ui.visuals().error_fg_color, "■");
                     if ui
-                        .add_enabled(running, egui::Button::new(tr!("stop")))
+                        .add_enabled(running, egui::Button::new(format!("■ {}", tr!("stop"))))
                         .clicked()
                     {
                         self.stop_session();
@@ -3379,7 +3371,8 @@ impl App {
                     );
                     let goto_clicked = ui.button("↵").on_hover_text(tr!("goto")).clicked();
                     if goto_clicked
-                        || (goto_resp.has_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter)))
+                        || (goto_resp.lost_focus()
+                            && ctx.input(|i| i.key_pressed(egui::Key::Enter)))
                     {
                         match self.ui.goto_line.trim().parse::<usize>() {
                             Ok(n) if n > 0 => goto_target = Some(n - 1),
@@ -3595,7 +3588,8 @@ impl App {
                 if model.file_path.is_some() {
                     ui.separator();
                     let detected = self.detected_encoding.clone();
-                    let enc_label = detected.unwrap_or_else(|| self.ui.encoding.clone());
+                    let enc_label =
+                        detected.unwrap_or_else(|| self.ui.encoding.as_str().to_owned());
                     ui.label(enc_label.to_uppercase());
                 }
                 let n = self.selected_rows.len();
@@ -3680,69 +3674,100 @@ impl App {
     }
 
     fn ui_table(&mut self, ui: &mut egui::Ui) {
+        struct GutterRow {
+            row_idx: usize,
+            line_no: u64,
+            selected: bool,
+            y_range: egui::Rangef,
+        }
+
         // Log table
         let ctx = ui.ctx().clone();
         egui::CentralPanel::default().show(ui, |ui| {
-            let font = FontId::monospace(self.cfg.view.font_size);
             self.refresh_highlight_caches();
-            let highlight_palette: &[Color32] = &self.cached_highlight_palette;
-            let highlight_tokens: &[String] = &self.cached_highlight_tokens;
-            let find_tokens: &[String] = &self.cached_find_tokens;
-
             let column_keys = self.column_keys();
-            let cols_show: Vec<(bool, String, f32)> = column_keys
+            let mut cols_show: Vec<(bool, String, f32)> = column_keys
                 .iter()
                 .map(|key| {
                     (
                         self.column_visible(key),
                         self.column_title(key),
-                        Self::column_slot(key)
-                            .map(|i| self.cached_col_widths[i])
-                            .unwrap_or_else(|| *self.field_widths.get(key).unwrap_or(&120.0)),
+                        self.cached_col_widths
+                            .get(key)
+                            .copied()
+                            .unwrap_or_else(|| config::default_column_width(key)),
                     )
                 })
                 .collect();
+            if !cols_show.iter().any(|(visible, _, _)| *visible) {
+                let fallback = column_keys
+                    .iter()
+                    .position(|key| key != "bookmark")
+                    .unwrap_or(0);
+                cols_show[fallback].0 = true;
+            }
             let last_visible = cols_show.iter().rposition(|(v, _, _)| *v);
-            let table_available_height = ui.available_height();
-            let mut table = TableBuilder::new(ui)
-                .striped(true)
-                .resizable(true)
-                // Follow new rows as they stream in (adb / file tailing) while
-                // "Auto-scroll" is on. egui only pins to the bottom while the view
-                // is already there, releases the moment the user scrolls up, and
-                // defers to an explicit scroll_to_row (goto/arrows) — so it never
-                // fights manual navigation.
-                .stick_to_bottom(self.auto_scroll)
-                // Fill all available vertical space instead of egui_extras'
-                // default 800px cap / content-shrink, so the table uses the whole
-                // available window.
-                .auto_shrink([false, false])
-                .max_scroll_height(f32::INFINITY)
-                // Always show the vertical scrollbar: keeps a stable gutter (no
-                // remainder-column reflow when it would otherwise toggle) and is
-                // the preferred look here.
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                .sense(egui::Sense::click());
-            for (i, (visible, _, w)) in cols_show.iter().enumerate() {
-                if !*visible {
-                    continue;
-                }
-                if Some(i) == last_visible {
-                    table = table.column(Column::remainder().at_least(*w));
-                } else {
-                    table = table.column(Column::initial(*w).at_least(*w * 0.5));
-                }
-            }
-            if let Some(scroll_to) = self.pending_scroll.take() {
-                table = table.scroll_to_row(scroll_to, Some(egui::Align::Center));
-            }
+            let pending_scroll = self.pending_scroll.take();
             let sel = self.selected_rows.clone();
 
+            // Row/header heights scale with the font so larger sizes don't clip.
+            // ~1.35× line-height matches egui's default proportions for tables.
+            let font = FontId::monospace(self.cfg.view.font_size);
+            let row_h = (self.cfg.view.font_size * 1.35).ceil().max(16.0);
+            let header_h = (self.cfg.view.font_size * 1.6).ceil().max(20.0);
+            let table_style = ui.visuals().table;
+            let row_stride = row_h + table_style.cell_margin.sum().y + table_style.row_stroke.width;
+            let header_outer_h =
+                header_h + table_style.cell_margin.sum().y + table_style.header_stroke.width;
+
+            // Acquire the model read lock once per frame so the gutter width,
+            // table rows, and gutter line numbers all observe the same snapshot.
             let model = self.model.read_recover();
             let show_empty_shortcuts = model.entries.is_empty();
             let entries = &model.entries;
             let filtered = &model.filtered;
             let bookmarks = &model.bookmarks;
+
+            let gutter_width = if show_empty_shortcuts {
+                0.0
+            } else {
+                // Entries are strictly ascending by line_no, so the last entry
+                // gives the maximum digit count in O(1).
+                let max_line_digits =
+                    line_no_digits(entries.last().map_or(0, |entry| entry.line_no));
+                let digit_width = ctx.fonts_mut(|fonts| fonts.glyph_width(&font, '0'));
+                (digit_width * max_line_digits as f32 + 16.0).clamp(36.0, 160.0)
+            };
+            let available = ui.available_rect_before_wrap();
+            let gutter_rect = egui::Rect::from_min_size(
+                available.min,
+                egui::vec2(gutter_width, available.height()),
+            );
+            let table_rect = egui::Rect::from_min_size(
+                available.min + egui::vec2(gutter_width, 0.0),
+                egui::vec2(
+                    (available.width() - gutter_width).max(1.0),
+                    available.height(),
+                ),
+            );
+            let available_rows = ((table_rect.height() - header_outer_h) / row_stride)
+                .floor()
+                .max(0.0) as usize;
+
+            // Forward vertical wheel scrolling while hovering the fixed gutter
+            // into the table's scroll area.
+            let gutter_wheel_y = if !show_empty_shortcuts && ui.rect_contains_pointer(gutter_rect) {
+                ctx.input(|i| i.smooth_scroll_delta.y)
+            } else {
+                0.0
+            };
+            if gutter_wheel_y != 0.0 {
+                ctx.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+            }
+
+            let highlight_palette: &[Color32] = &self.cached_highlight_palette;
+            let highlight_tokens: &[String] = &self.cached_highlight_tokens;
+            let find_tokens: &[String] = &self.cached_find_tokens;
             let use_highlight = !highlight_tokens.is_empty() || !find_tokens.is_empty();
 
             let mut clicked_row: Option<usize> = None;
@@ -3753,8 +3778,10 @@ impl App {
             let mut open_picker: Option<(PickerCol, egui::Pos2)> = None;
             let mut hide_col_idx: Option<usize> = None;
             // Widths captured from body.widths() this frame; mapped back to the
-            // 10-slot cached_col_widths array below (visible columns only).
+            // named cached_col_widths map below (visible columns only).
             let mut new_col_widths: Option<Vec<f32>> = None;
+            let mut gutter_rows: Vec<GutterRow> = Vec::new();
+            let mut table_output: Option<egui::scroll_area::ScrollAreaOutput<()>> = None;
 
             let picker_of = |key: &str| -> Option<PickerCol> {
                 match key {
@@ -3766,297 +3793,471 @@ impl App {
                 }
             };
 
-            // Row/header heights scale with the font so larger sizes don't clip.
-            // ~1.35× line-height matches egui's default proportions for tables.
-            let font_size = self.cfg.view.font_size;
-            let row_h = (font_size * 1.35).ceil().max(16.0);
-            let header_h = (font_size * 1.6).ceil().max(20.0);
-            let available_rows = ((table_available_height - header_h) / row_h).floor() as usize;
-            self.visible_table_rows = available_rows.max(1);
-
-            table
-                .header(header_h, |mut h| {
-                    for (i, (visible, name, _)) in cols_show.iter().enumerate() {
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(table_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                |ui| {
+                    let mut table = TableBuilder::new(ui)
+                        .striped(true)
+                        .resizable(true)
+                        // Follow new rows as they stream in (adb / file tailing) while
+                        // "Auto-scroll" is on. egui only pins to the bottom while the view
+                        // is already there, releases the moment the user scrolls up, and
+                        // defers to an explicit scroll_to_row (goto/arrows) — so it never
+                        // fights manual navigation.
+                        .stick_to_bottom(self.auto_scroll)
+                        // Fill all available vertical space instead of egui_extras'
+                        // default 800px cap / content-shrink, so the table uses the whole
+                        // available window.
+                        .auto_shrink([false, false])
+                        .max_scroll_height(f32::INFINITY)
+                        // Always show the vertical scrollbar: keeps a stable gutter (no
+                        // remainder-column reflow when it would otherwise toggle) and is
+                        // the preferred look here.
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                        )
+                        .sense(egui::Sense::click());
+                    for (i, (visible, _, w)) in cols_show.iter().enumerate() {
                         if !*visible {
                             continue;
                         }
-                        let pk = picker_of(&column_keys[i]);
-                        // Dropdown marker: use ▼ (U+25BC) — a universally recognized
-                        // "click for menu" symbol rendered from the Proportional
-                        // font fallback chain (Monospace now mirrors Proportional).
-                        let label = if pk.is_some() {
-                            format!("{name} ▼")
+                        if Some(i) == last_visible {
+                            table = table.column(Column::remainder().at_least(*w));
                         } else {
-                            name.to_string()
-                        };
-                        h.col(|ui| {
-                            let resp = ui
-                                .add(
-                                    egui::Label::new(
-                                        egui::RichText::new(&label).font(font.clone()).strong(),
-                                    )
-                                    .truncate()
-                                    .sense(egui::Sense::click()),
-                                )
-                                .on_hover_text(&label);
-                            if let Some(p) = pk {
-                                if resp.clicked() {
-                                    open_picker = Some((p, resp.rect.left_bottom()));
-                                }
-                            }
-                            resp.context_menu(|ui| {
-                                let can_filter = pk.is_some();
-                                if ui
-                                    .add_enabled(can_filter, egui::Button::new(tr!("filter_this")))
-                                    .clicked()
-                                {
-                                    if let Some(p) = pk {
-                                        open_picker = Some((p, resp.rect.left_bottom()));
-                                    }
-                                    ui.close();
-                                }
-                                ui.separator();
-                                // Forbid hiding the last visible column (keeps the
-                                // table and its headers usable).
-                                let only_one_col =
-                                    cols_show.iter().filter(|(v, _, _)| *v).count() == 1;
-                                if ui
-                                    .add_enabled(!only_one_col, egui::Button::new(tr!("hide_this")))
-                                    .clicked()
-                                {
-                                    hide_col_idx = Some(i);
-                                    ui.close();
-                                }
-                            });
-                        });
+                            table = table.column(Column::initial(*w).at_least(*w * 0.5));
+                        }
                     }
-                })
-                .body(|body| {
-                    // Capture current column widths (visible columns only) so we
-                    // can persist them on exit via cached_col_widths.
-                    new_col_widths = Some(body.widths().to_vec());
-                    if show_empty_shortcuts {
-                        let shortcut_rows = &self.cached_shortcut_rows;
-                        let row_count = EMPTY_SHORTCUT_TOP_PADDING_ROWS + shortcut_rows.len();
-                        body.rows(row_h, row_count, |mut row| {
-                            if row.index() < EMPTY_SHORTCUT_TOP_PADDING_ROWS {
-                                for (visible, _, _) in cols_show.iter() {
-                                    if *visible {
-                                        row.col(|_| {});
+                    if let Some(scroll_to) = pending_scroll {
+                        table = table.scroll_to_row(scroll_to, Some(egui::Align::Center));
+                    }
+
+                    table_output = Some(
+                        table
+                            .header(header_h, |mut h| {
+                                for (i, (visible, name, _)) in cols_show.iter().enumerate() {
+                                    if !*visible {
+                                        continue;
                                     }
-                                }
-                                return;
-                            }
-                            let shortcut =
-                                &shortcut_rows[row.index() - EMPTY_SHORTCUT_TOP_PADDING_ROWS];
-                            let text = |s: &str| {
-                                egui::RichText::new(s)
-                                    .font(font.clone())
-                                    .color(Color32::DARK_GRAY)
-                            };
-                            for (key, (visible, _, _)) in column_keys.iter().zip(&cols_show) {
-                                if !visible {
-                                    continue;
-                                }
-                                row.col(|ui| {
-                                    let value = match key.as_str() {
-                                        "level" => "I",
-                                        "tag" => &shortcut.tag,
-                                        "message" => &shortcut.message,
-                                        _ => "",
+                                    let pk = picker_of(&column_keys[i]);
+                                    // Dropdown marker: use ▼ (U+25BC) — a universally recognized
+                                    // "click for menu" symbol rendered from the Proportional
+                                    // font fallback chain (Monospace now mirrors Proportional).
+                                    let label = if pk.is_some() {
+                                        format!("{name} ▼")
+                                    } else {
+                                        name.to_string()
                                     };
-                                    ui.add(egui::Label::new(text(value)).truncate());
-                                });
-                            }
-                        });
-                        return;
-                    }
-                    body.rows(row_h, filtered.len(), |mut row| {
-                        let row_idx = row.index();
-                        let entry_idx = filtered[row_idx];
-                        let e = &entries[entry_idx as usize];
-                        let col = level_color(e.level, &self.cached_level_colors);
-                        let is_selected = sel.contains(&row_idx);
-                        let is_bookmarked = bookmarks.contains(&entry_idx);
-                        row.set_selected(is_selected);
-
-                        // Render each cell with the configured monospace font so
-                        // View → Font size affects *every* column, not just Tag/Message.
-                        // truncate() keeps every cell on a single line (… on overflow).
-                        let render = |ui: &mut egui::Ui, s: &str| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(s).font(font.clone()).color(col),
-                                )
-                                .truncate(),
-                            );
-                        };
-
-                        for (key, (visible, _, _)) in column_keys.iter().zip(&cols_show) {
-                            if !visible {
-                                continue;
-                            }
-                            match key.as_str() {
-                                "line" => {
-                                    row.col(|ui| {
-                                        render(ui, &e.line_no.to_string());
+                                    h.col(|ui| {
+                                        let resp = ui
+                                            .add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&label)
+                                                        .font(font.clone())
+                                                        .strong(),
+                                                )
+                                                .truncate()
+                                                .sense(egui::Sense::click()),
+                                            )
+                                            .on_hover_text(&label);
+                                        if let Some(p) = pk {
+                                            if resp.clicked() {
+                                                open_picker = Some((p, resp.rect.left_bottom()));
+                                            }
+                                        }
+                                        resp.context_menu(|ui| {
+                                            let can_filter = pk.is_some();
+                                            if ui
+                                                .add_enabled(
+                                                    can_filter,
+                                                    egui::Button::new(tr!("filter_this")),
+                                                )
+                                                .clicked()
+                                            {
+                                                if let Some(p) = pk {
+                                                    open_picker =
+                                                        Some((p, resp.rect.left_bottom()));
+                                                }
+                                                ui.close();
+                                            }
+                                            ui.separator();
+                                            // Forbid hiding the last visible column (keeps the
+                                            // table and its headers usable).
+                                            let only_one_col =
+                                                cols_show.iter().filter(|(v, _, _)| *v).count()
+                                                    == 1;
+                                            if ui
+                                                .add_enabled(
+                                                    !only_one_col,
+                                                    egui::Button::new(tr!("hide_this")),
+                                                )
+                                                .clicked()
+                                            {
+                                                hide_col_idx = Some(i);
+                                                ui.close();
+                                            }
+                                        });
                                     });
                                 }
-                                "date" => {
-                                    row.col(|ui| {
-                                        render(ui, e.date());
-                                    });
+                            })
+                            .body(|mut body| {
+                                // Capture current column widths (visible columns only) so we
+                                // can persist them on exit via cached_col_widths.
+                                new_col_widths = Some(body.widths().to_vec());
+                                if gutter_wheel_y != 0.0 {
+                                    body.ui_mut().scroll_with_delta_animation(
+                                        egui::vec2(0.0, gutter_wheel_y),
+                                        egui::style::ScrollAnimation::none(),
+                                    );
                                 }
-                                "time" => {
-                                    row.col(|ui| {
-                                        render(ui, e.time());
-                                    });
-                                }
-                                "level" => {
-                                    row.col(|ui| {
-                                        render(ui, &self.cell_text(e, "level"));
-                                    });
-                                }
-                                "pid" => {
-                                    row.col(|ui| {
-                                        render(ui, e.pid());
-                                    });
-                                }
-                                "tid" => {
-                                    row.col(|ui| {
-                                        render(ui, e.tid());
-                                    });
-                                }
-                                "uid" => {
-                                    row.col(|ui| {
-                                        render(ui, e.uid());
-                                    });
-                                }
-                                "tag" => {
-                                    // Render a plain (non-interactive) label so the *cell*
-                                    // keeps the pointer hover — an inner Sense::click label
-                                    // would steal it and kill the row-hover highlight.
-                                    let (_, resp) = row.col(|ui| {
-                                        if use_highlight {
-                                            let job = build_highlighted(
-                                                e.tag(),
-                                                highlight_tokens,
-                                                find_tokens,
-                                                col,
-                                                font.clone(),
-                                                highlight_palette,
-                                            );
-                                            ui.add(egui::Label::new(job).truncate());
-                                        } else {
-                                            render(ui, e.tag());
+                                if show_empty_shortcuts {
+                                    let shortcut_rows = &self.cached_shortcut_rows;
+                                    let row_count =
+                                        EMPTY_SHORTCUT_TOP_PADDING_ROWS + shortcut_rows.len();
+                                    body.rows(row_h, row_count, |mut row| {
+                                        if row.index() < EMPTY_SHORTCUT_TOP_PADDING_ROWS {
+                                            for (visible, _, _) in cols_show.iter() {
+                                                if *visible {
+                                                    row.col(|_| {});
+                                                }
+                                            }
+                                            return;
+                                        }
+                                        let shortcut = &shortcut_rows
+                                            [row.index() - EMPTY_SHORTCUT_TOP_PADDING_ROWS];
+                                        let text = |s: &str| {
+                                            egui::RichText::new(s)
+                                                .font(font.clone())
+                                                .color(Color32::DARK_GRAY)
+                                        };
+                                        for (key, (visible, _, _)) in
+                                            column_keys.iter().zip(&cols_show)
+                                        {
+                                            if !visible {
+                                                continue;
+                                            }
+                                            row.col(|ui| {
+                                                let value = match key.as_str() {
+                                                    "level" => "I",
+                                                    "tag" => &shortcut.tag,
+                                                    "message" => &shortcut.message,
+                                                    _ => "",
+                                                };
+                                                ui.add(egui::Label::new(text(value)).truncate());
+                                            });
                                         }
                                     });
-                                    if alt && resp.clicked() {
-                                        alt_left_tag = Some(e.tag().to_string());
-                                    } else if resp.clicked() {
-                                        // Plain click on the Tag cell selects the row.
-                                        clicked_row = Some(row_idx);
-                                    }
-                                    if resp.double_clicked() {
-                                        double_clicked_row = Some(row_idx);
-                                    }
+                                    return;
                                 }
-                                "bookmark" => {
-                                    row.col(|ui| {
-                                        if is_bookmarked {
-                                            ui.add(egui::Label::new(
-                                                egui::RichText::new("★")
+                                body.rows(row_h, filtered.len(), |mut row| {
+                                    let row_idx = row.index();
+                                    let entry_idx = filtered[row_idx];
+                                    let e = &entries[entry_idx as usize];
+                                    let col = level_color(e.level, &self.cached_level_colors);
+                                    let is_selected = sel.contains(&row_idx);
+                                    let is_bookmarked = bookmarks.contains(&entry_idx);
+                                    row.set_selected(is_selected);
+
+                                    // Render each cell with the configured monospace font so
+                                    // View → Font size affects *every* column, not just Tag/Message.
+                                    // truncate() keeps every cell on a single line (… on overflow).
+                                    let render = |ui: &mut egui::Ui, s: &str| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(s)
                                                     .font(font.clone())
-                                                    .color(Color32::from_rgb(80, 140, 255)),
-                                            ));
+                                                    .color(col),
+                                            )
+                                            .truncate(),
+                                        );
+                                    };
+
+                                    // Capture this frame's outer row y-range directly from the
+                                    // cell Ui's max_rect (inner_rect = outer_rect - cell_margin).
+                                    // Do NOT use `row.response().rect`: in egui 0.38 `Ui::response`
+                                    // reads the *previous* pass's rect, which is `Rect::NOTHING`
+                                    // for every newly scrolled-in row during live streaming.
+                                    let mut row_y_range: Option<egui::Rangef> = None;
+                                    macro_rules! row_col {
+                                        (|$ui:ident| $body:expr) => {
+                                            row.col(|$ui| {
+                                                if row_y_range.is_none() {
+                                                    row_y_range = Some(
+                                                        ($ui.max_rect() + table_style.cell_margin)
+                                                            .y_range(),
+                                                    );
+                                                }
+                                                $body
+                                            })
+                                        };
+                                    }
+
+                                    for (key, (visible, _, _)) in column_keys.iter().zip(&cols_show)
+                                    {
+                                        if !visible {
+                                            continue;
                                         }
-                                    });
-                                }
-                                "message" => {
-                                    let (_, resp) = row.col(|ui| {
-                                        if use_highlight {
-                                            let job = build_highlighted(
-                                                e.message(),
-                                                highlight_tokens,
-                                                find_tokens,
-                                                col,
-                                                font.clone(),
-                                                highlight_palette,
-                                            );
-                                            ui.add(egui::Label::new(job).truncate());
-                                        } else {
-                                            render(ui, e.message());
+                                        match key.as_str() {
+                                            "date" => {
+                                                row_col!(|ui| {
+                                                    render(ui, e.date());
+                                                });
+                                            }
+                                            "time" => {
+                                                row_col!(|ui| {
+                                                    render(ui, e.time());
+                                                });
+                                            }
+                                            "level" => {
+                                                row_col!(|ui| {
+                                                    render(ui, &self.cell_text(e, "level"));
+                                                });
+                                            }
+                                            "pid" => {
+                                                row_col!(|ui| {
+                                                    render(ui, e.pid());
+                                                });
+                                            }
+                                            "tid" => {
+                                                row_col!(|ui| {
+                                                    render(ui, e.tid());
+                                                });
+                                            }
+                                            "uid" => {
+                                                row_col!(|ui| {
+                                                    render(ui, e.uid());
+                                                });
+                                            }
+                                            "tag" => {
+                                                // Render a plain (non-interactive) label so the *cell*
+                                                // keeps the pointer hover — an inner Sense::click label
+                                                // would steal it and kill the row-hover highlight.
+                                                let (_, resp) = row_col!(|ui| {
+                                                    if use_highlight {
+                                                        let job = build_highlighted(
+                                                            e.tag(),
+                                                            highlight_tokens,
+                                                            find_tokens,
+                                                            col,
+                                                            font.clone(),
+                                                            highlight_palette,
+                                                        );
+                                                        ui.add(egui::Label::new(job).truncate());
+                                                    } else {
+                                                        render(ui, e.tag());
+                                                    }
+                                                });
+                                                if alt && resp.clicked() {
+                                                    alt_left_tag = Some(e.tag().to_string());
+                                                } else if resp.clicked() {
+                                                    // Plain click on the Tag cell selects the row.
+                                                    clicked_row = Some(row_idx);
+                                                }
+                                                if resp.double_clicked() {
+                                                    double_clicked_row = Some(row_idx);
+                                                }
+                                            }
+                                            "bookmark" => {
+                                                row_col!(|ui| {
+                                                    if is_bookmarked {
+                                                        ui.add(egui::Label::new(
+                                                            egui::RichText::new("★")
+                                                                .font(font.clone())
+                                                                .color(Color32::from_rgb(
+                                                                    80, 140, 255,
+                                                                )),
+                                                        ));
+                                                    }
+                                                });
+                                            }
+                                            "message" => {
+                                                let (_, resp) = row_col!(|ui| {
+                                                    if use_highlight {
+                                                        let job = build_highlighted(
+                                                            e.message(),
+                                                            highlight_tokens,
+                                                            find_tokens,
+                                                            col,
+                                                            font.clone(),
+                                                            highlight_palette,
+                                                        );
+                                                        ui.add(egui::Label::new(job).truncate());
+                                                    } else {
+                                                        render(ui, e.message());
+                                                    }
+                                                });
+                                                // The cell senses clicks (table Sense::click); a plain
+                                                // left-click selects the row.
+                                                if resp.clicked() {
+                                                    clicked_row = Some(row_idx);
+                                                }
+                                                if resp.double_clicked() {
+                                                    double_clicked_row = Some(row_idx);
+                                                }
+                                                resp.context_menu(|ui| {
+                                                    if ui.button(tr!("copy_message")).clicked() {
+                                                        if self.selected_rows.len() > 1 {
+                                                            copy_cell_text = Some(
+                                                                Self::copy_selected_column_text(
+                                                                    entries,
+                                                                    filtered,
+                                                                    &self.selected_rows,
+                                                                    |e| e.message(),
+                                                                ),
+                                                            );
+                                                        } else {
+                                                            copy_cell_text =
+                                                                Some(e.message().to_string());
+                                                        }
+                                                        ui.close();
+                                                    }
+                                                    if ui.button(tr!("copy_row")).clicked() {
+                                                        if self.selected_rows.len() > 1 {
+                                                            copy_cell_text = Some(
+                                                                self.selected_rows_text(&model),
+                                                            );
+                                                        } else {
+                                                            copy_cell_text =
+                                                                Some(self.visible_row_text(e));
+                                                        }
+                                                        ui.close();
+                                                    }
+                                                });
+                                            }
+                                            _ => {
+                                                let (_, response) =
+                                                    row_col!(|ui| render(ui, e.field(key)));
+                                                response.context_menu(|ui| {
+                                                    if ui.button(tr!("copy_cell")).clicked() {
+                                                        copy_cell_text =
+                                                            Some(e.field(key).to_owned());
+                                                        ui.close();
+                                                    }
+                                                });
+                                            }
                                         }
-                                    });
-                                    // The cell senses clicks (table Sense::click); a plain
-                                    // left-click selects the row.
-                                    if resp.clicked() {
+                                    }
+
+                                    let response = row.response();
+                                    if let Some(y_range) = row_y_range {
+                                        gutter_rows.push(GutterRow {
+                                            row_idx,
+                                            line_no: e.line_no,
+                                            selected: is_selected,
+                                            y_range,
+                                        });
+                                    }
+                                    if response.clicked() {
                                         clicked_row = Some(row_idx);
                                     }
-                                    if resp.double_clicked() {
+                                    if response.double_clicked() {
                                         double_clicked_row = Some(row_idx);
                                     }
-                                    resp.context_menu(|ui| {
-                                        if ui.button(tr!("copy_message")).clicked() {
-                                            if self.selected_rows.len() > 1 {
-                                                copy_cell_text =
-                                                    Some(Self::copy_selected_column_text(
-                                                        entries,
-                                                        filtered,
-                                                        &self.selected_rows,
-                                                        |e| e.message(),
-                                                    ));
-                                            } else {
-                                                copy_cell_text = Some(e.message().to_string());
-                                            }
-                                            ui.close();
-                                        }
-                                        if ui.button(tr!("copy_row")).clicked() {
-                                            if self.selected_rows.len() > 1 {
-                                                copy_cell_text =
-                                                    Some(self.selected_rows_text(&model));
-                                            } else {
-                                                copy_cell_text = Some(self.visible_row_text(e));
-                                            }
-                                            ui.close();
-                                        }
-                                    });
-                                }
-                                _ => {
-                                    let (_, response) = row.col(|ui| render(ui, e.field(key)));
-                                    response.context_menu(|ui| {
-                                        if ui.button(tr!("copy_cell")).clicked() {
-                                            copy_cell_text = Some(e.field(key).to_owned());
-                                            ui.close();
-                                        }
-                                    });
-                                }
+                                });
+                            }),
+                    );
+                },
+            );
+
+            drop(model);
+            self.visible_table_rows = available_rows.max(1);
+
+            #[cfg(test)]
+            {
+                self.last_gutter_rect = (!show_empty_shortcuts).then_some(gutter_rect);
+                self.last_gutter_rows = gutter_rows
+                    .iter()
+                    .map(|row| (row.row_idx, row.line_no, row.y_range))
+                    .collect();
+                self.last_table_scroll_offset_y = table_output
+                    .as_ref()
+                    .map_or(0.0, |output| output.state.unclamped_offset().y);
+            }
+
+            // Render the fixed source-line gutter at the exact screen-space y
+            // ranges painted by the table this frame so scrolling and selection
+            // highlights never desync by a frame.
+            if !show_empty_shortcuts {
+                if let Some(output) = table_output {
+                    let body_top = output.inner_rect.top();
+                    let body_bottom = output.inner_rect.bottom();
+                    let full_gutter = egui::Rect::from_min_max(
+                        gutter_rect.min,
+                        egui::pos2(gutter_rect.right(), body_bottom),
+                    );
+                    let body_clip = egui::Rect::from_min_max(
+                        egui::pos2(gutter_rect.left(), body_top),
+                        egui::pos2(gutter_rect.right(), body_bottom),
+                    );
+                    let divider = ui.visuals().widgets.noninteractive.bg_stroke;
+                    let full_painter = ui.painter().with_clip_rect(full_gutter);
+                    full_painter.rect_filled(full_gutter, 0.0, ui.visuals().faint_bg_color);
+
+                    let body_painter = ui.painter().with_clip_rect(body_clip);
+                    let selected_fill = ui.visuals().table_selected_row_fill();
+                    let selected_text = ui.visuals().selection.stroke.color;
+                    let normal_text = ui.visuals().text_color();
+                    for row in &gutter_rows {
+                        let row_rect =
+                            egui::Rect::from_x_y_ranges(gutter_rect.x_range(), row.y_range);
+                        let hit_rect = row_rect.intersect(body_clip);
+                        if hit_rect.is_positive() {
+                            let resp = ui.interact(
+                                hit_rect,
+                                ui.scope_id().with(("gutter_row", row.row_idx)),
+                                egui::Sense::click(),
+                            );
+
+                            if resp.clicked() {
+                                clicked_row = Some(row.row_idx);
+                            }
+                            if resp.double_clicked() {
+                                double_clicked_row = Some(row.row_idx);
                             }
                         }
-
-                        let response = row.response();
-                        if response.clicked() {
-                            clicked_row = Some(row_idx);
+                        if row.selected {
+                            body_painter.rect_filled(row_rect, 0.0, selected_fill);
                         }
-                        if response.double_clicked() {
-                            double_clicked_row = Some(row_idx);
-                        }
-                    });
-                });
+                        body_painter.text(
+                            egui::pos2(gutter_rect.right() - 8.0, row_rect.center().y),
+                            egui::Align2::RIGHT_CENTER,
+                            row.line_no.to_string(),
+                            font.clone(),
+                            if row.selected {
+                                selected_text
+                            } else {
+                                normal_text
+                            },
+                        );
+                    }
+                    if !divider.is_empty() {
+                        let divider_x = full_gutter.right() - divider.width * 0.5;
+                        full_painter.line_segment(
+                            [
+                                egui::pos2(divider_x, full_gutter.top()),
+                                egui::pos2(divider_x, full_gutter.bottom()),
+                            ],
+                            divider,
+                        );
+                    }
+                }
+            }
 
             let ctrl_or_cmd = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
             let shift = ctx.input(|i| i.modifiers.shift);
 
-            // Map visible-column widths back to the 10-slot array.
+            // Persist visible-column widths by field name, keeping only overrides.
             if let Some(widths) = new_col_widths {
                 let mut wi = 0usize;
                 for (i, (visible, _, _)) in cols_show.iter().enumerate() {
                     if *visible {
-                        if let Some(&w) = widths.get(wi) {
-                            if let Some(slot) = Self::column_slot(&column_keys[i]) {
-                                self.cached_col_widths[slot] = w;
+                        if let Some(&width) = widths.get(wi) {
+                            let key = &column_keys[i];
+                            if width == config::default_column_width(key) {
+                                self.cached_col_widths.remove(key);
                             } else {
-                                self.field_widths.insert(column_keys[i].clone(), w);
+                                self.cached_col_widths.insert(key.clone(), width);
                             }
                         }
                         wi += 1;
@@ -4064,7 +4265,6 @@ impl App {
                 }
             }
 
-            drop(model);
             // Multi-select: Ctrl/Cmd+click toggles; Shift+click selects range;
             // plain click replaces selection with single row.
             if let Some(r) = clicked_row {
@@ -4808,7 +5008,7 @@ mod tests {
             .unwrap();
         let ctx = egui::Context::default();
         let mut app = App::new_for_test(&ctx);
-        app.ui.encoding = "local".into();
+        app.ui.encoding = EncodingChoice::Local;
         assert!(app
             .open_file(&path)
             .unwrap_err()
@@ -4816,7 +5016,7 @@ mod tests {
             .contains("UTF-8"));
         assert!(app.paged.is_none());
 
-        app.ui.encoding = "utf-8".into();
+        app.ui.encoding = EncodingChoice::Utf8;
         app.open_file(&path).unwrap();
         assert!(app.paged.is_some());
         app.clear();
@@ -4828,7 +5028,7 @@ mod tests {
         use std::io::Write;
 
         let mut app = App::new_for_test(&egui::Context::default());
-        app.ui.encoding = "utf-8".into();
+        app.ui.encoding = EncodingChoice::Utf8;
 
         for (tag, bom) in [
             ("large_mode_utf16le", [0xff, 0xfe]),
@@ -5026,16 +5226,13 @@ mod tests {
     }
 
     #[test]
-    fn old_config_infers_filter_on_from_text() {
-        // find_on == None (old config) → derive from whether the text is non-empty.
+    fn missing_filter_flags_default_to_disabled() {
         let mut cfg = Config::default();
         cfg.filters.find = "hello".into();
-        cfg.filters.find_on = None;
-        cfg.filters.remove = String::new();
-        cfg.filters.remove_on = None;
+        cfg.filters.remove = "world".into();
         let ui = UiState::from_config(&cfg);
-        assert!(ui.find_on, "non-empty Find text → on");
-        assert!(!ui.remove_on, "empty Remove text → off");
+        assert!(!ui.find_on, "omitted Find flag → off");
+        assert!(!ui.remove_on, "omitted Remove flag → off");
     }
 
     #[test]
@@ -5676,21 +5873,248 @@ mod ui_tests {
     use egui_kittest::Harness;
 
     #[test]
-    fn goto_click_navigates_to_same_row_as_enter() {
+    fn goto_click_and_enter_navigate_to_same_row() {
         let mut h = harness();
         h.run();
         inject(h.state_mut(), 100);
+
         h.state_mut().ui.goto_line = "42".into();
         h.run();
-        h.get_by_label("↵").click();
+        h.get_by(|node| {
+            node.role() == egui::Role::TextInput && node.value().as_deref() == Some("42")
+        })
+        .click();
+        h.run();
+        assert!(h
+            .get_by(|node| {
+                node.role() == egui::Role::TextInput && node.value().as_deref() == Some("42")
+            })
+            .is_focused());
+        h.key_press(egui::Key::Enter);
         h.run();
         assert_eq!(h.state().selection_cursor, Some(41));
+
         h.state_mut().ui.goto_line = "0".into();
         h.run();
-        h.get_by_label("↵").click();
+        h.get_by(|node| {
+            node.role() == egui::Role::TextInput && node.value().as_deref() == Some("0")
+        })
+        .click();
+        h.run();
+        h.key_press(egui::Key::Enter);
         h.run();
         assert_eq!(h.state().selection_cursor, Some(41));
         assert_eq!(h.state().status, tr!("invalid_line"));
+
+        h.state_mut().ui.goto_line = "15".into();
+        h.run();
+        h.get_by_label("↵").click();
+        h.run();
+        assert_eq!(h.state().selection_cursor, Some(14));
+    }
+
+    #[test]
+    fn line_no_digits_counts_base10_width_without_allocation() {
+        assert_eq!(line_no_digits(0), 1);
+        assert_eq!(line_no_digits(1), 1);
+        assert_eq!(line_no_digits(9), 1);
+        assert_eq!(line_no_digits(10), 2);
+        assert_eq!(line_no_digits(999), 3);
+        assert_eq!(line_no_digits(1_000), 4);
+        assert_eq!(line_no_digits(u64::MAX), 20);
+    }
+
+    #[test]
+    fn fixed_gutter_is_hidden_when_empty_and_interactive_with_rows() {
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1350.0, 720.0))
+            // Realistic 60fps frame step so two clicks fall inside egui's
+            // double-click window (0.3s) instead of kittest's 0.25s default.
+            .with_step_dt(1.0 / 60.0)
+            .with_max_steps(20)
+            .with_accessibility_check(false)
+            .build_eframe(|cc| App::new_for_test(&cc.egui_ctx));
+        h.run();
+        assert!(
+            h.state().last_gutter_rect.is_none(),
+            "empty table should not show a line-number gutter"
+        );
+
+        h.state_mut().auto_scroll = false;
+        inject(h.state_mut(), 120);
+        h.run();
+        let gutter = h
+            .state()
+            .last_gutter_rect
+            .expect("non-empty table must render the gutter");
+        assert!(gutter.width() >= 36.0);
+        let target = h
+            .state()
+            .last_gutter_rows
+            .iter()
+            .copied()
+            .find(|&(row_idx, _, _)| row_idx == 2)
+            .expect("row 2 should be visible in the gutter");
+        assert_eq!(target.1, 3);
+
+        let click_pos = egui::pos2(gutter.center().x, target.2.center());
+        h.hover_at(click_pos);
+        h.event(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.event(egui::Event::PointerButton {
+            pos: click_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.run();
+        assert_eq!(
+            h.state().selection_cursor,
+            Some(2),
+            "clicking a gutter line number must select that row"
+        );
+
+        // Let egui's double-click window expire after the prior click on row 2
+        // before double-clicking row 4 (otherwise egui classifies the second
+        // click on row 4 as a triple-click).
+        h.run_steps(25);
+
+        // Double-clicking a gutter line number must toggle the row's bookmark.
+        let bookmark_target = h
+            .state()
+            .last_gutter_rows
+            .iter()
+            .copied()
+            .find(|&(row_idx, _, _)| row_idx == 4)
+            .expect("row 4 should be visible in the gutter");
+        let dbl_pos = egui::pos2(gutter.center().x, bookmark_target.2.center());
+        h.hover_at(dbl_pos);
+        for _ in 0..2 {
+            h.event(egui::Event::PointerButton {
+                pos: dbl_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.event(egui::Event::PointerButton {
+                pos: dbl_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        h.run();
+        assert!(
+            h.state().model.read_recover().bookmarks.contains(&4),
+            "double-clicking a gutter line number must bookmark that row"
+        );
+
+        // Hovering over the gutter and scrolling the mouse wheel must scroll the table.
+        let before_scroll = h.state().last_table_scroll_offset_y;
+        h.hover_at(click_pos);
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -120.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        h.run();
+        assert!(
+            h.state().last_table_scroll_offset_y > before_scroll,
+            "mouse-wheel scrolling over the gutter should scroll the table (before={before_scroll}, after={})",
+            h.state().last_table_scroll_offset_y
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fixed_gutter_paints_line_numbers_on_every_streaming_frame() {
+        fn collect_row_texts(
+            shape: &egui::epaint::Shape,
+            gutter: egui::Rect,
+            gutter_nums: &mut Vec<(u64, f32)>,
+            table_msgs: &mut Vec<(u64, f32)>,
+        ) {
+            match shape {
+                egui::epaint::Shape::Vec(shapes) => {
+                    for child in shapes {
+                        collect_row_texts(child, gutter, gutter_nums, table_msgs);
+                    }
+                }
+                egui::epaint::Shape::Text(text) => {
+                    let s = text.galley.text();
+                    if gutter.contains(text.pos) {
+                        if let Ok(n) = s.parse::<u64>() {
+                            gutter_nums.push((n, text.pos.y));
+                        }
+                    } else if let Some(rest) = s.strip_prefix("msg ") {
+                        if let Ok(n) = rest.parse::<u64>() {
+                            table_msgs.push((n, text.pos.y));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1350.0, 720.0))
+            .with_step_dt(1.0 / 60.0)
+            .with_max_steps(20)
+            .with_accessibility_check(false)
+            .build_eframe(|cc| App::new_for_test(&cc.egui_ctx));
+        h.run();
+
+        h.state_mut().cfg.transports.get_mut("adb").unwrap().bin = "/bin/sh".into();
+        h.state_mut().selected_cmd = r#"-c 'i=1; while [ $i -le 3000 ]; do echo "12-05 10:30:00.123 1234 5678 I MyApp: msg $i"; i=$((i+1)); done'"#.into();
+        h.state_mut().run_session();
+
+        let mut checked_streaming_frames = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            h.step();
+            let Some(gutter) = h.state().last_gutter_rect else {
+                continue;
+            };
+            let mut gutter_nums = Vec::new();
+            let mut table_msgs = Vec::new();
+            for clipped in &h.output().shapes {
+                collect_row_texts(&clipped.shape, gutter, &mut gutter_nums, &mut table_msgs);
+            }
+            if !table_msgs.is_empty() {
+                checked_streaming_frames += 1;
+                assert_eq!(
+                    gutter_nums.len(),
+                    table_msgs.len(),
+                    "every visible table row must have a line number painted on the same frame"
+                );
+                for ((g_no, g_y), (t_no, t_y)) in gutter_nums.iter().zip(&table_msgs) {
+                    assert_eq!(g_no, t_no, "gutter line number must match the table row");
+                    assert!(
+                        (g_y - t_y).abs() <= 4.0,
+                        "gutter y ({g_y}) must stay aligned with table row y ({t_y}) for line {g_no}"
+                    );
+                }
+            }
+            let done = {
+                let m = h.state().model.read_recover();
+                m.entries.len() == 3000 && m.filtered.len() == 3000
+            };
+            if done && checked_streaming_frames >= 3 {
+                break;
+            }
+        }
+        assert!(
+            checked_streaming_frames >= 3,
+            "expected multiple streaming frames, saw {checked_streaming_frames}"
+        );
+        h.state_mut().stop_session();
     }
 
     #[test]
@@ -5809,7 +6233,11 @@ mod ui_tests {
                     return;
                 }
                 if self.frames == 0 {
-                    let theme = if self.stage == 1 { "light" } else { "dark" };
+                    let theme = if self.stage == 1 {
+                        Theme::Light
+                    } else {
+                        Theme::Dark
+                    };
                     apply_theme(&ctx, theme);
                     tune_table_visuals(&ctx);
                     let size = if self.stage == 2 {
@@ -5902,7 +6330,6 @@ mod ui_tests {
             ] {
                 assert_eq!(app.column_title(key), key);
             }
-            assert_eq!(app.column_title("line"), tr!("col_line"));
             assert_eq!(app.column_title("bookmark"), tr!("col_mark"));
         }
     }
@@ -5930,7 +6357,6 @@ mod ui_tests {
             },
         );
         app.select_platform("server".into()).unwrap();
-        app.set_column_visible("line", false);
         app.set_column_visible("bookmark", false);
         let entry = app
             .model
@@ -5952,7 +6378,7 @@ mod ui_tests {
         let app = h.state_mut();
         assert_eq!(
             app.column_keys(),
-            ["line", "bookmark", "message", "host", "level", "missing"]
+            ["bookmark", "message", "host", "level", "missing"]
         );
         assert_eq!(
             app.visible_row_text(&app.model.read_recover().entries[0]),
@@ -6321,8 +6747,8 @@ mod ui_tests {
 
         // A live session requests periodic repaints to poll process completion.
         // Harness::run waits for repainting to settle, which cannot happen here.
-        let label = tr!("run");
-        h.get_by_label(label.as_str()).click();
+        let label = format!("▶ {}", tr!("run"));
+        h.get_by_label(&label).click();
         for _ in 0..6 {
             h.step();
         }
@@ -6337,6 +6763,29 @@ mod ui_tests {
             !h.state().status.is_empty(),
             "clicking Run should update status (success or error)"
         );
+
+        #[cfg(unix)]
+        {
+            let pause_label = format!("Ⅱ {}", tr!("pause"));
+            h.get_by_label(&pause_label).click();
+            h.step();
+            h.step();
+            assert!(h.state().capture.status().paused);
+
+            let resume_label = format!("▶ {}", tr!("resume"));
+            h.get_by_label(&resume_label).click();
+            h.step();
+            h.step();
+            assert!(!h.state().capture.status().paused);
+
+            let stop_label = format!("■ {}", tr!("stop"));
+            h.get_by_label(&stop_label).click();
+            h.step();
+            h.step();
+            assert!(h.state().capture.test_state().session.is_none());
+        }
+
+        #[cfg(not(unix))]
         h.state_mut().stop_session();
     }
 
@@ -6496,8 +6945,9 @@ mod ui_tests {
         app.ui.find_on = true;
         app.ui.remove_on = false;
         app.ui.highlight_on = true;
-        app.ui.encoding = "local".into();
-        app.cached_col_widths[0] = 155.0;
+        app.ui.encoding = EncodingChoice::Local;
+        app.cached_col_widths.insert("message".into(), 155.0);
+        app.cached_col_widths.insert("custom_field".into(), 222.0);
         app.last_window_size = Some(egui::vec2(1500.0, 850.0));
         app.transport = "hdc".into();
         app.selected_cmd = "hilog -v time".into();
@@ -6505,21 +6955,26 @@ mod ui_tests {
         app.set_column_visible("date", false);
         app.selected_device = "new-device".into();
         app.sync_config_from_view();
-        let text = toml::to_string(&app.cfg).unwrap();
+        let text = config::to_toml(&app.cfg).unwrap();
         let saved: Config = toml::from_str(&text).unwrap();
         assert_eq!(saved.filters.find, "new find");
         assert_eq!(saved.filters.remove, "new remove");
         assert_eq!(saved.filters.highlight, "new highlight");
-        assert_eq!(saved.filters.find_on, Some(true));
-        assert_eq!(saved.filters.remove_on, Some(false));
-        assert_eq!(saved.filters.highlight_on, Some(true));
-        assert_eq!(saved.view.encoding, "local");
+        assert!(saved.filters.find_on);
+        assert!(!saved.filters.remove_on);
+        assert!(saved.filters.highlight_on);
+        assert_eq!(saved.view.encoding, EncodingChoice::Local);
         let hidden = &saved.view.hidden_columns[&saved.view.platform][&saved.device.selected_cmd];
         assert!(!hidden.contains("uid"));
         assert!(hidden.contains("date"));
-        assert_eq!(saved.view.columns[0], 155.0);
+        assert_eq!(saved.view.columns.get("message"), Some(&155.0));
+        assert_eq!(saved.view.columns.get("custom_field"), Some(&222.0));
+        assert!(!saved.view.columns.contains_key("line"));
+        assert!(!saved.view.columns.contains_key("bookmark"));
+        assert!(!saved.view.columns.contains_key("uid"));
         assert_eq!((saved.window.width, saved.window.height), (1500.0, 850.0));
-        assert_eq!(saved.device.transport, "hdc");
+        let value: toml::Value = toml::from_str(&text).unwrap();
+        assert!(value["device"].get("transport").is_none());
         assert_eq!(saved.device.selected_device, "new-device");
         assert_eq!(saved.device.selected_cmd, "hilog -v time");
     }
@@ -7009,7 +7464,8 @@ mod ui_tests {
                 h.state().capture.test_state().session.is_some(),
                 "live child must remain stoppable"
             );
-            h.get_by_label(tr!("stop").as_str()).click();
+            h.get_by_label(format!("■ {}", tr!("stop")).as_str())
+                .click();
             h.step();
             assert!(h.state().capture.test_state().session.is_none());
             done_tx.send(()).unwrap();
