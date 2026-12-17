@@ -6,7 +6,8 @@ use crate::fonts::{bump_global_text_sizes, install_ui_font, list_user_font_stems
 use crate::io::send_utf8_lines;
 #[cfg(test)]
 use crate::local_file_source::FailFileLoadSpawnGuard;
-use crate::local_file_source::{LocalFileRequest, LocalFileSource};
+use crate::local_file_source::{LocalFileEvent, LocalFileRequest, LocalFileSource};
+#[cfg(test)]
 use crate::lock::MutexExt;
 use crate::log_view::{ExportEnd, ExportSnapshot, ExportSnapshotError, LogView};
 use crate::memory;
@@ -30,7 +31,7 @@ use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -179,21 +180,16 @@ pub struct App {
     device_refresh: Option<DeviceRefresh>,
 
     /// egui context, kept so background loaders/tail pollers can request a
-    /// repaint and hand reload requests back to the UI thread.
+    /// repaint and hand typed updates back to the UI thread.
     ctx: egui::Context,
     /// Resident local-file loader/follower. Dropping it after a source change
     /// supersedes the old worker through the shared source epoch.
     file_source: Option<LocalFileSource>,
-    /// Set by the tail poller when the followed file is rotated/truncated (or
-    /// grows under a reload-only encoding). Carries the load's epoch so the UI
-    /// can discard a request superseded by a newer open/clear before it lands.
-    /// The UI thread picks it up and does a full reload. `None` = nothing pending.
-    reload_request: Arc<Mutex<Option<(PathBuf, u64)>>>,
     /// Encoding actually used for the current file load, resolved by the loader
     /// (notably "Local" → the sniffed UTF-8/legacy codepage). Shown in the status
     /// bar so the user sees the real encoding, not just their menu choice.
     /// `None` until the initial read finishes (or when the source is a device session).
-    detected_encoding: Arc<Mutex<Option<String>>>,
+    detected_encoding: Option<String>,
 
     // Per-frame caches: recomputed lazily when source data changes.
     cached_highlight_palette: Vec<Color32>,
@@ -223,7 +219,7 @@ pub struct App {
     /// Set by the background file-load thread when a mid-stream read error
     /// truncates a load, so the UI can tell the user the file loaded only
     /// partially instead of silently presenting it as complete.
-    load_error: Arc<Mutex<Option<String>>>,
+    load_error: Option<String>,
     paged: Option<PagedDocument>,
 }
 
@@ -539,8 +535,7 @@ impl App {
             device_refresh: None,
             ctx: ctx.clone(),
             file_source: None,
-            reload_request: Arc::new(Mutex::new(None)),
-            detected_encoding: Arc::new(Mutex::new(None)),
+            detected_encoding: None,
             cached_highlight_palette: init_palette,
             cached_highlight_palette_raw: init_palette_raw,
             cached_highlight_tokens: if init_hl_raw.is_empty() {
@@ -562,7 +557,7 @@ impl App {
             cached_shortcut_rows: empty_shortcut_rows(),
             cached_col_widths: init_col_widths,
             save_result_rx: None,
-            load_error: Arc::new(Mutex::new(None)),
+            load_error: None,
             paged: None,
         };
         if let Some(unreadable) = &app.config_unreadable {
@@ -659,9 +654,6 @@ impl App {
             hold_partial_tail,
             lines: self.line_tx.clone(),
             source_epoch: self.model.source_epoch(),
-            reload_request: self.reload_request.clone(),
-            detected_encoding: self.detected_encoding.clone(),
-            load_error: self.load_error.clone(),
             notify: {
                 let ctx = self.ctx.clone();
                 Arc::new(move || ctx.request_repaint())
@@ -688,9 +680,9 @@ impl App {
         }
         config::add_recent(&mut self.cfg, path);
         // Clear any error from a previous load before starting this one.
-        *self.load_error.lock_recover() = None;
+        self.load_error = None;
         // Clear the previous file's detected encoding until this load resolves it.
-        *self.detected_encoding.lock_recover() = None;
+        self.detected_encoding = None;
         self.notify_filter();
         self.file_source = Some(prepared.activate(epoch));
         Ok(())
@@ -716,13 +708,12 @@ impl App {
         // follow appends, so tailing has nothing to do here.
         self.auto_scroll = false;
         self.record_full_reported = false;
-        *self.load_error.lock_recover() = None;
-        *self.reload_request.lock_recover() = None;
+        self.load_error = None;
         if source_changed {
             self.reset_column_filters();
         }
         config::add_recent(&mut self.cfg, path);
-        *self.detected_encoding.lock_recover() = Some("UTF-8 (paged)".into());
+        self.detected_encoding = Some("UTF-8 (paged)".into());
         self.paged = Some(document);
         self.status = tr!("status_paged_indexing");
         self.notify_filter();
@@ -2616,6 +2607,38 @@ impl Drop for App {
 }
 
 impl App {
+    fn poll_file_source(&mut self) {
+        let events = match &self.file_source {
+            Some(source) => source.poll(),
+            None => return,
+        };
+        for event in events {
+            match event {
+                LocalFileEvent::EncodingDetected { encoding, .. } => {
+                    self.detected_encoding = Some(encoding);
+                }
+                LocalFileEvent::LoadFailed { message, .. } => {
+                    self.load_error = Some(message);
+                }
+                LocalFileEvent::ReloadRequested { epoch, path } => {
+                    // The source filters stale epochs already; keep the App
+                    // boundary defensive because reload also replaces the
+                    // active document and recording state.
+                    let current_epoch = self.model.source_epoch().load(Ordering::Acquire);
+                    if epoch == current_epoch
+                        && self.model.read_recover().file_path.as_deref() == Some(path.as_path())
+                    {
+                        if let Err(error) = self.reload_followed_file(&path) {
+                            self.status = tr!("status_load_failed", {
+                                e: &error.to_string()
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn poll_save_result(&mut self) {
         if let Some(rx) = &self.save_result_rx {
             match rx.try_recv() {
@@ -2689,29 +2712,9 @@ impl eframe::App for App {
         self.poll_device_refresh();
         self.poll_paged();
 
-        // A followed file was rotated/truncated: reload it from scratch. Taken
-        // before other work so the fresh epoch is in place for this frame.
-        let reload = self.reload_request.lock_recover().take();
-        if let Some((path, req_epoch)) = reload {
-            // Only reload if it's still the file we're viewing (guards against a
-            // stale request landing after the user opened something else) AND
-            // the load that raised it hasn't been superseded (a newer open or a
-            // clear bumped the epoch, so the request is stale and must not
-            // re-open the old file over the new model).
-            let still_current = self
-                .model
-                .read_recover()
-                .file_path
-                .as_ref()
-                .is_some_and(|p| p == &path);
-            let still_current_epoch =
-                req_epoch == self.model.source_epoch().load(Ordering::Acquire);
-            if still_current && still_current_epoch {
-                if let Err(e) = self.reload_followed_file(&path) {
-                    self.status = tr!("status_failed_open", { e: &format!("{}", e) });
-                }
-            }
-        }
+        // Apply typed updates from the resident local-file source. Reloads
+        // commit their fresh epoch before the rest of this frame runs.
+        self.poll_file_source();
 
         // Report a log that reached its memory budget: recording has stopped until
         // the user clears the table. Without this the frozen table would be
@@ -2742,7 +2745,7 @@ impl eframe::App for App {
         }
 
         // Surface a truncated file load (mid-stream read error) once.
-        if let Some(msg) = self.load_error.lock_recover().take() {
+        if let Some(msg) = self.load_error.take() {
             self.status = tr!("status_load_truncated", { e: &msg });
         }
 
@@ -3600,7 +3603,7 @@ impl App {
                 // or misleading — omit it unless a file is loaded.
                 if model.file_path.is_some() {
                     ui.separator();
-                    let detected = self.detected_encoding.lock_recover().clone();
+                    let detected = self.detected_encoding.clone();
                     let enc_label = detected.unwrap_or_else(|| self.ui.encoding.clone());
                     ui.label(enc_label.to_uppercase());
                 }
@@ -4272,8 +4275,8 @@ mod tests {
         app.selection_cursor = Some(0);
         app.pending_scroll = Some(0);
         app.record_full_reported = true;
-        *app.load_error.lock_recover() = Some("previous load error".into());
-        *app.detected_encoding.lock_recover() = Some("UTF-8".into());
+        app.load_error = Some("previous load error".into());
+        app.detected_encoding = Some("UTF-8".into());
 
         let error = {
             let _fail = FailFileLoadSpawnGuard::new();
@@ -4301,14 +4304,8 @@ mod tests {
         assert_eq!(app.selection_cursor, Some(0));
         assert_eq!(app.pending_scroll, Some(0));
         assert!(app.record_full_reported);
-        assert_eq!(
-            app.load_error.lock_recover().as_deref(),
-            Some("previous load error")
-        );
-        assert_eq!(
-            app.detected_encoding.lock_recover().as_deref(),
-            Some("UTF-8")
-        );
+        assert_eq!(app.load_error.as_deref(), Some("previous load error"));
+        assert_eq!(app.detected_encoding.as_deref(), Some("UTF-8"));
         assert_eq!(app.cfg.recent.files, recent);
 
         // The previous document is not merely still cached: its follower keeps
@@ -7316,7 +7313,7 @@ mod ui_tests {
             h.step();
         }
         assert!(h.state().model.read_recover().entries.is_empty());
-        assert!(h.state().detected_encoding.lock_recover().is_none());
+        assert!(h.state().detected_encoding.is_none());
         h.state_mut().clear();
         std::fs::remove_file(path).unwrap();
     }
@@ -7418,7 +7415,7 @@ mod ui_tests {
         h.state_mut().open_file(&tmp).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(120));
         h.step();
-        let enc = h.state().detected_encoding.lock_recover().clone();
+        let enc = h.state().detected_encoding.clone();
         assert_eq!(
             enc.as_deref(),
             Some("UTF-8"),
@@ -7627,7 +7624,7 @@ mod ui_tests {
         // Rotate: replace with a shorter file (fewer bytes than already read).
         std::fs::write(&tmp, "01-01 10:10:00.000  100  200 W Tag9: rotated\n").unwrap();
 
-        // Poll until the rotation is picked up: tail poll → reload_request →
+        // Poll until the rotation is picked up: tail poll → typed reload event →
         // reload → ingest the new, shorter file.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
