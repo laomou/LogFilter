@@ -158,12 +158,12 @@ rendering, indexing, and bounded I/O buffers also use memory.
 
 ## Device streaming
 
-LogFilter executes the selected platform command through its configured transport.
-Bundled defaults include Android logcat presets (threadtime, time, radio, events,
-brief, and kernel) and HarmonyOS hilog presets. If an executable is not on
-`PATH`, set `bin` in the matching `[transport.NAME]` table. On Windows, the app
-also checks the default Android Studio SDK location for the bundled adb connector
-(`bin = "adb"`).
+LogFilter executes the selected platform command exactly as configured through
+its configured transport. Bundled defaults include Android logcat presets and
+HarmonyOS hilog presets, but any connector executable and command can be defined
+in configuration. A bare `bin` name is resolved through `PATH` on every platform; set
+an absolute path to use a specific executable. At runtime, there is no
+connector-specific discovery, command rewriting, or fallback.
 
 ## HarmonyOS log compatibility
 

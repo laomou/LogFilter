@@ -136,10 +136,10 @@ cargo run -- 路径/到/日志.txt
 
 ## 设备流式日志
 
-LogFilter 通过所选平台配置的传输方式执行命令。内置默认值包含 Android logcat
-预设（threadtime、time、radio、events、brief、内核）和 HarmonyOS hilog 预设。
-如果可执行文件不在 `PATH` 中，可在对应的 `[transport.NAME]` 表中设置 `bin`。
-在 Windows 上，应用还会为内置 adb 连接器（`bin = "adb"`）检查默认 Android Studio SDK 路径。
+LogFilter 严格按所选平台配置的命令和传输方式执行。内置默认值包含 Android
+logcat 预设和 HarmonyOS hilog 预设，但配置中可以定义任意连接器可执行文件和
+命令。`bin` 使用裸名称时，在所有平台上都通过 `PATH` 查找；需要指定
+可执行文件时请填写绝对路径。运行时不会按连接器类型自动发现路径、改写命令或回退。
 
 ## HarmonyOS 日志兼容性
 

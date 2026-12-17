@@ -1,10 +1,10 @@
 use crate::lock::MutexExt;
+#[cfg(test)]
 use crate::model::LogFormat;
 use crate::recording;
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{Receiver, Sender};
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 use std::io::Read;
 #[cfg(test)]
 use std::io::{BufRead, BufReader};
@@ -13,39 +13,6 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-
-/// Legacy preset names used to migrate old configs and build default transports.
-/// Runtime execution always uses TransportConfig.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum Transport {
-    #[default]
-    Adb,
-    Hdc,
-}
-
-impl Transport {
-    #[cfg(test)]
-    pub fn binary(self) -> &'static str {
-        match self {
-            Transport::Adb => "adb",
-            Transport::Hdc => "hdc",
-        }
-    }
-    #[cfg(test)]
-    pub fn list_args(self) -> &'static [&'static str] {
-        match self {
-            Transport::Adb => &["devices"],
-            Transport::Hdc => &["list", "targets"],
-        }
-    }
-    #[cfg(test)]
-    pub fn device_flag(self) -> &'static str {
-        match self {
-            Transport::Adb => "-s",
-            Transport::Hdc => "-t",
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -77,88 +44,9 @@ pub struct TransportConfig {
     pub list_ignore_prefixes: Vec<String>,
 }
 
-impl Default for TransportConfig {
-    fn default() -> Self {
-        Transport::Adb.into()
-    }
-}
-
-impl From<Transport> for TransportConfig {
-    fn from(transport: Transport) -> Self {
-        let key = match transport {
-            Transport::Adb => "adb",
-            Transport::Hdc => "hdc",
-        };
-        crate::config::default_transports()
-            .remove(key)
-            .unwrap_or_else(|| panic!("bundled {key} transport must exist"))
-    }
-}
-
 impl From<&TransportConfig> for TransportConfig {
     fn from(config: &TransportConfig) -> Self {
         config.clone()
-    }
-}
-
-/// Known command formats used for legacy log-line detection and UI hints.
-pub struct BuiltinCommand {
-    pub cmd: &'static str,
-    pub format: LogFormat,
-}
-
-pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
-    BuiltinCommand {
-        cmd: "logcat -v threadtime",
-        format: LogFormat::ThreadTime,
-    },
-    BuiltinCommand {
-        cmd: "logcat -v time",
-        format: LogFormat::Time,
-    },
-    BuiltinCommand {
-        cmd: "logcat -b radio -v time",
-        format: LogFormat::Time,
-    },
-    BuiltinCommand {
-        cmd: "logcat -b events -v time",
-        format: LogFormat::Time,
-    },
-    BuiltinCommand {
-        cmd: "hilog",
-        format: LogFormat::HiLog,
-    },
-    BuiltinCommand {
-        cmd: "hilog -v time",
-        format: LogFormat::HiLog,
-    },
-    BuiltinCommand {
-        cmd: "hilog -D 0x2F00 -v time",
-        format: LogFormat::HiLog,
-    },
-    BuiltinCommand {
-        cmd: "hilog -D 0x2D00 -v time",
-        format: LogFormat::HiLog,
-    },
-    BuiltinCommand {
-        cmd: "shell cat /proc/kmsg",
-        format: LogFormat::Kernel,
-    },
-];
-
-pub fn builtin_command(cmd: &str) -> Option<&'static BuiltinCommand> {
-    BUILTIN_COMMANDS.iter().find(|b| b.cmd == cmd)
-}
-
-pub fn display_command(cmd: &str) -> Cow<'_, str> {
-    match cmd {
-        "hilog -D 0x2F00 -v time" | "shell hilog -D 0x2F00 -v time" => {
-            Cow::Owned(format!("{cmd} (Security)"))
-        }
-        "hilog -D 0x2D00 -v time" | "shell hilog -D 0x2D00 -v time" => {
-            Cow::Owned(format!("{cmd} (DFX)"))
-        }
-        _ => Cow::Borrowed(cmd),
     }
 }
 
@@ -166,41 +54,6 @@ pub fn display_command(cmd: &str) -> Cow<'_, str> {
 pub fn command_args(cmd: &str) -> Result<Vec<String>> {
     shlex::split(cmd)
         .ok_or_else(|| anyhow!("unbalanced quotes or trailing backslash in command: {cmd}"))
-}
-
-/// Legacy test helper: older hdc presets were wrapped with a hilogcat fallback.
-/// Production commands are executed exactly as configured.
-#[cfg(test)]
-fn device_command_args(transport: Transport, cmd: &str) -> Result<Vec<String>> {
-    let args = command_args(cmd)?;
-    if transport != Transport::Hdc {
-        return Ok(args);
-    }
-    let effective_cmd = match crate::legacy::legacy_hdc_preset(cmd) {
-        Some(replacement) => replacement,
-        None => match builtin_command(cmd) {
-            Some(_) => cmd,
-            None => return Ok(args),
-        },
-    };
-    let effective_args = command_args(effective_cmd)?;
-    let primary = effective_args
-        .iter()
-        .map(|arg| shlex::try_quote(arg).map(|q| q.into_owned()))
-        .collect::<std::result::Result<Vec<_>, _>>()?
-        .join(" ");
-    let notice = if effective_args.iter().any(|a| a == "-D") {
-        "LogFilter: hilog unavailable; using hilogcat defaults (domain preset not supported)"
-    } else {
-        "LogFilter: hilog unavailable; using hilogcat default output"
-    };
-    let script = format!(
-        "if command -v hilog >/dev/null 2>&1; then exec {primary}; \
-         elif command -v hilogcat >/dev/null 2>&1; then echo '{}' >&2; exec hilogcat; \
-         else echo 'LogFilter: neither hilog nor hilogcat is available' >&2; exit 127; fi",
-        notice,
-    );
-    Ok(vec!["shell".into(), script])
 }
 
 /// Windows CREATE_NO_WINDOW: suppresses the black cmd.exe window that would
@@ -243,17 +96,6 @@ pub fn binary_path(
             ));
         }
         return Ok(path);
-    }
-    // Preserve the Android Studio discovery behavior for the bundled adb
-    // connector. Custom binaries remain entirely configuration-driven.
-    #[cfg(target_os = "windows")]
-    if config.bin == "adb" {
-        if let Ok(local) = std::env::var("LOCALAPPDATA") {
-            let candidate = PathBuf::from(local).join("Android/Sdk/platform-tools/adb.exe");
-            if candidate.exists() {
-                return Ok(candidate);
-            }
-        }
     }
     Ok(PathBuf::from(&config.bin))
 }
@@ -600,17 +442,6 @@ fn parse_device_ids(text: &str, ignore_prefixes: &[String]) -> Vec<String> {
                     .iter()
                     .any(|prefix| line.starts_with(prefix.as_str()))
         })
-        .map(String::from)
-        .collect()
-}
-
-/// Parse `hdc list targets` output: one connect key per line, or `[Empty]` when
-/// no device is attached. `[Fail]` protocol-error lines are never devices.
-#[cfg(test)]
-fn parse_hdc_targets(text: &str) -> Vec<String> {
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && *l != "[Empty]" && !l.starts_with("[Fail]"))
         .map(String::from)
         .collect()
 }
@@ -1732,6 +1563,22 @@ mod tests {
         wait_until(|| session.try_reap().unwrap());
     }
 
+    fn test_transport() -> TransportConfig {
+        TransportConfig {
+            bin: "custom-tool".into(),
+            args: Vec::new(),
+            list_args: vec!["list".into()],
+            device_flag: "--device".into(),
+            list_format: ListFormat::Lines,
+            stdout_error_prefixes: Vec::new(),
+            list_ignore_prefixes: Vec::new(),
+        }
+    }
+
+    fn hdc_test_transport() -> TransportConfig {
+        crate::config::default_transports().remove("hdc").unwrap()
+    }
+
     const DEVICE_LIST_HELPER_PID_ENV: &str = "LOGFILTER_DEVICE_LIST_HELPER_PID";
     static DEVICE_LIST_HELPER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -2031,7 +1878,7 @@ mod tests {
             let script = "sleep 30 & printf '%s' $! >&2; printf 'prefix\\n'; wait";
             let cmd = format!("-c {}", shlex::try_quote(script).unwrap());
             let mut session =
-                Session::start_recording(Transport::Adb, Some("/bin/sh"), None, &cmd, writer)
+                Session::start_recording(test_transport(), Some("/bin/sh"), None, &cmd, writer)
                     .unwrap();
             wait_until(|| !session.stderr_text().is_empty());
             session.stderr_text().parse::<i32>().unwrap();
@@ -2072,7 +1919,8 @@ mod tests {
         let script = "sleep 30 & printf '%s' $! >&2; wait";
         let cmd = format!("-c {}", shlex::try_quote(script).unwrap());
         let mut session =
-            Session::start_recording(Transport::Adb, Some("/bin/sh"), None, &cmd, writer).unwrap();
+            Session::start_recording(test_transport(), Some("/bin/sh"), None, &cmd, writer)
+                .unwrap();
         let direct_pid = session.child.as_ref().unwrap().id() as i32;
         wait_until(|| !session.stderr_text().is_empty());
         let descendant_pid: i32 = session.stderr_text().parse().unwrap();
@@ -2103,115 +1951,15 @@ mod tests {
     }
 
     #[test]
-    fn hdc_fallback_script_executes_hilogcat_and_reports_missing_tools() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = gate_path("hdc_tools");
-        std::fs::create_dir(&dir).unwrap();
-        let tool = dir.join("hilogcat");
-        std::fs::write(
-            &tool,
-            "#!/bin/sh\nprintf '01-01 12:34:56.789 1 2 I 00400/Tag: next log\\n'\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let args = device_command_args(Transport::Hdc, "hilog -D 0x2F00 -v time").unwrap();
-        let output = Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&args[1])
-            .env("PATH", &dir)
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("domain preset not supported"));
-        let (_, format) =
-            crate::parser::parse_line(String::from_utf8(output.stdout).unwrap().trim_end().into());
-        assert_eq!(format, LogFormat::HiLog);
-        std::fs::remove_file(&tool).unwrap();
-        let output = Command::new("/bin/sh")
-            .arg("-c")
-            .arg(&args[1])
-            .env("PATH", &dir)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.code(), Some(127));
-        assert!(String::from_utf8_lossy(&output.stderr).contains("neither hilog nor hilogcat"));
-        std::fs::remove_dir(dir).unwrap();
-    }
-
-    #[test]
-    fn hdc_presets_resolve_device_tools_without_reusing_hilogcat_flags() {
-        for cmd in [
-            "hilog",
-            "hilog -v time",
-            "hilog -D 0x2F00 -v time",
-            "hilog -D 0x2D00 -v time",
-        ] {
-            let args = device_command_args(Transport::Hdc, cmd).unwrap();
-            assert_eq!(args[0], "shell");
-            assert!(args[1].contains(&format!("exec {cmd};")));
-            assert!(args[1].contains("exec hilogcat;"));
-            assert!(!args[1].contains("exec hilogcat -"));
-            if cmd.contains("-D") {
-                assert!(args[1].contains("domain preset not supported"));
-            }
-        }
+    fn line_device_parser_uses_connector_specific_ignore_prefixes() {
+        let ignore = vec!["[Empty]".to_string(), "[Fail]".to_string()];
         assert_eq!(
-            device_command_args(Transport::Hdc, "shell echo custom").unwrap(),
-            ["shell", "echo", "custom"]
+            parse_device_ids("[Empty]\r\n", &ignore),
+            Vec::<String>::new()
         );
         assert_eq!(
-            device_command_args(Transport::Adb, "logcat -v threadtime").unwrap(),
-            ["logcat", "-v", "threadtime"]
-        );
-    }
-
-    #[test]
-    fn display_command_annotates_opaque_domain_presets() {
-        // The two `-D` presets select subsystems by numeric domain id only;
-        // the UI label must say which one (names from the OpenHarmony hilog
-        // domain table). Unknown and custom commands render verbatim.
-        assert_eq!(
-            display_command("hilog -D 0x2F00 -v time").as_ref(),
-            "hilog -D 0x2F00 -v time (Security)"
-        );
-        assert_eq!(
-            display_command("hilog -D 0x2D00 -v time").as_ref(),
-            "hilog -D 0x2D00 -v time (DFX)"
-        );
-        assert_eq!(
-            display_command("logcat -v threadtime").as_ref(),
-            "logcat -v threadtime"
-        );
-        assert_eq!(display_command("hilog").as_ref(), "hilog");
-    }
-
-    #[test]
-    fn legacy_hdc_presets_resolve_to_safe_streaming() {
-        // Configs saved before the fix (or retyped by hand) still carry the
-        // old presets, whose `-r` flag CLEARS the device buffer. They must
-        // resolve to the safe streaming equivalents, never run verbatim.
-        let args = device_command_args(Transport::Hdc, "hilog -v time -r").unwrap();
-        assert_eq!(args[0], "shell");
-        assert!(args[1].contains("exec hilog -v time;"), "{}", args[1]);
-        assert!(!args[1].contains("-r"), "{}", args[1]);
-
-        let args = device_command_args(Transport::Hdc, "hilog -v threadtime -r").unwrap();
-        assert!(args[1].contains("exec hilog;"), "{}", args[1]);
-        assert!(!args[1].contains("threadtime"), "{}", args[1]);
-
-        // A different command that merely contains the old string untouched.
-        assert_eq!(
-            device_command_args(Transport::Hdc, "hilog -v time -r extra").unwrap(),
-            ["hilog", "-v", "time", "-r", "extra"]
-        );
-    }
-
-    #[test]
-    fn parse_hdc_targets_skips_failure_lines() {
-        assert_eq!(parse_hdc_targets("[Empty]"), Vec::<String>::new());
-        assert_eq!(
-            parse_hdc_targets("FAKE123\n[Fail]Not match target founded\n"),
-            vec!["FAKE123"]
+            parse_device_ids(" key123 \r\nabc-def\r\n[Fail]protocol error\n", &ignore),
+            vec!["key123", "abc-def"]
         );
     }
 
@@ -2345,7 +2093,7 @@ mod tests {
         let writer = recording::Writer::create(&dir).unwrap();
         let state = writer.state.clone();
         let mut session = Session::start_recording(
-            Transport::Hdc,
+            hdc_test_transport(),
             Some(bin.to_str().unwrap()),
             None,
             "hilog",
@@ -2383,7 +2131,7 @@ mod tests {
         let writer = recording::Writer::create(&dir).unwrap();
         let state = writer.state.clone();
         let mut session = Session::start_recording(
-            Transport::Hdc,
+            hdc_test_transport(),
             Some(bin.to_str().unwrap()),
             None,
             "hilog",
@@ -2440,27 +2188,10 @@ mod tests {
     }
 
     #[test]
-    fn display_command_labels_shell_wrapped_security_and_dfx_presets() {
-        assert!(display_command("shell hilog -D 0x2F00 -v time").ends_with(" (Security)"));
-        assert!(display_command("shell hilog -D 0x2D00 -v time").ends_with(" (DFX)"));
-    }
-
-    #[test]
     fn device_serial_strips_state_label() {
         assert_eq!(device_serial("emulator-5554"), "emulator-5554");
         assert_eq!(device_serial("ABC123 (unauthorized)"), "ABC123");
         assert_eq!(device_serial("DEF456 (offline)"), "DEF456");
-    }
-
-    #[test]
-    fn parse_hdc_targets_lists_keys_and_handles_empty() {
-        // Real hdc emits CRLF line endings and prints `[Empty]` with no device.
-        assert_eq!(parse_hdc_targets("[Empty]\r\n"), Vec::<String>::new());
-        assert_eq!(
-            parse_hdc_targets("key123\r\nabc-def\r\n"),
-            vec!["key123".to_string(), "abc-def".to_string()]
-        );
-        assert_eq!(parse_hdc_targets("  \n key1 \n"), vec!["key1".to_string()]);
     }
 
     /// End-to-end check against a real hdc binary. Ignored by default; run with:
@@ -2473,7 +2204,8 @@ mod tests {
         let Ok(bin) = std::env::var("HDC_BIN") else {
             return;
         };
-        let devices = list_devices(Transport::Hdc, Some(&bin)).expect("`hdc list targets` runs");
+        let devices =
+            list_devices(hdc_test_transport(), Some(&bin)).expect("`hdc list targets` runs");
         eprintln!("real hdc reported devices: {devices:?}");
     }
 
@@ -2489,14 +2221,14 @@ mod tests {
         let Ok(bin) = std::env::var("HDC_BIN") else {
             return;
         };
-        let devices = list_devices(Transport::Hdc, Some(&bin)).expect("list targets");
+        let devices = list_devices(hdc_test_transport(), Some(&bin)).expect("list targets");
         let Some(dev) = devices.first() else {
             eprintln!("no HarmonyOS device connected — skipping stream check");
             return;
         };
         let (tx, rx) = crossbeam_channel::bounded(8192);
         let mut session = Session::start(
-            Transport::Hdc,
+            hdc_test_transport(),
             Some(&bin),
             Some(device_serial(dev)),
             "hilog -v time",
@@ -2529,36 +2261,26 @@ mod tests {
         );
     }
 
-    #[test]
-    fn transport_binary_list_args_and_device_flag() {
-        assert_eq!(Transport::Adb.binary(), "adb");
-        assert_eq!(Transport::Hdc.binary(), "hdc");
-        assert_eq!(Transport::Adb.device_flag(), "-s");
-        assert_eq!(Transport::Hdc.device_flag(), "-t");
-        assert_eq!(Transport::Adb.list_args(), ["devices"]);
-        assert_eq!(Transport::Hdc.list_args(), ["list", "targets"]);
-    }
-
     /// A configured binary path must be honoured or reported, never silently
-    /// replaced by whatever `adb` happens to be on PATH: that would be a
+    /// replaced by another executable from PATH: that could be a
     /// different server with a different set of visible devices, and a typo
     /// would present as "no devices found".
     #[test]
     fn a_bad_binary_override_is_reported_instead_of_falling_back_to_path() {
         // No override: the bare name, resolved against PATH by Command.
         assert_eq!(
-            binary_path(Transport::Adb, None).unwrap(),
-            PathBuf::from("adb")
+            binary_path(test_transport(), None).unwrap(),
+            PathBuf::from("custom-tool")
         );
 
         // A real file is used as given.
         assert_eq!(
-            binary_path(Transport::Adb, Some("/bin/sh")).unwrap(),
+            binary_path(test_transport(), Some("/bin/sh")).unwrap(),
             PathBuf::from("/bin/sh")
         );
 
-        for bad in ["/nonexistent/path/to/adb", "", "/tmp"] {
-            let err = binary_path(Transport::Adb, Some(bad))
+        for bad in ["/nonexistent/path/to/custom-tool", "", "/tmp"] {
+            let err = binary_path(test_transport(), Some(bad))
                 .expect_err("a non-file override must be an error");
             assert!(
                 err.to_string().contains("not a runnable file"),
@@ -2575,7 +2297,7 @@ mod tests {
     fn an_unbalanced_quote_in_the_command_is_refused() {
         let (tx, _rx) = log_channel();
         let result = Session::start(
-            Transport::Adb,
+            test_transport(),
             Some("/bin/sh"),
             None,
             "-c 'logcat -s \"My Tag",
@@ -2595,7 +2317,7 @@ mod tests {
     fn stop_hands_off_stdout_and_stderr_cleanup() {
         let (tx, rx) = crossbeam_channel::bounded(4);
         let mut session = Session::start(
-            Transport::Adb,
+            test_transport(),
             Some("/bin/sh"),
             None,
             "-c 'printf output; printf error >&2'",
@@ -2640,7 +2362,7 @@ mod tests {
         let cmd = format!("-c {}", shlex::try_quote(&script).unwrap());
         let (tx, rx) = log_channel();
         let mut session =
-            Session::start(Transport::Adb, Some("/bin/sh"), None, &cmd, tx, 1).unwrap();
+            Session::start(test_transport(), Some("/bin/sh"), None, &cmd, tx, 1).unwrap();
         let timeout = std::time::Duration::from_secs(5);
         // Leave the first line queued across the epoch change.
         let deadline = std::time::Instant::now() + timeout;
@@ -2660,7 +2382,7 @@ mod tests {
     fn try_reap_waits_for_complete_stderr_of_a_self_ended_session() {
         let (tx, _rx) = crossbeam_channel::bounded(4);
         let mut session = Session::start(
-            Transport::Adb,
+            test_transport(),
             Some("/bin/sh"),
             None,
             "-c 'printf \"device offline\" >&2'",
@@ -2695,7 +2417,7 @@ mod tests {
         let cmd = format!("-c {}", shlex::try_quote(&script).unwrap());
         let (tx, _rx) = log_channel();
         let mut session =
-            Session::start(Transport::Adb, Some("/bin/sh"), None, &cmd, tx, 1).unwrap();
+            Session::start(test_transport(), Some("/bin/sh"), None, &cmd, tx, 1).unwrap();
         wait_until(|| session.stdout_ended());
         assert!(!child_exited_without_reaping(session.child.as_ref().unwrap()).unwrap());
 
@@ -2727,7 +2449,7 @@ mod tests {
             let cmd = format!("-c {}", shlex::try_quote(&script).unwrap());
             let (tx, _rx) = log_channel();
             let mut session =
-                Session::start(Transport::Adb, Some("/bin/sh"), None, &cmd, tx, 1).unwrap();
+                Session::start(test_transport(), Some("/bin/sh"), None, &cmd, tx, 1).unwrap();
             wait_until(|| session.stdout_ended());
             wait_until(|| child_exited_without_reaping(session.child.as_ref().unwrap()).unwrap());
             let stderr = session.stderr.clone();
@@ -2774,7 +2496,7 @@ mod tests {
         let cmd = format!("-c {}", shlex::try_quote(&script).unwrap());
         let (tx, _rx) = log_channel();
         let mut session =
-            Session::start(Transport::Adb, Some("/bin/sh"), None, &cmd, tx, 1).unwrap();
+            Session::start(test_transport(), Some("/bin/sh"), None, &cmd, tx, 1).unwrap();
         wait_until(|| session.stdout_ended());
         wait_until(|| child_exited_without_reaping(session.child.as_ref().unwrap()).unwrap());
 
@@ -2958,7 +2680,7 @@ mod tests {
         // buffers them all and loses none.
         let (tx, rx) = log_channel();
         let mut session = Session::start(
-            Transport::Adb,
+            test_transport(),
             Some("/bin/sh"),
             None,
             "-c 'yes line | head -n 20000'",
@@ -2989,7 +2711,7 @@ mod tests {
         // make the device's logd rotate our logs away.
         let (tx, rx) = crossbeam_channel::bounded(16);
         let mut session = Session::start(
-            Transport::Adb,
+            test_transport(),
             Some("/bin/sh"),
             None,
             "-c 'sleep 0.1; printf \"a\\nb\\nc\\n\"'",

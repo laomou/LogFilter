@@ -17,8 +17,6 @@ use crate::paged_file;
 use crate::recording;
 #[cfg(test)]
 use crate::recording::Recording;
-#[cfg(test)]
-use crate::transport::Transport;
 use crate::transport::{self, TransportConfig};
 use anyhow::{anyhow, Result};
 use crossbeam_channel::{bounded, Receiver, Sender};
@@ -3295,15 +3293,11 @@ impl App {
                     let mut command = self.selected_cmd.clone();
                     ui.label(tr!("cmd"));
                     egui::ComboBox::from_id_salt("cmd")
-                        .selected_text(transport::display_command(&command).as_ref())
+                        .selected_text(&command)
                         .width(260.0)
                         .show_ui(ui, |ui| {
                             for c in &cmds {
-                                ui.selectable_value(
-                                    &mut command,
-                                    c.clone(),
-                                    transport::display_command(c).into_owned(),
-                                );
+                                ui.selectable_value(&mut command, c.clone(), c.clone());
                             }
                         });
                     if command != self.selected_cmd {
@@ -4141,6 +4135,18 @@ mod tests {
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    pub(super) fn shell_test_transport() -> transport::TransportConfig {
+        transport::TransportConfig {
+            bin: "custom-tool".into(),
+            args: Vec::new(),
+            list_args: vec!["list".into()],
+            device_flag: "--device".into(),
+            list_format: transport::ListFormat::Lines,
+            stdout_error_prefixes: Vec::new(),
+            list_ignore_prefixes: Vec::new(),
+        }
+    }
+
     /// Append `n` rows tagged `tag`, so each row's text is exactly `<tag>-NNNNN`.
     fn append_rows(model: &mut Model, n: u32, tag: &str) {
         for i in 0..n {
@@ -4205,7 +4211,7 @@ mod tests {
         // Clearing a live session must discard the backlog and allow its new
         // epoch through immediately, including the very first post-clear line.
         let session = transport::Session::start(
-            Transport::Adb,
+            shell_test_transport(),
             Some("/bin/sh"),
             None,
             &cmd,
@@ -7002,7 +7008,7 @@ mod ui_tests {
             let app = h.state_mut();
             app.capture.test_state_mut().session = Some(
                 transport::Session::start(
-                    Transport::Adb,
+                    crate::app::tests::shell_test_transport(),
                     Some("/bin/sh"),
                     None,
                     &cmd,
