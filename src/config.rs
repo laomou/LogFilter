@@ -106,11 +106,6 @@ pub struct ViewConfig {
     pub platform: String,
     pub font_size: f32,
     pub columns: [f32; 10],
-    /// Legacy per-column visibility, same order as `columns`:
-    /// line, date, time, level, pid, thread, uid, tag, bookmark, message.
-    /// Read only for migration into `hidden_columns`; new saves omit it.
-    #[serde(default, skip_serializing)]
-    pub columns_visible: Option<[bool; 10]>,
     /// Authoritative per-platform/command hidden field names.
     pub hidden_columns: HiddenColumns,
     pub encoding: String,
@@ -131,45 +126,11 @@ impl Default for ViewConfig {
             platform: String::new(),
             font_size: 13.0,
             columns: [50.0, 50.0, 100.0, 20.0, 50.0, 50.0, 50.0, 100.0, 0.0, 600.0],
-            columns_visible: None,
             hidden_columns: BTreeMap::new(),
             encoding: "utf-8".into(),
             font: String::new(),
             lang: "auto".into(),
             theme: "light".into(),
-        }
-    }
-}
-
-impl ViewConfig {
-    /// Return visibility state with the legacy boolean array migrated into the
-    /// current platform/command when no newer scoped entry exists yet.
-    pub(crate) fn migrated_hidden_columns(&self, platform: &str, command: &str) -> HiddenColumns {
-        let mut hidden = self.hidden_columns.clone();
-        if let Some(visible) = self.columns_visible {
-            hidden
-                .entry(platform.to_owned())
-                .or_default()
-                .entry(command.to_owned())
-                .or_insert_with(|| {
-                    [
-                        "line", "date", "time", "level", "pid", "tid", "uid", "tag", "bookmark",
-                        "message",
-                    ]
-                    .into_iter()
-                    .zip(visible)
-                    .filter(|&(_, visible)| !visible)
-                    .map(|(key, _)| key.to_owned())
-                    .collect()
-                });
-        }
-        hidden
-    }
-
-    pub(crate) fn migrate_legacy_columns(&mut self, platform: &str, command: &str) {
-        if self.columns_visible.is_some() {
-            self.hidden_columns = self.migrated_hidden_columns(platform, command);
-            self.columns_visible = None;
         }
     }
 }
@@ -252,17 +213,6 @@ impl ColorsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeviceConfig {
-    /// Legacy command lists accepted from older configs. New configs keep
-    /// commands with their platform; these are never serialized.
-    #[serde(default, skip_serializing)]
-    pub adb_commands: Vec<String>,
-    #[serde(default, skip_serializing)]
-    pub hdc_commands: Vec<String>,
-    /// Legacy binary overrides migrated into [transport.NAME].bin.
-    #[serde(default, skip_serializing)]
-    pub adb_path: Option<String>,
-    #[serde(default, skip_serializing)]
-    pub hdc_path: Option<String>,
     /// Selected transport key, derived from the selected platform at load time.
     pub transport: String,
     /// Last-used command and device, restored on the next launch. Empty command
@@ -274,10 +224,6 @@ pub struct DeviceConfig {
 impl Default for DeviceConfig {
     fn default() -> Self {
         Self {
-            adb_commands: Vec::new(),
-            hdc_commands: Vec::new(),
-            adb_path: None,
-            hdc_path: None,
             transport: "adb".into(),
             selected_cmd: String::new(),
             selected_device: String::new(),
@@ -432,17 +378,7 @@ pub fn load() -> ConfigLoad {
     let Some(path) = config_path() else {
         return normalize_load(ConfigLoad::new(Config::default()));
     };
-    let (cfg, unreadable, missing) = load_raw_at(&path);
-    // Fall back to INI migration only when there is no config at all. An
-    // unreadable file must never be mistaken for a fresh install.
-    if missing {
-        if let Ok(cwd) = std::env::current_dir() {
-            if let Some(cfg) = import_from_ini(&cwd) {
-                let _ = save(&cfg);
-                return normalize_load_at(ConfigLoad::new(cfg), Some(&path));
-            }
-        }
-    }
+    let (cfg, unreadable) = load_raw_at(&path);
     normalize_load_at(
         ConfigLoad {
             config: cfg,
@@ -458,14 +394,9 @@ fn normalize_load(loaded: ConfigLoad) -> ConfigLoad {
 }
 
 fn normalize_config(cfg: &mut Config) {
-    crate::legacy::migrate_transport_paths(cfg);
     ensure_transports(cfg);
     ensure_platforms(cfg);
-    crate::legacy::migrate_commands(cfg);
     ensure_selection(cfg);
-    let platform = cfg.view.platform.clone();
-    let command = cfg.device.selected_cmd.clone();
-    cfg.view.migrate_legacy_columns(&platform, &command);
     sanitize_view(&mut cfg.view);
 }
 
@@ -538,19 +469,16 @@ enum ConfigFile {
     },
 }
 
-fn load_raw_at(path: &std::path::Path) -> (Config, Option<UnreadableConfig>, bool) {
+fn load_raw_at(path: &std::path::Path) -> (Config, Option<UnreadableConfig>) {
     match load_config_file(path) {
-        ConfigFile::Loaded(cfg) | ConfigFile::Recovered(cfg) => (cfg, None, false),
+        ConfigFile::Loaded(cfg) | ConfigFile::Recovered(cfg) => (cfg, None),
         // A file that exists but cannot be read (permissions, a sharing
-        // violation, a directory in its place) must not be mistaken for a
-        // fresh install: falling through to the INI migration would write a
-        // config from decade-old values over the real one.
-        ConfigFile::Unreadable { path, error } => (
-            Config::default(),
-            Some(UnreadableConfig { path, error }),
-            false,
-        ),
-        ConfigFile::Missing => (Config::default(), None, true),
+        // violation, a directory in its place) must keep its error and block
+        // saves rather than being mistaken for a fresh install.
+        ConfigFile::Unreadable { path, error } => {
+            (Config::default(), Some(UnreadableConfig { path, error }))
+        }
+        ConfigFile::Missing => (Config::default(), None),
     }
 }
 
@@ -578,10 +506,7 @@ fn load_config_file(path: &std::path::Path) -> ConfigFile {
             // Write the recovered settings back immediately. The rename above
             // moved the only config away, and the caller only saves when the
             // serialized config *differs* from what it loaded — so without this
-            // a user who changes nothing is left with no config on disk, and
-            // the next launch sees `Missing` and runs the legacy INI import over
-            // the recovered settings. That is exactly what the `Unreadable`
-            // branch below exists to prevent.
+            // a user who changes nothing would be left with no config on disk.
             let restored = write_config(path, &cfg);
             eprintln!(
                 "logfilter: failed to parse config at {} ({e}); kept the readable sections{}{}",
@@ -872,10 +797,8 @@ mod platform_tests {
     fn fresh_defaults_keep_the_bundled_command_order() {
         let mut cfg = Config::default();
         // Same normalization order as load().
-        crate::legacy::migrate_transport_paths(&mut cfg);
         ensure_transports(&mut cfg);
         ensure_platforms(&mut cfg);
-        crate::legacy::migrate_commands(&mut cfg);
         assert_eq!(cfg.platforms, default_platforms());
         assert_eq!(cfg.transports, default_transports());
     }
@@ -1193,164 +1116,6 @@ pub fn parse_color(s: &str) -> egui::Color32 {
     egui::Color32::from_rgb(r, g, b)
 }
 
-/// Very small `java.util.Properties` reader: `key=value` lines, `\` escapes,
-/// `#` and `!` comments. Ignores line continuations (Java allows trailing `\`).
-fn parse_properties(text: &str) -> std::collections::HashMap<String, String> {
-    let mut out = std::collections::HashMap::new();
-    for raw in text.lines() {
-        let line = raw.trim_start();
-        if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
-            continue;
-        }
-        // Find first unescaped '=' or ':'
-        let mut split_at = None;
-        let bytes = line.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            let c = bytes[i];
-            if c == b'\\' {
-                i += 2;
-                continue;
-            }
-            if c == b'=' || c == b':' {
-                split_at = Some(i);
-                break;
-            }
-            i += 1;
-        }
-        let Some(idx) = split_at else {
-            continue;
-        };
-        let key = line[..idx].trim().to_string();
-        let value_raw = line[idx + 1..].trim_start();
-        let mut value = String::with_capacity(value_raw.len());
-        let mut chars = value_raw.chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next() {
-                    Some('n') => value.push('\n'),
-                    Some('t') => value.push('\t'),
-                    Some('r') => value.push('\r'),
-                    Some(other) => value.push(other),
-                    None => {}
-                }
-            } else {
-                value.push(c);
-            }
-        }
-        out.insert(key, value);
-    }
-    out
-}
-
-/// Upper bound on the element count one legacy INI list may declare.
-///
-/// The old Java tool wrote small lists; a corrupt or hostile count must not size
-/// an allocation (or drive a loop) from an untrusted file.
-const MAX_IMPORTED_ENTRIES: usize = 1000;
-
-/// Look for LogFilter.ini + siblings in `dir`; if present, produce a new Config
-/// mirroring the Java Properties values. Missing keys keep Config defaults.
-pub fn import_from_ini(dir: &std::path::Path) -> Option<Config> {
-    let main = dir.join("LogFilter.ini");
-    if !main.exists() {
-        return None;
-    }
-    let mut cfg = Config::default();
-
-    if let Ok(text) = std::fs::read_to_string(&main) {
-        let p = parse_properties(&text);
-        if let Some(v) = p.get("INI_WIDTH").and_then(|s| s.parse().ok()) {
-            cfg.window.width = v;
-        }
-        if let Some(v) = p.get("INI_HEIGHT").and_then(|s| s.parse().ok()) {
-            cfg.window.height = v;
-        }
-        for i in 0..10 {
-            if let Some(v) = p
-                .get(&format!("INI_COMUMN_{i}"))
-                .and_then(|s| s.parse().ok())
-            {
-                cfg.view.columns[i] = v;
-            }
-        }
-        for (java_key, dst) in [
-            ("WORD_FIND", &mut cfg.filters.find),
-            ("WORD_REMOVE", &mut cfg.filters.remove),
-            ("HIGHLIGHT", &mut cfg.filters.highlight),
-        ] {
-            if let Some(v) = p.get(java_key) {
-                *dst = v.clone();
-            }
-        }
-    }
-
-    if let Ok(text) = std::fs::read_to_string(dir.join("LogFilterColor.ini")) {
-        let p = parse_properties(&text);
-        for (java_key, dst) in [
-            ("INI_COLOR_0", &mut cfg.colors.level_v),
-            ("INI_COLOR_7(D)", &mut cfg.colors.level_d),
-            ("INI_COLOR_6(I)", &mut cfg.colors.level_i),
-            ("INI_COLOR_4(W)", &mut cfg.colors.level_w),
-            ("INI_COLOR_3(E)", &mut cfg.colors.level_e),
-            ("INI_COLOR_8(F)", &mut cfg.colors.level_f),
-        ] {
-            if let Some(v) = p.get(java_key) {
-                *dst = v.clone();
-            }
-        }
-        // Bounded: a corrupt/hostile count must not size an allocation from an
-        // untrusted file (the loop would also spin for that many entries).
-        let count: usize = p
-            .get("INI_HIGILIGHT_COUNT")
-            .and_then(|s| s.parse().ok())
-            .map_or(0, |n: usize| n.min(MAX_IMPORTED_ENTRIES));
-        if count > 0 {
-            let mut hls = Vec::with_capacity(count);
-            for i in 0..count {
-                if let Some(v) = p.get(&format!("INI_HIGILIGHT_{i}")) {
-                    hls.push(v.clone());
-                }
-            }
-            if !hls.is_empty() {
-                cfg.colors.highlights = hls;
-            }
-        }
-    }
-
-    if let Ok(text) = std::fs::read_to_string(dir.join("LogFilterCmd.ini")) {
-        let p = parse_properties(&text);
-        let count: usize = p
-            .get("CMD_COUNT")
-            .and_then(|s| s.parse().ok())
-            .map_or(0, |n: usize| n.min(MAX_IMPORTED_ENTRIES));
-        if count > 0 {
-            let mut cmds = Vec::with_capacity(count);
-            for i in 0..count {
-                if let Some(v) = p.get(&format!("CMD_{i}")) {
-                    cmds.push(v.clone());
-                }
-            }
-            if !cmds.is_empty() {
-                // The old C++ LogFilter predates HarmonyOS, so its command list is
-                // all adb commands.
-                cfg.device.adb_commands = cmds;
-            }
-        }
-    }
-
-    if let Ok(text) = std::fs::read_to_string(dir.join("RecentFile.ini")) {
-        cfg.recent.files = text
-            .lines()
-            .map(|l| l.trim())
-            .filter(|l| !l.is_empty())
-            .map(std::path::PathBuf::from)
-            .collect();
-    }
-
-    Some(cfg)
-}
-
 pub fn add_recent(cfg: &mut Config, path: &std::path::Path) {
     cfg.recent.files.retain(|p| p != path);
     cfg.recent.files.insert(0, path.to_path_buf());
@@ -1469,7 +1234,7 @@ mod tests {
         let path = temp_config("missing");
         assert!(matches!(load_config_file(&path), ConfigFile::Missing));
         // A directory where the file belongs cannot be read; that must not look
-        // like a fresh install (which would trigger the legacy INI migration).
+        // like a fresh install.
         std::fs::create_dir_all(&path).unwrap();
         assert!(matches!(
             load_config_file(&path),
@@ -1484,8 +1249,7 @@ mod tests {
         let original = b"view = { theme = \"dark\" }\n\xff\xfe";
         std::fs::write(&path, original).unwrap();
 
-        let (cfg, unreadable, missing) = load_raw_at(&path);
-        assert!(!missing);
+        let (cfg, unreadable) = load_raw_at(&path);
         assert_eq!(cfg.view.theme, "light", "unreadable config uses defaults");
         let unreadable = unreadable.expect("invalid UTF-8 must be reported as unreadable");
         assert_eq!(unreadable.path, path);
@@ -1500,8 +1264,7 @@ mod tests {
         assert_eq!(std::fs::read(&backup).unwrap(), original);
         assert_eq!(backups(&path), vec![backup]);
 
-        let (reloaded, unreadable, missing) = load_raw_at(&path);
-        assert!(!missing);
+        let (reloaded, unreadable) = load_raw_at(&path);
         assert!(unreadable.is_none());
         assert_eq!(reloaded.view.theme, "dark");
 
@@ -1542,61 +1305,6 @@ mod tests {
     }
 
     #[test]
-    fn ini_import_clamps_an_absurd_list_count() {
-        // A corrupt/hostile legacy INI must not size an allocation (or drive a
-        // loop) from an untrusted count; the import has to clamp it and keep the
-        // entries it actually finds.
-        let dir = std::env::temp_dir().join(format!("lf_ini_counts_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("LogFilter.ini"), "INI_WIDTH=800\n").unwrap();
-        std::fs::write(
-            dir.join("LogFilterColor.ini"),
-            "INI_HIGILIGHT_COUNT=4000000000\nINI_HIGILIGHT_0=alpha\n",
-        )
-        .unwrap();
-        std::fs::write(
-            dir.join("LogFilterCmd.ini"),
-            "CMD_COUNT=4000000000\nCMD_0=logcat -v threadtime\n",
-        )
-        .unwrap();
-
-        let cfg = import_from_ini(&dir).expect("legacy INI should import");
-        assert_eq!(cfg.window.width, 800.0);
-        assert_eq!(cfg.colors.highlights, vec!["alpha".to_string()]);
-        assert_eq!(
-            cfg.device.adb_commands,
-            vec!["logcat -v threadtime".to_string()]
-        );
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn props_basic_kv() {
-        let p = parse_properties("A=1\nB : two\n#comment\n!bang\nC=x\\:y");
-        assert_eq!(p.get("A").unwrap(), "1");
-        assert_eq!(p.get("B").unwrap(), "two");
-        assert!(!p.contains_key("#comment"));
-        assert_eq!(p.get("C").unwrap(), "x:y");
-    }
-
-    #[test]
-    fn ini_migration_reads_main_ini() {
-        let dir = tempdir_new();
-        std::fs::write(
-            dir.join("LogFilter.ini"),
-            "INI_WIDTH=1200\nINI_HEIGHT=800\nWORD_FIND=hello\nINI_COMUMN_0=42\n",
-        )
-        .unwrap();
-        let cfg = import_from_ini(&dir).expect("main ini present");
-        assert_eq!(cfg.window.width, 1200.0);
-        assert_eq!(cfg.window.height, 800.0);
-        assert_eq!(cfg.filters.find, "hello");
-        assert_eq!(cfg.view.columns[0], 42.0);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn transport_roundtrips_and_defaults_to_adb() {
         assert_eq!(DeviceConfig::default().transport, "adb");
         // A config without the transport field loads as adb.
@@ -1632,8 +1340,6 @@ mod tests {
         let text = toml::to_string_pretty(&cfg).unwrap();
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back.view.hidden_columns, cfg.view.hidden_columns);
-        assert_eq!(back.view.columns_visible, None);
-        assert!(!text.contains("columns_visible"));
         assert_eq!(back.filters.find_on, Some(false));
         assert_eq!(back.filters.highlight_on, Some(true));
         assert_eq!(back.device.selected_cmd, "logcat -b radio -v time");
@@ -1641,52 +1347,49 @@ mod tests {
     }
 
     #[test]
-    fn old_config_missing_new_fields_uses_defaults() {
-        // An older config that predates the new fields must still load, with the
-        // new fields defaulting (find_on = None so the app infers from the text).
+    fn config_missing_optional_fields_uses_defaults() {
+        // Omitted optional fields keep their defaults (find_on = None so the app
+        // infers the enabled state from the text).
         let cfg: Config = toml::from_str("[filters]\nfind = \"hello\"\n").unwrap();
         assert_eq!(cfg.filters.find, "hello");
         assert_eq!(cfg.filters.find_on, None);
-        assert_eq!(cfg.view.columns_visible, None);
         assert!(cfg.view.hidden_columns.is_empty());
         assert_eq!(cfg.device.selected_cmd, "");
     }
 
     #[test]
-    fn legacy_visibility_migrates_without_overwriting_newer_scoped_state() {
+    fn removed_legacy_fields_are_ignored_and_not_serialized() {
         let mut cfg: Config = toml::from_str(
             r#"
             [view]
-            platform = "android"
             columns_visible = [true, true, true, true, false, true, true, false, true, true]
 
             [device]
-            selected_cmd = "logcat"
+            adb_commands = ["logcat -v threadtime"]
+            hdc_commands = ["hilog"]
+            adb_path = "/legacy/adb"
+            hdc_path = "/legacy/hdc"
             "#,
         )
         .unwrap();
-        let platform = cfg.view.platform.clone();
-        let command = cfg.device.selected_cmd.clone();
-        cfg.view.migrate_legacy_columns(&platform, &command);
-        assert_eq!(cfg.view.columns_visible, None);
-        let hidden = &cfg.view.hidden_columns[&platform][&command];
-        assert!(hidden.contains("pid"));
-        assert!(hidden.contains("tag"));
-        assert!(!hidden.contains("uid"));
+        assert!(cfg.view.hidden_columns.is_empty());
+        assert!(cfg.transports.is_empty());
+        assert!(cfg.platforms.is_empty());
 
-        cfg.view.columns_visible = Some([false; 10]);
-        cfg.view.hidden_columns.clear();
-        cfg.view
-            .hidden_columns
-            .entry(platform.clone())
-            .or_default()
-            .entry(command.clone())
-            .or_default()
-            .insert("message".to_owned());
-        cfg.view.migrate_legacy_columns(&platform, &command);
-        let hidden = &cfg.view.hidden_columns[&platform][&command];
-        assert_eq!(hidden.len(), 1);
-        assert!(hidden.contains("message"));
+        normalize_config(&mut cfg);
+        assert_eq!(cfg.transports, default_transports());
+        assert_eq!(cfg.platforms, default_platforms());
+
+        let encoded = toml::to_string_pretty(&cfg).unwrap();
+        for removed in [
+            "columns_visible",
+            "adb_commands",
+            "hdc_commands",
+            "adb_path",
+            "hdc_path",
+        ] {
+            assert!(!encoded.contains(removed), "{removed} must not be saved");
+        }
     }
 
     #[test]
@@ -1744,8 +1447,7 @@ mod tests {
             .unwrap()
             .contains("not valid toml"));
         // The bad content is moved aside, but a parseable config must take its
-        // place: leaving no config behind would make the next launch treat this
-        // as a fresh install and run the legacy INI import.
+        // place so the recovered settings survive the next launch.
         assert!(path.exists(), "the recovered config is written back");
         assert!(
             matches!(load_config_file(&path), ConfigFile::Loaded(_)),
@@ -1763,12 +1465,12 @@ mod tests {
     fn recovered_config_keeps_readable_sections_on_disk() {
         let dir = tempdir_new();
         let path = dir.join("partial_config.toml");
-        // Syntactically valid TOML, but `adb_commands` has the wrong type, so
+        // Syntactically valid TOML, but `selected_device` has the wrong type, so
         // only `[device]` is discarded. (A *syntax* error anywhere makes
         // `recover_config` bail to defaults wholesale — see line 377.)
         std::fs::write(
             &path,
-            "[view]\nfont_size = 16.0\ntheme = \"dark\"\n\n[device]\nadb_commands = 42\n",
+            "[view]\nfont_size = 16.0\ntheme = \"dark\"\n\n[device]\nselected_device = 42\n",
         )
         .unwrap();
 

@@ -149,7 +149,8 @@ logcat 预设和 HarmonyOS hilog 预设，但配置中可以定义任意连接�
 `0x2D00`（DFX，调测框架），名称取自 OpenHarmony hilog 官方域表。
 
 默认流式预设刻意不带 `-r`：按官方 hilog 源码，`-r` 会清空设备日志缓冲区并退出，
-等于把正在采集的日志删掉。修复前保存的配置会在加载时自动迁移到安全等价命令。
+等于把正在采集的日志删掉。旧配置不会在加载时自动改写；请手动将保存的 `-r`
+预设替换为安全等价命令。
 
 内置 hdc 传输会将 **stdout** 中的 `[Fail] …` 行识别为协议错误：不写入任何数据，
 并报告失败，而不是当成普通的“会话结束”。
@@ -182,28 +183,28 @@ logcat 预设和 HarmonyOS hilog 预设，但配置中可以定义任意连接�
 
 平台与连接器都由配置描述。新增设备生态通常只需修改配置：`[transport.NAME]` 说明如何枚举设备和
 启动命令，`[platform.NAME]` 拥有一个或多个命令。每个命令独立配置 `cmd`、`columns` 和有序
-`patterns`。以下缩减示例新增 AOS 连接器和日志格式（不要重复声明已有段）：
+`patterns`。以下缩减示例使用真实的第三方命令
+[`tidevice`](https://github.com/alibaba/tidevice) 流式读取 iOS 系统日志。请先安装并配对工具；
+其上游项目目前已暂停维护，并注明不支持 iOS 17。不要重复声明已有段：
 
 ```toml
-[transport.aos]
-bin = "aos"
+[transport.tidevice]
+bin = "tidevice"
 args = []
-list_args = ["devices"]
-device_flag = "-s"
-list_format = "table"
+list_args = ["list", "--one"]
+device_flag = "-u"
+list_format = "lines"
 stdout_error_prefixes = []
 list_ignore_prefixes = []
 
-[platform.aos]
-name = "AOS"
-transport = "aos"
+[platform.ios]
+name = "iOS"
+transport = "tidevice"
 
-[[platform.aos.commands]]
-cmd = "log --format=json"
-columns = ["host", "level", "message"]
-patterns = [
-    '^(?P<host>\S+) (?P<level>INFO|WARN|ERROR) (?P<message>.*)$',
-]
+[[platform.ios.commands]]
+cmd = "syslog"
+columns = ["message"]
+patterns = ['^(?P<message>.*)$']
 ```
 
 - `transport.bin` 是可执行文件。固定参数 `transport.args` 放在设备选择器之前；`list_args`
@@ -233,9 +234,11 @@ patterns = [
 - 列配置错误会在工具栏显示具体平台和原因，不会静默删除配置中的规则。
 - 加载时，同一平台内重复的 `cmd`、未知的传输引用，以及启用命令中的无效正则会使配置不可读。
   本次运行改用内置默认值，并在用户显式替换文件前阻止自动保存；替换时会先备份原配置。
-- 旧版顶层平台表不再迁移，请改用 `[platform.NAME]`。`device.adb_commands`/
-  `device.hdc_commands` 与 `adb_path`/`hdc_path` 仍会在加载时迁移，保存时改写为新结构。
-  缺失的内置项会自动补齐，不覆盖已编辑的命令或正则。
+- 不再导入旧版 `LogFilter*.ini` 文件。已移除的 `device.adb_commands`、
+  `device.hdc_commands`、`device.adb_path`、`device.hdc_path` 和
+  `view.columns_visible` 字段会被忽略。旧版顶层平台表也会被忽略，请改用
+  `[platform.NAME]`。删除旧配置并重启即可使用当前默认值重新生成配置。缺失的内置项
+  会自动补齐，不覆盖已编辑的命令或正则。
 
 ## 开发
 

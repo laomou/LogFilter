@@ -319,9 +319,7 @@ impl UiState {
             allowed_tags: None,
             allowed_levels: None,
             encoding: cfg.view.encoding.clone(),
-            hidden_columns: cfg
-                .view
-                .migrated_hidden_columns(&cfg.view.platform, &cfg.device.selected_cmd),
+            hidden_columns: cfg.view.hidden_columns.clone(),
             goto_line: String::new(),
             bookmarks_only: false,
             picker: None,
@@ -387,7 +385,6 @@ impl UiState {
         cfg.filters.highlight_on = Some(self.highlight_on);
         cfg.view.encoding = self.encoding.clone();
         cfg.view.hidden_columns = self.hidden_columns.clone();
-        cfg.view.columns_visible = None;
     }
 }
 
@@ -5054,30 +5051,6 @@ mod tests {
         assert!(!ui.column_visible("android", "logcat", "pid"));
         assert!(ui.column_visible("android", "other", "pid"));
         assert!(!ui.column_visible("android", "other", "uid"));
-    }
-
-    #[test]
-    fn legacy_column_visibility_controls_actual_columns() {
-        let mut cfg = Config::default();
-        cfg.view.platform = "android".into();
-        cfg.device.selected_cmd = "logcat".into();
-        cfg.view.columns_visible =
-            Some([true, true, true, true, false, true, true, false, true, true]);
-
-        let app = App::from_ctx(
-            &egui::Context::default(),
-            config::ConfigLoad::new(cfg),
-            None,
-        );
-
-        assert!(
-            !app.column_visible("pid"),
-            "legacy PID visibility must apply"
-        );
-        assert!(
-            !app.column_visible("tag"),
-            "legacy TAG visibility must apply"
-        );
     }
 
     #[test]
