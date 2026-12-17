@@ -101,58 +101,47 @@ impl From<&TransportConfig> for TransportConfig {
     }
 }
 
-/// A command shipped in the legacy command dropdown, tagged with its preset
-/// transport and format. Kept for config migration and format hints only.
+/// Known command formats used for legacy log-line detection and UI hints.
 pub struct BuiltinCommand {
     pub cmd: &'static str,
-    pub transport: Transport,
     pub format: LogFormat,
 }
 
 pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
     BuiltinCommand {
         cmd: "logcat -v threadtime",
-        transport: Transport::Adb,
         format: LogFormat::ThreadTime,
     },
     BuiltinCommand {
         cmd: "logcat -v time",
-        transport: Transport::Adb,
         format: LogFormat::Time,
     },
     BuiltinCommand {
         cmd: "logcat -b radio -v time",
-        transport: Transport::Adb,
         format: LogFormat::Time,
     },
     BuiltinCommand {
         cmd: "logcat -b events -v time",
-        transport: Transport::Adb,
         format: LogFormat::Time,
     },
     BuiltinCommand {
         cmd: "hilog",
-        transport: Transport::Hdc,
         format: LogFormat::HiLog,
     },
     BuiltinCommand {
         cmd: "hilog -v time",
-        transport: Transport::Hdc,
         format: LogFormat::HiLog,
     },
     BuiltinCommand {
         cmd: "hilog -D 0x2F00 -v time",
-        transport: Transport::Hdc,
         format: LogFormat::HiLog,
     },
     BuiltinCommand {
         cmd: "hilog -D 0x2D00 -v time",
-        transport: Transport::Hdc,
         format: LogFormat::HiLog,
     },
     BuiltinCommand {
         cmd: "shell cat /proc/kmsg",
-        transport: Transport::Adb,
         format: LogFormat::Kernel,
     },
 ];
@@ -173,22 +162,6 @@ pub fn display_command(cmd: &str) -> Cow<'_, str> {
     }
 }
 
-pub fn default_commands(transport: Transport) -> Vec<String> {
-    BUILTIN_COMMANDS
-        .iter()
-        .filter(|b| b.transport == transport)
-        .map(|b| b.cmd.to_string())
-        .collect()
-}
-
-pub fn legacy_hdc_preset(cmd: &str) -> Option<&'static str> {
-    match cmd {
-        "hilog -v threadtime -r" => Some("hilog"),
-        "hilog -v time -r" => Some("hilog -v time"),
-        _ => None,
-    }
-}
-
 /// Split a configured command without invoking a shell.
 pub fn command_args(cmd: &str) -> Result<Vec<String>> {
     shlex::split(cmd)
@@ -203,7 +176,7 @@ fn device_command_args(transport: Transport, cmd: &str) -> Result<Vec<String>> {
     if transport != Transport::Hdc {
         return Ok(args);
     }
-    let effective_cmd = match legacy_hdc_preset(cmd) {
+    let effective_cmd = match crate::legacy::legacy_hdc_preset(cmd) {
         Some(replacement) => replacement,
         None => match builtin_command(cmd) {
             Some(_) => cmd,
@@ -2167,8 +2140,13 @@ mod tests {
 
     #[test]
     fn hdc_presets_resolve_device_tools_without_reusing_hilogcat_flags() {
-        for cmd in default_commands(Transport::Hdc) {
-            let args = device_command_args(Transport::Hdc, &cmd).unwrap();
+        for cmd in [
+            "hilog",
+            "hilog -v time",
+            "hilog -D 0x2F00 -v time",
+            "hilog -D 0x2D00 -v time",
+        ] {
+            let args = device_command_args(Transport::Hdc, cmd).unwrap();
             assert_eq!(args[0], "shell");
             assert!(args[1].contains(&format!("exec {cmd};")));
             assert!(args[1].contains("exec hilogcat;"));
@@ -2611,21 +2589,6 @@ mod tests {
                 "unexpected error: {e}"
             ),
         }
-    }
-
-    #[test]
-    fn default_commands_split_by_backend() {
-        let adb = default_commands(Transport::Adb);
-        let hdc = default_commands(Transport::Hdc);
-        // logcat + kmsg are adb-only; hilog is hdc-only; no overlap.
-        assert!(adb
-            .iter()
-            .all(|c| c.starts_with("logcat") || c.starts_with("shell")));
-        assert!(hdc.iter().all(|c| c.starts_with("hilog")));
-        assert!(!adb.is_empty() && !hdc.is_empty());
-        assert!(adb.iter().all(|c| !hdc.contains(c)));
-        // Kernel-log command sits last in the adb list.
-        assert_eq!(adb.last().map(String::as_str), Some("shell cat /proc/kmsg"));
     }
 
     #[test]

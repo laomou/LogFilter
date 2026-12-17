@@ -249,8 +249,6 @@ impl ColorsConfig {
     }
 }
 
-use crate::transport::{self, Transport};
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DeviceConfig {
@@ -276,8 +274,8 @@ pub struct DeviceConfig {
 impl Default for DeviceConfig {
     fn default() -> Self {
         Self {
-            adb_commands: transport::default_commands(Transport::Adb),
-            hdc_commands: transport::default_commands(Transport::Hdc),
+            adb_commands: Vec::new(),
+            hdc_commands: Vec::new(),
             adb_path: None,
             hdc_path: None,
             transport: "adb".into(),
@@ -331,17 +329,7 @@ pub fn fonts_dir() -> Option<PathBuf> {
     Some(config_dir()?.join("fonts"))
 }
 pub fn ensure_transports(cfg: &mut Config) {
-    // Migrate legacy path fields into *defaults*, then let an explicitly
-    // configured [transport.NAME] win. Applying them to cfg.transports after
-    // inserting defaults (the old order) overwrote a user's new bin setting.
-    let mut defaults = default_transports();
-    if let Some(path) = cfg.device.adb_path.take() {
-        defaults.get_mut("adb").expect("bundled adb transport").bin = path;
-    }
-    if let Some(path) = cfg.device.hdc_path.take() {
-        defaults.get_mut("hdc").expect("bundled hdc transport").bin = path;
-    }
-    for (name, transport) in defaults {
+    for (name, transport) in default_transports() {
         cfg.transports.entry(name).or_insert(transport);
     }
 }
@@ -376,20 +364,6 @@ pub fn ensure_platforms(cfg: &mut Config) {
                         platform.commands.push(command);
                     }
                 }
-            }
-        }
-    }
-    // Legacy lists may have carried kmsg first; keep the broad built-in last
-    // after missing commands have been appended.
-    if let Some(platform) = cfg.platforms.get_mut("android") {
-        if let Some(index) = platform
-            .commands
-            .iter()
-            .position(|command| command.cmd == "shell cat /proc/kmsg")
-        {
-            if index + 1 != platform.commands.len() {
-                let command = platform.commands.remove(index);
-                platform.commands.push(command);
             }
         }
     }
@@ -484,10 +458,10 @@ fn normalize_load(loaded: ConfigLoad) -> ConfigLoad {
 }
 
 fn normalize_config(cfg: &mut Config) {
+    crate::legacy::migrate_transport_paths(cfg);
     ensure_transports(cfg);
-    // Install the bundled command order first; legacy custom commands append to it.
     ensure_platforms(cfg);
-    ensure_builtin_commands(cfg);
+    crate::legacy::migrate_commands(cfg);
     ensure_selection(cfg);
     let platform = cfg.view.platform.clone();
     let command = cfg.device.selected_cmd.clone();
@@ -784,63 +758,6 @@ fn sanitize_view(view: &mut ViewConfig) {
     }
 }
 
-/// Migrate legacy per-backend command lists into platform-owned commands.
-/// Missing built-ins are merged later by ensure_platforms.
-fn ensure_builtin_commands(cfg: &mut Config) {
-    let defaults = default_platforms();
-    let android = defaults.get("android").expect("bundled android platform");
-    let harmony = defaults
-        .get("harmonyos")
-        .expect("bundled harmonyos platform");
-    let android_template = &android.commands[0];
-    let harmony_template = &harmony.commands[0];
-    let legacy = [
-        (
-            "android",
-            "adb",
-            android_template,
-            cfg.device.adb_commands.clone(),
-        ),
-        (
-            "harmonyos",
-            "hdc",
-            harmony_template,
-            cfg.device.hdc_commands.clone(),
-        ),
-    ];
-    for (name, transport, template, commands) in legacy {
-        let platform = cfg.platforms.entry(name.to_owned()).or_insert_with(|| {
-            crate::platform::PlatformConfig {
-                name: name.to_owned(),
-                transport: transport.to_owned(),
-                commands: Vec::new(),
-            }
-        });
-        // The broad kernel pattern must stay last so it cannot shadow logcat rows.
-        let mut commands = commands;
-        commands.sort_by_key(|old| migrate_legacy_command(old) == "shell cat /proc/kmsg");
-        for old in commands {
-            let cmd = migrate_legacy_command(&old);
-            if !platform.commands.iter().any(|command| command.cmd == cmd) {
-                let mut command = template.clone();
-                command.cmd = cmd;
-                platform.commands.push(command);
-            }
-        }
-    }
-    cfg.device.selected_cmd = migrate_legacy_command(&cfg.device.selected_cmd);
-}
-
-fn migrate_legacy_command(command: &str) -> String {
-    if let Some(replacement) = transport::legacy_hdc_preset(command) {
-        format!("shell {replacement}")
-    } else if command == "hilog" || command.starts_with("hilog ") {
-        format!("shell {command}")
-    } else {
-        command.to_owned()
-    }
-}
-
 pub fn save(cfg: &Config) -> Result<()> {
     let Some(path) = config_path() else {
         return Ok(());
@@ -955,9 +872,10 @@ mod platform_tests {
     fn fresh_defaults_keep_the_bundled_command_order() {
         let mut cfg = Config::default();
         // Same normalization order as load().
+        crate::legacy::migrate_transport_paths(&mut cfg);
         ensure_transports(&mut cfg);
         ensure_platforms(&mut cfg);
-        ensure_builtin_commands(&mut cfg);
+        crate::legacy::migrate_commands(&mut cfg);
         assert_eq!(cfg.platforms, default_platforms());
         assert_eq!(cfg.transports, default_transports());
     }
@@ -1679,106 +1597,6 @@ mod tests {
     }
 
     #[test]
-    fn ensure_builtin_commands_injects_hilog_into_old_config() {
-        // Legacy backend lists migrate into platform-owned commands; missing
-        // built-ins are then merged without duplicating migrated entries.
-        let mut cfg = Config::default();
-        cfg.device.adb_commands = vec!["logcat -v threadtime".into()];
-        cfg.device.hdc_commands = vec![];
-        ensure_builtin_commands(&mut cfg);
-        ensure_platforms(&mut cfg);
-        assert!(
-            cfg.platforms["harmonyos"]
-                .commands
-                .iter()
-                .any(|command| command.cmd.contains("hilog")),
-            "hilog command added to HarmonyOS platform"
-        );
-        // Idempotent — a second pass doesn't duplicate either platform.
-        let (na, nh) = (
-            cfg.platforms["android"].commands.len(),
-            cfg.platforms["harmonyos"].commands.len(),
-        );
-        ensure_builtin_commands(&mut cfg);
-        ensure_platforms(&mut cfg);
-        assert_eq!(
-            (
-                cfg.platforms["android"].commands.len(),
-                cfg.platforms["harmonyos"].commands.len(),
-            ),
-            (na, nh),
-            "no duplicate on re-run"
-        );
-    }
-
-    #[test]
-    fn ensure_builtin_commands_migrates_legacy_hdc_presets() {
-        // A config saved before the preset fix still carries the old strings,
-        // whose `-r` flag would clear the device buffer at capture start.
-        let mut cfg = Config::default();
-        cfg.device.hdc_commands = vec!["hilog -v threadtime -r".into(), "hilog -v time -r".into()];
-        cfg.device.selected_cmd = "hilog -v time -r".into();
-        ensure_builtin_commands(&mut cfg);
-        ensure_platforms(&mut cfg);
-        let commands: Vec<&str> = cfg.platforms["harmonyos"]
-            .commands
-            .iter()
-            .map(|command| command.cmd.as_str())
-            .collect();
-        assert!(
-            !commands.iter().any(|command| command.contains("-r")),
-            "no destructive preset survives: {commands:?}"
-        );
-        assert!(
-            !commands
-                .iter()
-                .any(|command| command.contains("threadtime")),
-            "invalid -v option removed: {commands:?}"
-        );
-        assert_eq!(cfg.device.selected_cmd, "shell hilog -v time");
-        // Replacement must not duplicate the injected builtins.
-        assert_eq!(
-            commands
-                .iter()
-                .filter(|command| **command == "shell hilog")
-                .count(),
-            1
-        );
-        assert_eq!(
-            commands
-                .iter()
-                .filter(|command| **command == "shell hilog -v time")
-                .count(),
-            1
-        );
-        // Idempotent: a second run changes nothing.
-        let before = cfg.platforms["harmonyos"].commands.clone();
-        ensure_builtin_commands(&mut cfg);
-        ensure_platforms(&mut cfg);
-        assert_eq!(cfg.platforms["harmonyos"].commands, before);
-    }
-
-    #[test]
-    fn ensure_builtin_commands_keeps_kmsg_last() {
-        // A saved config with the kernel-log command stranded before the other
-        // adb builtins: the migrated platform must keep it last so its broad
-        // pattern cannot shadow the logcat parsers.
-        let mut cfg = Config::default();
-        cfg.device.adb_commands =
-            vec!["shell cat /proc/kmsg".into(), "logcat -v threadtime".into()];
-        ensure_builtin_commands(&mut cfg);
-        ensure_platforms(&mut cfg);
-        assert_eq!(
-            cfg.platforms["android"]
-                .commands
-                .last()
-                .map(|command| command.cmd.as_str()),
-            Some("shell cat /proc/kmsg"),
-            "kernel-log command stays last"
-        );
-    }
-
-    #[test]
     fn transport_roundtrips_and_defaults_to_adb() {
         assert_eq!(DeviceConfig::default().transport, "adb");
         // A config without the transport field loads as adb.
@@ -1792,23 +1610,6 @@ mod tests {
         let back: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
         assert_eq!(back.device.transport, "hdc");
         assert_eq!(back.transports["hdc"].bin, "/opt/harmony/hdc");
-
-        // The old path field is accepted, but an explicit [transport.hdc]
-        // always wins and the legacy field is never serialized.
-        cfg.device.hdc_path = Some("/legacy/hdc".into());
-        ensure_transports(&mut cfg);
-        assert_eq!(cfg.device.hdc_path, None);
-        assert_eq!(cfg.transports["hdc"].bin, "/opt/harmony/hdc");
-        let encoded = toml::to_string_pretty(&cfg).unwrap();
-        assert!(!encoded.contains("hdc_path"));
-
-        // Without a new transport table, the legacy path still seeds the
-        // default connector so old configurations keep working.
-        let mut legacy = Config::default();
-        legacy.transports.remove("hdc");
-        legacy.device.hdc_path = Some("/legacy/hdc".into());
-        ensure_transports(&mut legacy);
-        assert_eq!(legacy.transports["hdc"].bin, "/legacy/hdc");
     }
 
     #[test]
