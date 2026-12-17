@@ -1039,7 +1039,9 @@ impl App {
                 CaptureEvent::ReadFailed(e) => {
                     tr!("status_dev_read_failed", { tool: self.transport_binary(), e: &e })
                 }
-                CaptureEvent::Notice(e) => tr!("status_dev_notice", { e: &e }),
+                CaptureEvent::Notice(e) => {
+                    tr!("status_dev_notice", { tool: self.transport_binary(), e: &e })
+                }
                 CaptureEvent::RecordingDrainTimedOut(path) => {
                     tr!("status_recording_drain_timed_out", { path: &path })
                 }
@@ -4329,8 +4331,79 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::{BTreeSet, HashMap};
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn translation_catalogs() -> (HashMap<String, String>, HashMap<String, String>) {
+        let en = egui_i18n::parse_translations(include_str!("../assets/i18n/en-US.egl"), true);
+        let zh = egui_i18n::parse_translations(include_str!("../assets/i18n/zh-CN.egl"), true);
+        (en, zh)
+    }
+
+    fn translation_placeholders(template: &str) -> BTreeSet<String> {
+        let placeholders = regex::Regex::new(r"\{([A-Za-z_][A-Za-z0-9_]*)\}").unwrap();
+        placeholders
+            .captures_iter(template)
+            .map(|capture| capture[1].to_string())
+            .collect()
+    }
+
+    #[test]
+    fn translation_catalogs_have_matching_keys_and_placeholders() {
+        let (en, zh) = translation_catalogs();
+        let en_keys: BTreeSet<_> = en.keys().cloned().collect();
+        let zh_keys: BTreeSet<_> = zh.keys().cloned().collect();
+        assert_eq!(
+            en_keys, zh_keys,
+            "translation catalogs must define the same keys"
+        );
+
+        for (key, template) in &en {
+            assert_eq!(
+                translation_placeholders(template),
+                translation_placeholders(&zh[key]),
+                "translation placeholders differ for {key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_translation_calls_provide_all_template_arguments() {
+        let (en, zh) = translation_catalogs();
+        let source = include_str!("app.rs");
+        let calls =
+            regex::Regex::new(r#"\btr!\(\s*"([^"]+)"\s*(?:,\s*\{([^{}]*)\}\s*)?,?\s*\)"#).unwrap();
+        let argument_names = regex::Regex::new(r"(?:^|,)\s*([A-Za-z_][A-Za-z0-9_]*)\s*:").unwrap();
+        let mut call_count = 0;
+
+        for call in calls.captures_iter(source) {
+            let key = &call[1];
+            let en_template = en
+                .get(key)
+                .unwrap_or_else(|| panic!("translation key {key:?} is missing from en-US"));
+            assert!(
+                zh.contains_key(key),
+                "translation key {key:?} is missing from zh-CN"
+            );
+
+            let expected = translation_placeholders(en_template);
+            let provided: BTreeSet<_> = argument_names
+                .captures_iter(call.get(2).map_or("", |arguments| arguments.as_str()))
+                .map(|capture| capture[1].to_string())
+                .collect();
+            assert_eq!(
+                provided, expected,
+                "translation call {key:?} must provide exactly its template arguments"
+            );
+            call_count += 1;
+        }
+
+        assert!(
+            call_count >= 100,
+            "expected to inspect at least 100 translation calls"
+        );
+    }
 
     pub(super) fn shell_test_transport() -> transport::TransportConfig {
         transport::TransportConfig {

@@ -190,7 +190,7 @@ The main Find, Remove, and Highlight fields accept `|` separated terms. Matching
 - Remove: exclude rows whose message contains any term.
 - Highlight: visually mark matching text without changing the filtered row set.
 - Column headers for level, PID, thread, and tag can open picker panels for value-based filtering.
-- Alt-click a tag cell to show only that tag; Alt-right-click a tag cell to exclude it.
+- Alt-click a tag cell to show only that tag.
 
 ## Configuration
 

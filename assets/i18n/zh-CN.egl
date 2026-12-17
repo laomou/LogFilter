@@ -107,6 +107,7 @@ copy_tag = 复制标签
 add_show_tag = 加入显示标签过滤
 copy_message = 复制消息
 copy_row = 复制整行
+copy_cell = 复制单元格
 sh_copy_selected = 复制选中行
 shortcuts_help = F2/F3 书签跳转 · Ctrl/Cmd+F2 切换书签 · Ctrl/Cmd+C 复制行 · Ctrl/Cmd+S 保存 · PageUp/PageDown · Ctrl/Cmd+加减调整字号
 
@@ -140,6 +141,7 @@ status_dev_ended = {tool} 会话已结束
 status_dev_ended_err = {tool} 会话已结束: {e}
 status_dev_read_failed = {tool} 采集异常终止: {e}
 status_load_truncated = 文件加载因读取错误中断: {e}
+status_load_failed = 文件重新加载失败: {e}
 status_failed_open = 打开失败: {e}
 status_failed_open_dropped = 打开拖入文件失败: {e}
 
