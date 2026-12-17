@@ -202,6 +202,30 @@ Configuration is stored using the platform config directory:
 
 Custom fonts can be dropped into the `fonts` subdirectory under the same config directory. The app loads `.ttf`, `.otf`, `.ttc`, and `.otc` files at startup and exposes them in the Format > Font menu.
 
+### View settings
+
+The finite-choice view settings are typed: `lang` accepts `auto`, `en`, or `zh`;
+`theme` accepts `light` or `dark`; and `encoding` accepts `utf-8` or `local`.
+Other values are rejected instead of being silently coerced.
+
+Line numbers are rendered in a fixed viewer gutter, not as a configurable table column.
+Column widths are keyed by column name. The command's `columns` array still defines
+display order, while `[view.columns]` stores only width overrides. Missing widths use
+the built-in defaults, and custom fields default to 120 pixels. Older positional width
+arrays are accepted on load and rewritten as named tables on the next save; their old
+line-number width is ignored.
+
+```toml
+[view]
+lang = "zh"
+theme = "dark"
+encoding = "utf-8"
+
+[view.columns]
+message = 720.0
+custom_field = 180.0
+```
+
 ### Platforms, commands, and transports
 
 The complete defaults are in [config.default.toml](config.default.toml) at the repository root;

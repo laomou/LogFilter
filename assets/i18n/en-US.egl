@@ -27,7 +27,6 @@ show_all = Show all
 theme = Theme
 theme_light = Light
 theme_dark = Dark
-col_line = Line
 col_date = Date
 col_time = Time
 col_lv = Lv

@@ -65,20 +65,8 @@ fn is_default_font_size(value: &f32) -> bool {
     *value == ViewConfig::default().font_size
 }
 
-fn is_default_columns(value: &[f32; 10]) -> bool {
-    *value == ViewConfig::default().columns
-}
-
-fn is_default_encoding(value: &String) -> bool {
-    value == &ViewConfig::default().encoding
-}
-
-fn is_default_lang(value: &String) -> bool {
-    value == &ViewConfig::default().lang
-}
-
-fn is_default_theme(value: &String) -> bool {
-    value == &ViewConfig::default().theme
+fn is_default_columns(value: &ColumnWidths) -> bool {
+    *value == default_column_widths()
 }
 
 /// The bundled TOML is the single runtime source for platform and transport
@@ -155,11 +143,84 @@ impl Default for WindowConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Language {
+    #[default]
+    Auto,
+    En,
+    Zh,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    Light,
+    Dark,
+}
+
 /// Hidden field names keyed by log platform and command. An absent command
 /// entry uses the defaults; a present empty set means every field is visible.
 pub type HiddenColumns = BTreeMap<String, BTreeMap<String, BTreeSet<String>>>;
 
 pub(crate) const DEFAULT_HIDDEN_COLUMNS: [&str; 2] = ["uid", "bookmark"];
+
+/// Column widths keyed by field name. Command configuration still defines the
+/// display order; this map only stores user-chosen widths, including custom
+/// fields supplied by platforms.
+pub type ColumnWidths = BTreeMap<String, f32>;
+
+const STANDARD_COLUMN_KEYS: [&str; 9] = [
+    "date", "time", "level", "pid", "tid", "uid", "tag", "bookmark", "message",
+];
+const LEGACY_POSITIONAL_COLUMN_KEYS: [&str; 10] = [
+    "line", "date", "time", "level", "pid", "tid", "uid", "tag", "bookmark", "message",
+];
+const DEFAULT_COLUMN_WIDTHS: [f32; 9] = [50.0, 100.0, 20.0, 50.0, 50.0, 50.0, 100.0, 0.0, 600.0];
+pub(crate) const DEFAULT_CUSTOM_COLUMN_WIDTH: f32 = 120.0;
+
+pub(crate) fn default_column_width(key: &str) -> f32 {
+    STANDARD_COLUMN_KEYS
+        .iter()
+        .position(|candidate| *candidate == key)
+        .map(|index| DEFAULT_COLUMN_WIDTHS[index])
+        .unwrap_or(DEFAULT_CUSTOM_COLUMN_WIDTH)
+}
+
+fn default_column_widths() -> ColumnWidths {
+    STANDARD_COLUMN_KEYS
+        .iter()
+        .copied()
+        .zip(DEFAULT_COLUMN_WIDTHS)
+        .map(|(key, width)| (key.to_owned(), width))
+        .collect()
+}
+
+/// Accept the former positional array so existing current-format configs keep
+/// their widths, while all new writes use the named representation.
+fn deserialize_column_widths<'de, D>(deserializer: D) -> Result<ColumnWidths, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Representation {
+        Named(ColumnWidths),
+        Positional([f32; 10]),
+    }
+
+    Ok(match Representation::deserialize(deserializer)? {
+        Representation::Named(widths) => widths,
+        Representation::Positional(widths) => LEGACY_POSITIONAL_COLUMN_KEYS
+            .iter()
+            .copied()
+            .zip(widths)
+            .filter(|(key, _)| *key != "line")
+            .map(|(key, width)| (key.to_owned(), width))
+            .collect(),
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -170,13 +231,17 @@ pub struct ViewConfig {
     pub platform: String,
     #[serde(skip_serializing_if = "is_default_font_size")]
     pub font_size: f32,
-    #[serde(skip_serializing_if = "is_default_columns")]
-    pub columns: [f32; 10],
+    #[serde(
+        default = "default_column_widths",
+        deserialize_with = "deserialize_column_widths",
+        skip_serializing_if = "is_default_columns"
+    )]
+    pub columns: ColumnWidths,
     /// Authoritative per-platform/command hidden field names.
     #[serde(skip_serializing_if = "HiddenColumns::is_empty")]
     pub hidden_columns: HiddenColumns,
-    #[serde(skip_serializing_if = "is_default_encoding")]
-    pub encoding: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub encoding: crate::model::EncodingChoice,
     /// File stem of the user font to use as the *primary* face for both the
     /// Proportional and Monospace families (e.g. "SarasaMonoSC-Regular"). Empty
     /// = no primary; all loaded fonts are appended as fallbacks in filename
@@ -184,11 +249,11 @@ pub struct ViewConfig {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub font: String,
     /// UI language: "auto" (detect from system locale), "en", or "zh".
-    #[serde(skip_serializing_if = "is_default_lang")]
-    pub lang: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub lang: Language,
     /// Color theme: "light" or "dark".
-    #[serde(skip_serializing_if = "is_default_theme")]
-    pub theme: String,
+    #[serde(skip_serializing_if = "is_default")]
+    pub theme: Theme,
 }
 
 impl Default for ViewConfig {
@@ -196,12 +261,12 @@ impl Default for ViewConfig {
         Self {
             platform: String::new(),
             font_size: 13.0,
-            columns: [50.0, 50.0, 100.0, 20.0, 50.0, 50.0, 50.0, 100.0, 0.0, 600.0],
+            columns: default_column_widths(),
             hidden_columns: BTreeMap::new(),
-            encoding: "utf-8".into(),
+            encoding: crate::model::EncodingChoice::default(),
             font: String::new(),
-            lang: "auto".into(),
-            theme: "light".into(),
+            lang: Language::default(),
+            theme: Theme::default(),
         }
     }
 }
@@ -753,11 +818,14 @@ fn sanitize_view(view: &mut ViewConfig) {
     } else {
         defaults.font_size
     };
-    for (width, default) in view.columns.iter_mut().zip(defaults.columns) {
+    // Line numbers are rendered in a fixed viewer gutter, not as a configurable
+    // table column. Drop width overrides left by older configurations.
+    view.columns.remove("line");
+    for (key, width) in view.columns.iter_mut() {
         *width = if width.is_finite() {
             width.clamp(0.0, MAX_COLUMN_WIDTH)
         } else {
-            default
+            default_column_width(key)
         };
     }
 }
@@ -1271,7 +1339,7 @@ mod tests {
             panic!("a partially corrupt config must be recovered, not discarded");
         };
         assert_eq!(cfg.view.font_size, 13.0);
-        assert_eq!(cfg.view.theme, "dark");
+        assert_eq!(cfg.view.theme, Theme::Dark);
         // The broken section falls back to its default.
         assert_eq!(cfg.recording.cache_mib, 0);
         assert_eq!(cfg.recording.min_free_mib, 1024);
@@ -1345,7 +1413,11 @@ mod tests {
         std::fs::write(&path, original).unwrap();
 
         let (cfg, unreadable) = load_raw_at(&path);
-        assert_eq!(cfg.view.theme, "light", "unreadable config uses defaults");
+        assert_eq!(
+            cfg.view.theme,
+            Theme::Light,
+            "unreadable config uses defaults"
+        );
         let unreadable = unreadable.expect("invalid UTF-8 must be reported as unreadable");
         assert_eq!(unreadable.path, path);
         assert!(unreadable.error.to_lowercase().contains("utf-8"));
@@ -1354,14 +1426,14 @@ mod tests {
         // The original bytes must be preserved exactly before the new config is
         // published, even though they are not valid UTF-8 or TOML.
         let mut replacement = cfg;
-        replacement.view.theme = "dark".into();
+        replacement.view.theme = Theme::Dark;
         let backup = replace_unreadable_at(&path, &replacement).unwrap();
         assert_eq!(std::fs::read(&backup).unwrap(), original);
         assert_eq!(backups(&path), vec![backup]);
 
         let (reloaded, unreadable) = load_raw_at(&path);
         assert!(unreadable.is_none());
-        assert_eq!(reloaded.view.theme, "dark");
+        assert_eq!(reloaded.view.theme, Theme::Dark);
 
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
@@ -1675,7 +1747,7 @@ mod tests {
             ),
         };
         assert_eq!(recovered.view.font_size, 16.0);
-        assert_eq!(recovered.view.theme, "dark");
+        assert_eq!(recovered.view.theme, Theme::Dark);
 
         // Those sections must survive a restart without any further save.
         let reloaded = match load_config_file(&path) {
@@ -1683,7 +1755,7 @@ mod tests {
             _ => panic!("the written-back config must parse cleanly"),
         };
         assert_eq!(reloaded.view.font_size, 16.0);
-        assert_eq!(reloaded.view.theme, "dark");
+        assert_eq!(reloaded.view.theme, Theme::Dark);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1721,19 +1793,87 @@ mod tests {
 
         // Columns: clamped when finite, replaced per-column when not.
         let mut view = defaults.clone();
-        view.columns[0] = -5.0;
-        view.columns[1] = 1.0e9;
-        view.columns[2] = f32::NAN;
+        view.columns.insert("line".into(), -5.0);
+        view.columns.insert("date".into(), 1.0e9);
+        view.columns.insert("time".into(), f32::NAN);
         sanitize_view(&mut view);
-        assert_eq!(view.columns[0], 0.0);
-        assert_eq!(view.columns[1], MAX_COLUMN_WIDTH);
-        assert_eq!(view.columns[2], defaults.columns[2]);
+        assert!(!view.columns.contains_key("line"));
+        assert_eq!(view.columns["date"], MAX_COLUMN_WIDTH);
+        assert_eq!(view.columns["time"], defaults.columns["time"]);
 
         // A valid config must pass through untouched.
         let mut view = defaults.clone();
         sanitize_view(&mut view);
         assert_eq!(view.font_size, defaults.font_size);
         assert_eq!(view.columns, defaults.columns);
+    }
+
+    #[test]
+    fn typed_view_strings_round_trip_and_reject_unknown_values() {
+        let cfg: Config = toml::from_str(
+            r#"
+                [view]
+                lang = "zh"
+                theme = "dark"
+                encoding = "local"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.view.lang, Language::Zh);
+        assert_eq!(cfg.view.theme, Theme::Dark);
+        assert_eq!(cfg.view.encoding, crate::model::EncodingChoice::Local);
+
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        assert!(serialized.contains(r#"lang = "zh""#));
+        assert!(serialized.contains(r#"theme = "dark""#));
+        assert!(serialized.contains(r#"encoding = "local""#));
+        let round_trip: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(round_trip.view, cfg.view);
+
+        for invalid in [
+            r#"[view]
+lang = "klingon""#,
+            r#"[view]
+theme = "sepia""#,
+            r#"[view]
+encoding = "ascii""#,
+        ] {
+            assert!(toml::from_str::<Config>(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn named_column_widths_round_trip_and_accept_legacy_arrays() {
+        let named: Config = toml::from_str(
+            r#"
+                [view.columns]
+                message = 155.0
+                custom_field = 222.0
+            "#,
+        )
+        .unwrap();
+        assert_eq!(named.view.columns.get("message"), Some(&155.0));
+        assert_eq!(named.view.columns.get("custom_field"), Some(&222.0));
+        assert!(!named.view.columns.contains_key("line"));
+
+        let serialized = toml::to_string_pretty(&named).unwrap();
+        assert!(serialized.contains("[view.columns]"));
+        let round_trip: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(round_trip.view.columns, named.view.columns);
+
+        let positional: Config = toml::from_str(
+            r#"
+                [view]
+                columns = [155.0, 75.0, 100.0, 20.0, 50.0, 50.0, 50.0, 100.0, 0.0, 600.0]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(positional.view.columns.get("date"), Some(&75.0));
+        assert!(!positional.view.columns.contains_key("line"));
+        let serialized = toml::to_string_pretty(&positional).unwrap();
+        assert!(serialized.contains("[view.columns]"));
+        assert!(serialized.contains("date = 75.0"));
+        assert!(!serialized.contains("columns = ["));
     }
 
     #[test]

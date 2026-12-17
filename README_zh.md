@@ -175,6 +175,28 @@ logcat 预设和 HarmonyOS hilog 预设，但配置中可以定义任意连接�
 
 自定义字体可以放入配置目录下的 `fonts` 子目录。应用在启动时加载 `.ttf`、`.otf`、`.ttc` 和 `.otc` 文件，并在 格式 > 字体 菜单中列出。
 
+### 视图设置
+
+视图设置中的有限选项使用类型约束：`lang` 接受 `auto`、`en` 或 `zh`；
+`theme` 接受 `light` 或 `dark`；`encoding` 接受 `utf-8` 或 `local`。
+其他值会被拒绝，而不是静默回退。
+
+行号显示在固定的查看器侧栏中，不再是可配置的表格列。列宽按列名保存，命令的 `columns`
+数组仍负责显示顺序，`[view.columns]` 只保存宽度覆盖项。缺失的宽度使用内置默认值，
+自定义字段默认宽度为 120 像素。旧版位置数组仍可在加载时读取，并在下次保存时改写为
+命名表；旧数组中的行号宽度会被忽略。
+
+```toml
+[view]
+lang = "zh"
+theme = "dark"
+encoding = "utf-8"
+
+[view.columns]
+message = 720.0
+custom_field = 180.0
+```
+
 ### 平台、命令与传输
 
 完整默认值见仓库根目录的 [config.default.toml](config.default.toml)，程序将它作为内置默认规则来源，

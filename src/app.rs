@@ -1,5 +1,5 @@
 use crate::capture_session::{CaptureSession, Event as CaptureEvent, StartError, StartOptions};
-use crate::config::{self, parse_color, Config};
+use crate::config::{self, parse_color, ColumnWidths, Config, Language, Theme};
 use crate::filter::{FilterSpec, WorkBudget};
 use crate::fonts::{bump_global_text_sizes, install_ui_font, list_user_font_stems};
 #[cfg(test)]
@@ -113,7 +113,6 @@ pub struct App {
     pub model: LogView,
     pub status: String,
     platform_error: Option<String>,
-    field_widths: std::collections::HashMap<String, f32>,
     pub ui: UiState,
 
     pub selected_rows: HashSet<usize>,
@@ -211,7 +210,7 @@ pub struct App {
     /// Cached shortcut-rows for the empty-table view. Invalidated on language switch.
     cached_shortcut_rows: Vec<EmptyShortcutRow>,
     /// Column widths mirrored from the table each frame; persisted to config on exit.
-    cached_col_widths: [f32; 10],
+    cached_col_widths: ColumnWidths,
     /// Pending result from a background save_filtered() operation.
     save_result_rx: Option<crossbeam_channel::Receiver<SaveOutcome>>,
     /// Set by the background file-load thread when a mid-stream read error
@@ -237,7 +236,7 @@ pub struct UiState {
     pub allowed_levels: Option<LevelMask>,
 
     // Encoding (set via Encoding menu)
-    pub encoding: String,
+    pub encoding: EncodingChoice,
 
     // Column visibility (View → Columns / right-click column header),
     // scoped by platform and command just like the configured field list.
@@ -312,7 +311,7 @@ impl UiState {
             allowed_tids: None,
             allowed_tags: None,
             allowed_levels: None,
-            encoding: cfg.view.encoding.clone(),
+            encoding: cfg.view.encoding,
             hidden_columns: cfg.view.hidden_columns.clone(),
             goto_line: String::new(),
             bookmarks_only: false,
@@ -377,7 +376,7 @@ impl UiState {
         cfg.filters.find_on = self.find_on;
         cfg.filters.remove_on = self.remove_on;
         cfg.filters.highlight_on = self.highlight_on;
-        cfg.view.encoding = self.encoding.clone();
+        cfg.view.encoding = self.encoding;
         cfg.view.hidden_columns = self.hidden_columns.clone();
     }
 }
@@ -416,11 +415,11 @@ impl App {
         ctx.add_font_provider(Arc::new(
             egui_system_font_provider::SystemFontProvider::new(),
         ));
-        apply_theme(ctx, &cfg.view.theme);
+        apply_theme(ctx, cfg.view.theme);
         tune_table_visuals(ctx);
         init_i18n();
         // Apply the stored language (or auto-detect) at startup.
-        resolve_startup_lang(&cfg.view.lang);
+        resolve_startup_lang(cfg.view.lang);
         let font_stems = list_user_font_stems();
         install_ui_font(ctx, &cfg.view.font, &font_stems);
         bump_global_text_sizes(ctx);
@@ -470,7 +469,7 @@ impl App {
             .collect();
         let init_palette_raw = cfg.colors.highlights.clone();
         let init_level_colors = parse_level_colors(&cfg);
-        let init_col_widths = cfg.view.columns;
+        let init_col_widths = cfg.view.columns.clone();
         let disk_budget =
             recording::DiskBudget::new(cfg.recording.min_free_mib.max(64).saturating_mul(1048576));
         let log_budget = memory::log_budget();
@@ -483,7 +482,6 @@ impl App {
         }
         let mut app = Self {
             platform_error,
-            field_widths: std::collections::HashMap::new(),
             cfg,
             model,
             status: String::new(),
@@ -824,10 +822,7 @@ impl App {
     }
 
     fn encoding_choice(&self) -> EncodingChoice {
-        match self.ui.encoding.as_str() {
-            "local" => EncodingChoice::Local,
-            _ => EncodingChoice::Utf8,
-        }
+        self.ui.encoding
     }
 
     fn notify_filter(&mut self) {
@@ -857,14 +852,13 @@ impl App {
         }
     }
 
-    /// Resolve and apply the UI language from a stored config value
-    /// ("auto"/"en"/"zh"). "auto" detects from the system locale.
-    fn set_lang(&mut self, stored: &str) {
-        self.cfg.view.lang = stored.into();
+    /// Resolve and apply the typed UI language. Auto detects the system locale.
+    fn set_lang(&mut self, stored: Language) {
+        self.cfg.view.lang = stored;
         let code = match stored {
-            "zh" => "zh-CN",
-            "en" => "en-US",
-            _ => {
+            Language::Zh => "zh-CN",
+            Language::En => "en-US",
+            Language::Auto => {
                 let loc = sys_locale::get_locale()
                     .unwrap_or_default()
                     .to_ascii_lowercase();
@@ -880,13 +874,13 @@ impl App {
         self.cached_shortcut_rows = empty_shortcut_rows();
     }
 
-    fn switch_theme(&mut self, ctx: &egui::Context, theme: &str) {
-        let old_defaults = if self.cfg.view.theme == "dark" {
+    fn switch_theme(&mut self, ctx: &egui::Context, theme: Theme) {
+        let old_defaults = if self.cfg.view.theme == Theme::Dark {
             config::ColorsConfig::dark_defaults()
         } else {
             config::ColorsConfig::light_defaults()
         };
-        let new_defaults = if theme == "dark" {
+        let new_defaults = if theme == Theme::Dark {
             config::ColorsConfig::dark_defaults()
         } else {
             config::ColorsConfig::light_defaults()
@@ -901,7 +895,7 @@ impl App {
             .map(|s| parse_color(s))
             .collect();
         self.cached_highlight_palette_raw = self.cfg.colors.highlights.clone();
-        self.cfg.view.theme = theme.into();
+        self.cfg.view.theme = theme;
         apply_theme(ctx, theme);
     }
 }
@@ -1001,6 +995,7 @@ impl App {
             } else {
                 tr!("status_preview_resumed")
             };
+            self.ctx.request_repaint();
         }
     }
     fn clear(&mut self) {
@@ -1162,10 +1157,12 @@ impl App {
             .and_then(|platform| platform.command(&self.selected_cmd))
             .map(|command| command.columns.as_slice())
             .unwrap_or_default();
-        std::iter::once("line".to_owned())
-            .chain(std::iter::once("bookmark".to_owned()))
-            .chain(columns.iter().cloned())
-            .collect()
+        let mut keys = vec!["bookmark".to_owned()];
+        keys.extend(columns.iter().cloned());
+        if columns.is_empty() {
+            keys.push("message".into());
+        }
+        keys
     }
     fn column_visible(&self, key: &str) -> bool {
         self.ui
@@ -1177,25 +1174,16 @@ impl App {
         self.ui
             .set_column_visible(&platform, &command, key, visible);
     }
-    fn column_slot(key: &str) -> Option<usize> {
-        [
-            "line", "date", "time", "level", "pid", "tid", "uid", "tag", "bookmark", "message",
-        ]
-        .iter()
-        .position(|k| *k == key)
-    }
     fn column_title(&self, key: &str) -> String {
         // Columns come from the selected command, so custom and standard field
         // names are shown verbatim. Only viewer-owned columns are translated.
         match key {
-            "line" => tr!("col_line"),
             "bookmark" => tr!("col_mark"),
             _ => key.to_owned(),
         }
     }
     fn cell_text(&self, entry: &crate::model::LogEntry, key: &str) -> String {
         match key {
-            "line" => entry.line_no.to_string(),
             // `level` is a standard capture, not a custom field; show the parsed
             // severity when the command exposes it as a column.
             "level" if entry.field("level").is_empty() => entry.level.as_char().to_string(),
@@ -2182,8 +2170,8 @@ impl App {
     }
 }
 
-fn apply_theme(ctx: &egui::Context, theme: &str) {
-    if theme == "dark" {
+fn apply_theme(ctx: &egui::Context, theme: Theme) {
+    if theme == Theme::Dark {
         ctx.set_theme(egui::Theme::Dark);
     } else {
         ctx.set_theme(egui::Theme::Light);
@@ -2205,11 +2193,11 @@ fn init_i18n() {
     egui_i18n::load_translations_from_text("zh-CN", zh).unwrap();
 }
 
-fn resolve_startup_lang(stored: &str) {
+fn resolve_startup_lang(stored: Language) {
     let code = match stored {
-        "zh" => "zh-CN",
-        "en" => "en-US",
-        _ => {
+        Language::Zh => "zh-CN",
+        Language::En => "en-US",
+        Language::Auto => {
             let loc = sys_locale::get_locale()
                 .unwrap_or_default()
                 .to_ascii_lowercase();
@@ -2920,7 +2908,7 @@ impl App {
             self.cfg.window.width = size.x;
             self.cfg.window.height = size.y;
         }
-        self.cfg.view.columns = self.cached_col_widths;
+        self.cfg.view.columns = self.cached_col_widths.clone();
         self.cfg.device.selected_cmd = self.selected_cmd.clone();
         self.cfg.device.selected_device = self.selected_device.clone();
         self.cfg.device.transport = self.transport.clone();
@@ -3082,25 +3070,27 @@ impl App {
                         }
                     });
                     ui.menu_button(tr!("language"), |ui| {
-                        let cur = self.cfg.view.lang.clone();
-                        let opts: [(String, &str); 3] = [
-                            (tr!("lang_auto"), "auto"),
-                            (tr!("lang_en"), "en"),
-                            (tr!("lang_zh"), "zh"),
+                        let cur = self.cfg.view.lang;
+                        let opts = [
+                            (tr!("lang_auto"), Language::Auto),
+                            (tr!("lang_en"), Language::En),
+                            (tr!("lang_zh"), Language::Zh),
                         ];
-                        for (label, code) in &opts {
-                            if ui.selectable_label(cur == *code, label.as_str()).clicked() {
-                                self.set_lang(code);
+                        for (label, value) in opts {
+                            if ui.selectable_label(cur == value, label).clicked() {
+                                self.set_lang(value);
                                 ui.close();
                             }
                         }
                     });
                     ui.menu_button(tr!("theme"), |ui| {
-                        let cur = self.cfg.view.theme.clone();
-                        let opts: [(&str, &str); 2] =
-                            [("theme_light", "light"), ("theme_dark", "dark")];
-                        for (label_key, value) in &opts {
-                            if ui.selectable_label(cur == *value, tr!(label_key)).clicked() {
+                        let cur = self.cfg.view.theme;
+                        let opts = [
+                            (tr!("theme_light"), Theme::Light),
+                            (tr!("theme_dark"), Theme::Dark),
+                        ];
+                        for (label, value) in opts {
+                            if ui.selectable_label(cur == value, label).clicked() {
                                 self.switch_theme(&ctx, value);
                                 ui.close();
                             }
@@ -3109,12 +3099,14 @@ impl App {
                 });
 
                 ui.menu_button(tr!("m_encoding"), |ui| {
-                    for (label, value) in [(tr!("local"), "local"), ("UTF-8".to_string(), "utf-8")]
-                    {
+                    for (label, value) in [
+                        (tr!("local"), EncodingChoice::Local),
+                        ("UTF-8".to_string(), EncodingChoice::Utf8),
+                    ] {
                         let selected = self.ui.encoding == value;
                         if ui.selectable_label(selected, label).clicked() {
                             if self.ui.encoding != value {
-                                self.ui.encoding = value.into();
+                                self.ui.encoding = value;
                                 encoding_changed = true;
                             }
                             ui.close();
@@ -3328,31 +3320,27 @@ impl App {
                 });
                 ui.separator();
                 toolbar_group(ui, "capture_actions", 250.0, |ui| {
-                    ui.colored_label(ui.visuals().selection.stroke.color, "▶");
+                    let run_text = if running { tr!("restart") } else { tr!("run") };
                     if ui
-                        .button(
-                            egui::RichText::new(if running { tr!("restart") } else { tr!("run") })
-                                .strong(),
-                        )
+                        .button(egui::RichText::new(format!("▶ {run_text}")).strong())
                         .clicked()
                     {
                         self.run_session();
                     }
                     let paused = self.capture.status().paused;
-                    let pause_label = if paused { tr!("resume") } else { tr!("pause") };
-                    ui.label(if paused { "▶" } else { "Ⅱ" });
+                    let pause_icon = if paused { "▶" } else { "Ⅱ" };
+                    let pause_text = if paused { tr!("resume") } else { tr!("pause") };
                     if ui
                         .add_enabled(
                             running || self.capture.status().active,
-                            egui::Button::new(pause_label),
+                            egui::Button::new(format!("{pause_icon} {pause_text}")),
                         )
                         .clicked()
                     {
                         self.toggle_pause();
                     }
-                    ui.colored_label(ui.visuals().error_fg_color, "■");
                     if ui
-                        .add_enabled(running, egui::Button::new(tr!("stop")))
+                        .add_enabled(running, egui::Button::new(format!("■ {}", tr!("stop"))))
                         .clicked()
                     {
                         self.stop_session();
@@ -3589,7 +3577,8 @@ impl App {
                 if model.file_path.is_some() {
                     ui.separator();
                     let detected = self.detected_encoding.clone();
-                    let enc_label = detected.unwrap_or_else(|| self.ui.encoding.clone());
+                    let enc_label =
+                        detected.unwrap_or_else(|| self.ui.encoding.as_str().to_owned());
                     ui.label(enc_label.to_uppercase());
                 }
                 let n = self.selected_rows.len();
@@ -3678,24 +3667,69 @@ impl App {
         let ctx = ui.ctx().clone();
         egui::CentralPanel::default().show(ui, |ui| {
             let font = FontId::monospace(self.cfg.view.font_size);
+            let max_line_digits = self
+                .model
+                .read_recover()
+                .entries
+                .iter()
+                .map(|entry| entry.line_no)
+                .max()
+                .unwrap_or(0)
+                .to_string()
+                .len()
+                .max(1);
+            let digit_width = ui.ctx().fonts_mut(|fonts| fonts.glyph_width(&font, '0'));
+            let gutter_width = (digit_width * max_line_digits as f32 + 16.0).clamp(36.0, 160.0);
+            let available = ui.available_rect_before_wrap();
+            let gutter_rect = egui::Rect::from_min_size(
+                available.min,
+                egui::vec2(gutter_width, available.height()),
+            );
+            let table_rect = egui::Rect::from_min_size(
+                available.min + egui::vec2(gutter_width, 0.0),
+                egui::vec2(
+                    (available.width() - gutter_width).max(1.0),
+                    available.height(),
+                ),
+            );
+            let row_h = (self.cfg.view.font_size * 1.35).ceil().max(16.0);
+            let header_h = (self.cfg.view.font_size * 1.6).ceil().max(20.0);
+            let row_stride = row_h
+                + ui.visuals().table.cell_margin.sum().y
+                + ui.visuals().table.row_stroke.width;
+            let mut table_output: Option<egui::scroll_area::ScrollAreaOutput<()>> = None;
+
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(table_rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                |ui| {
             self.refresh_highlight_caches();
             let highlight_palette: &[Color32] = &self.cached_highlight_palette;
             let highlight_tokens: &[String] = &self.cached_highlight_tokens;
             let find_tokens: &[String] = &self.cached_find_tokens;
 
             let column_keys = self.column_keys();
-            let cols_show: Vec<(bool, String, f32)> = column_keys
+            let mut cols_show: Vec<(bool, String, f32)> = column_keys
                 .iter()
                 .map(|key| {
                     (
                         self.column_visible(key),
                         self.column_title(key),
-                        Self::column_slot(key)
-                            .map(|i| self.cached_col_widths[i])
-                            .unwrap_or_else(|| *self.field_widths.get(key).unwrap_or(&120.0)),
+                        self.cached_col_widths
+                            .get(key)
+                            .copied()
+                            .unwrap_or_else(|| config::default_column_width(key)),
                     )
                 })
                 .collect();
+            if !cols_show.iter().any(|(visible, _, _)| *visible) {
+                let fallback = column_keys
+                    .iter()
+                    .position(|key| key != "bookmark")
+                    .unwrap_or(0);
+                cols_show[fallback].0 = true;
+            }
             let last_visible = cols_show.iter().rposition(|(v, _, _)| *v);
             let table_available_height = ui.available_height();
             let mut table = TableBuilder::new(ui)
@@ -3747,7 +3781,7 @@ impl App {
             let mut open_picker: Option<(PickerCol, egui::Pos2)> = None;
             let mut hide_col_idx: Option<usize> = None;
             // Widths captured from body.widths() this frame; mapped back to the
-            // 10-slot cached_col_widths array below (visible columns only).
+            // named cached_col_widths map below (visible columns only).
             let mut new_col_widths: Option<Vec<f32>> = None;
 
             let picker_of = |key: &str| -> Option<PickerCol> {
@@ -3762,14 +3796,12 @@ impl App {
 
             // Row/header heights scale with the font so larger sizes don't clip.
             // ~1.35× line-height matches egui's default proportions for tables.
-            let font_size = self.cfg.view.font_size;
-            let row_h = (font_size * 1.35).ceil().max(16.0);
-            let header_h = (font_size * 1.6).ceil().max(20.0);
             let available_rows = ((table_available_height - header_h) / row_h).floor() as usize;
             self.visible_table_rows = available_rows.max(1);
 
-            table
-                .header(header_h, |mut h| {
+            table_output = Some(
+                table
+                    .header(header_h, |mut h| {
                     for (i, (visible, name, _)) in cols_show.iter().enumerate() {
                         if !*visible {
                             continue;
@@ -3891,11 +3923,6 @@ impl App {
                                 continue;
                             }
                             match key.as_str() {
-                                "line" => {
-                                    row.col(|ui| {
-                                        render(ui, &e.line_no.to_string());
-                                    });
-                                }
                                 "date" => {
                                     row.col(|ui| {
                                         render(ui, e.date());
@@ -4036,22 +4063,19 @@ impl App {
                             double_clicked_row = Some(row_idx);
                         }
                     });
-                });
+                }),
+            );
 
             let ctrl_or_cmd = ctx.input(|i| i.modifiers.command || i.modifiers.ctrl);
             let shift = ctx.input(|i| i.modifiers.shift);
 
-            // Map visible-column widths back to the 10-slot array.
+            // Persist visible-column widths by field name, including custom fields.
             if let Some(widths) = new_col_widths {
                 let mut wi = 0usize;
                 for (i, (visible, _, _)) in cols_show.iter().enumerate() {
                     if *visible {
-                        if let Some(&w) = widths.get(wi) {
-                            if let Some(slot) = Self::column_slot(&column_keys[i]) {
-                                self.cached_col_widths[slot] = w;
-                            } else {
-                                self.field_widths.insert(column_keys[i].clone(), w);
-                            }
+                        if let Some(&width) = widths.get(wi) {
+                            self.cached_col_widths.insert(column_keys[i].clone(), width);
                         }
                         wi += 1;
                     }
@@ -4115,6 +4139,59 @@ impl App {
                     anchor,
                     just_opened: true,
                 });
+            }
+                });
+
+            if let Some(output) = table_output {
+                let body_top = output.inner_rect.top();
+                let body_bottom = output.inner_rect.bottom();
+                let offset_y = output.state.unclamped_offset().y;
+                let body_clip = egui::Rect::from_min_max(
+                    egui::pos2(gutter_rect.left(), body_top),
+                    egui::pos2(gutter_rect.right(), body_bottom),
+                );
+                let painter = ui.painter().with_clip_rect(body_clip);
+                painter.rect_filled(body_clip, 0.0, ui.visuals().faint_bg_color);
+                painter.line_segment(
+                    [
+                        egui::pos2(gutter_rect.right(), body_top),
+                        egui::pos2(gutter_rect.right(), body_bottom),
+                    ],
+                    ui.visuals().widgets.noninteractive.bg_stroke,
+                );
+
+                let model = self.model.read_recover();
+                if !model.entries.is_empty() {
+                    let first_row = (offset_y / row_stride).floor().max(0.0) as usize;
+                    let last_row = (((offset_y + output.inner_rect.height()) / row_stride).ceil()
+                        as usize)
+                        .saturating_add(1);
+                    for row_idx in first_row..last_row.min(model.filtered.len()) {
+                        let entry_idx = model.filtered[row_idx] as usize;
+                        let line_no = model.entries[entry_idx].line_no;
+                        let row_top = body_top + row_idx as f32 * row_stride - offset_y;
+                        let row_rect = egui::Rect::from_min_size(
+                            egui::pos2(gutter_rect.left(), row_top),
+                            egui::vec2(gutter_rect.width(), row_stride),
+                        );
+                        let selected = self.selected_rows.contains(&row_idx);
+                        if selected {
+                            painter.rect_filled(row_rect, 0.0, ui.visuals().selection.bg_fill);
+                        }
+                        let color = if selected {
+                            ui.visuals().selection.stroke.color
+                        } else {
+                            ui.visuals().text_color()
+                        };
+                        painter.text(
+                            egui::pos2(gutter_rect.right() - 8.0, row_top + row_stride * 0.5),
+                            egui::Align2::RIGHT_CENTER,
+                            line_no.to_string(),
+                            font.clone(),
+                            color,
+                        );
+                    }
+                }
             }
         });
     }
@@ -4802,7 +4879,7 @@ mod tests {
             .unwrap();
         let ctx = egui::Context::default();
         let mut app = App::new_for_test(&ctx);
-        app.ui.encoding = "local".into();
+        app.ui.encoding = EncodingChoice::Local;
         assert!(app
             .open_file(&path)
             .unwrap_err()
@@ -4810,7 +4887,7 @@ mod tests {
             .contains("UTF-8"));
         assert!(app.paged.is_none());
 
-        app.ui.encoding = "utf-8".into();
+        app.ui.encoding = EncodingChoice::Utf8;
         app.open_file(&path).unwrap();
         assert!(app.paged.is_some());
         app.clear();
@@ -4822,7 +4899,7 @@ mod tests {
         use std::io::Write;
 
         let mut app = App::new_for_test(&egui::Context::default());
-        app.ui.encoding = "utf-8".into();
+        app.ui.encoding = EncodingChoice::Utf8;
 
         for (tag, bom) in [
             ("large_mode_utf16le", [0xff, 0xfe]),
@@ -5800,7 +5877,11 @@ mod ui_tests {
                     return;
                 }
                 if self.frames == 0 {
-                    let theme = if self.stage == 1 { "light" } else { "dark" };
+                    let theme = if self.stage == 1 {
+                        Theme::Light
+                    } else {
+                        Theme::Dark
+                    };
                     apply_theme(&ctx, theme);
                     tune_table_visuals(&ctx);
                     let size = if self.stage == 2 {
@@ -5893,7 +5974,6 @@ mod ui_tests {
             ] {
                 assert_eq!(app.column_title(key), key);
             }
-            assert_eq!(app.column_title("line"), tr!("col_line"));
             assert_eq!(app.column_title("bookmark"), tr!("col_mark"));
         }
     }
@@ -5921,7 +6001,6 @@ mod ui_tests {
             },
         );
         app.select_platform("server".into()).unwrap();
-        app.set_column_visible("line", false);
         app.set_column_visible("bookmark", false);
         let entry = app
             .model
@@ -5943,7 +6022,7 @@ mod ui_tests {
         let app = h.state_mut();
         assert_eq!(
             app.column_keys(),
-            ["line", "bookmark", "message", "host", "level", "missing"]
+            ["bookmark", "message", "host", "level", "missing"]
         );
         assert_eq!(
             app.visible_row_text(&app.model.read_recover().entries[0]),
@@ -6312,8 +6391,8 @@ mod ui_tests {
 
         // A live session requests periodic repaints to poll process completion.
         // Harness::run waits for repainting to settle, which cannot happen here.
-        let label = tr!("run");
-        h.get_by_label(label.as_str()).click();
+        let label = format!("▶ {}", tr!("run"));
+        h.get_by_label(&label).click();
         for _ in 0..6 {
             h.step();
         }
@@ -6328,6 +6407,29 @@ mod ui_tests {
             !h.state().status.is_empty(),
             "clicking Run should update status (success or error)"
         );
+
+        #[cfg(unix)]
+        {
+            let pause_label = format!("Ⅱ {}", tr!("pause"));
+            h.get_by_label(&pause_label).click();
+            h.step();
+            h.step();
+            assert!(h.state().capture.status().paused);
+
+            let resume_label = format!("▶ {}", tr!("resume"));
+            h.get_by_label(&resume_label).click();
+            h.step();
+            h.step();
+            assert!(!h.state().capture.status().paused);
+
+            let stop_label = format!("■ {}", tr!("stop"));
+            h.get_by_label(&stop_label).click();
+            h.step();
+            h.step();
+            assert!(h.state().capture.test_state().session.is_none());
+        }
+
+        #[cfg(not(unix))]
         h.state_mut().stop_session();
     }
 
@@ -6487,8 +6589,9 @@ mod ui_tests {
         app.ui.find_on = true;
         app.ui.remove_on = false;
         app.ui.highlight_on = true;
-        app.ui.encoding = "local".into();
-        app.cached_col_widths[0] = 155.0;
+        app.ui.encoding = EncodingChoice::Local;
+        app.cached_col_widths.insert("message".into(), 155.0);
+        app.cached_col_widths.insert("custom_field".into(), 222.0);
         app.last_window_size = Some(egui::vec2(1500.0, 850.0));
         app.transport = "hdc".into();
         app.selected_cmd = "hilog -v time".into();
@@ -6504,11 +6607,13 @@ mod ui_tests {
         assert!(saved.filters.find_on);
         assert!(!saved.filters.remove_on);
         assert!(saved.filters.highlight_on);
-        assert_eq!(saved.view.encoding, "local");
+        assert_eq!(saved.view.encoding, EncodingChoice::Local);
         let hidden = &saved.view.hidden_columns[&saved.view.platform][&saved.device.selected_cmd];
         assert!(!hidden.contains("uid"));
         assert!(hidden.contains("date"));
-        assert_eq!(saved.view.columns[0], 155.0);
+        assert_eq!(saved.view.columns.get("message"), Some(&155.0));
+        assert_eq!(saved.view.columns.get("custom_field"), Some(&222.0));
+        assert!(!saved.view.columns.contains_key("line"));
         assert_eq!((saved.window.width, saved.window.height), (1500.0, 850.0));
         let value: toml::Value = toml::from_str(&text).unwrap();
         assert!(value["device"].get("transport").is_none());
@@ -7001,7 +7106,8 @@ mod ui_tests {
                 h.state().capture.test_state().session.is_some(),
                 "live child must remain stoppable"
             );
-            h.get_by_label(tr!("stop").as_str()).click();
+            h.get_by_label(format!("■ {}", tr!("stop")).as_str())
+                .click();
             h.step();
             assert!(h.state().capture.test_state().session.is_none());
             done_tx.send(()).unwrap();
