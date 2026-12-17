@@ -303,17 +303,11 @@ impl UiState {
     fn from_config(cfg: &Config) -> Self {
         Self {
             find: cfg.filters.find.clone(),
-            find_on: cfg.filters.find_on.unwrap_or(!cfg.filters.find.is_empty()),
+            find_on: cfg.filters.find_on,
             remove: cfg.filters.remove.clone(),
-            remove_on: cfg
-                .filters
-                .remove_on
-                .unwrap_or(!cfg.filters.remove.is_empty()),
+            remove_on: cfg.filters.remove_on,
             highlight: cfg.filters.highlight.clone(),
-            highlight_on: cfg
-                .filters
-                .highlight_on
-                .unwrap_or(!cfg.filters.highlight.is_empty()),
+            highlight_on: cfg.filters.highlight_on,
             allowed_pids: None,
             allowed_tids: None,
             allowed_tags: None,
@@ -380,9 +374,9 @@ impl UiState {
         cfg.filters.find = self.find.clone();
         cfg.filters.remove = self.remove.clone();
         cfg.filters.highlight = self.highlight.clone();
-        cfg.filters.find_on = Some(self.find_on);
-        cfg.filters.remove_on = Some(self.remove_on);
-        cfg.filters.highlight_on = Some(self.highlight_on);
+        cfg.filters.find_on = self.find_on;
+        cfg.filters.remove_on = self.remove_on;
+        cfg.filters.highlight_on = self.highlight_on;
         cfg.view.encoding = self.encoding.clone();
         cfg.view.hidden_columns = self.hidden_columns.clone();
     }
@@ -455,7 +449,7 @@ impl App {
         let (line_tx, line_rx) = transport::log_channel();
         // Snapshot of the settings as loaded, so the autosave below only writes
         // when something actually changed.
-        let last_saved_config = toml::to_string(&cfg).unwrap_or_default();
+        let last_saved_config = config::to_toml(&cfg).unwrap_or_default();
         let selected_device = cfg.device.selected_device.clone();
         // Prime caches from the initial config so the first frame doesn't reallocate.
         let init_hl_raw = if ui.highlight_on {
@@ -2731,7 +2725,7 @@ impl eframe::App for App {
             if now >= self.next_config_save {
                 self.sync_config_from_view();
                 self.next_config_save = now + Duration::from_secs(5);
-                let current = toml::to_string(&self.cfg).unwrap_or_default();
+                let current = config::to_toml(&self.cfg).unwrap_or_default();
                 if current != self.last_saved_config && config::save(&self.cfg).is_ok() {
                     self.last_saved_config = current;
                 }
@@ -2847,7 +2841,7 @@ impl App {
                                 self.config_save_allowed = true;
                                 self.config_unreadable = None;
                                 self.last_saved_config =
-                                    toml::to_string(&self.cfg).unwrap_or_default();
+                                    config::to_toml(&self.cfg).unwrap_or_default();
                                 self.next_config_save =
                                     std::time::Instant::now() + Duration::from_secs(5);
                                 self.status = tr!("status_config_replaced", {
@@ -5026,16 +5020,13 @@ mod tests {
     }
 
     #[test]
-    fn old_config_infers_filter_on_from_text() {
-        // find_on == None (old config) → derive from whether the text is non-empty.
+    fn missing_filter_flags_default_to_disabled() {
         let mut cfg = Config::default();
         cfg.filters.find = "hello".into();
-        cfg.filters.find_on = None;
-        cfg.filters.remove = String::new();
-        cfg.filters.remove_on = None;
+        cfg.filters.remove = "world".into();
         let ui = UiState::from_config(&cfg);
-        assert!(ui.find_on, "non-empty Find text → on");
-        assert!(!ui.remove_on, "empty Remove text → off");
+        assert!(!ui.find_on, "omitted Find flag → off");
+        assert!(!ui.remove_on, "omitted Remove flag → off");
     }
 
     #[test]
@@ -6510,16 +6501,17 @@ mod ui_tests {
         assert_eq!(saved.filters.find, "new find");
         assert_eq!(saved.filters.remove, "new remove");
         assert_eq!(saved.filters.highlight, "new highlight");
-        assert_eq!(saved.filters.find_on, Some(true));
-        assert_eq!(saved.filters.remove_on, Some(false));
-        assert_eq!(saved.filters.highlight_on, Some(true));
+        assert!(saved.filters.find_on);
+        assert!(!saved.filters.remove_on);
+        assert!(saved.filters.highlight_on);
         assert_eq!(saved.view.encoding, "local");
         let hidden = &saved.view.hidden_columns[&saved.view.platform][&saved.device.selected_cmd];
         assert!(!hidden.contains("uid"));
         assert!(hidden.contains("date"));
         assert_eq!(saved.view.columns[0], 155.0);
         assert_eq!((saved.window.width, saved.window.height), (1500.0, 850.0));
-        assert_eq!(saved.device.transport, "hdc");
+        let value: toml::Value = toml::from_str(&text).unwrap();
+        assert!(value["device"].get("transport").is_none());
         assert_eq!(saved.device.selected_device, "new-device");
         assert_eq!(saved.device.selected_cmd, "hilog -v time");
     }
