@@ -60,7 +60,6 @@ pub enum ListFormat {
 /// Everything needed to enumerate devices and execute a command. New connectors
 /// are data: no platform name or binary is special-cased by the runtime.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct TransportConfig {
     pub bin: String,
     /// Fixed arguments inserted before the device selector.
@@ -86,26 +85,13 @@ impl Default for TransportConfig {
 
 impl From<Transport> for TransportConfig {
     fn from(transport: Transport) -> Self {
-        match transport {
-            Transport::Adb => Self {
-                bin: "adb".into(),
-                args: Vec::new(),
-                list_args: vec!["devices".into()],
-                device_flag: "-s".into(),
-                list_format: ListFormat::Table,
-                stdout_error_prefixes: Vec::new(),
-                list_ignore_prefixes: vec!["List of devices".into(), "*".into()],
-            },
-            Transport::Hdc => Self {
-                bin: "hdc".into(),
-                args: Vec::new(),
-                list_args: vec!["list".into(), "targets".into()],
-                device_flag: "-t".into(),
-                list_format: ListFormat::Lines,
-                stdout_error_prefixes: vec!["[Fail]".into()],
-                list_ignore_prefixes: vec!["[Empty]".into()],
-            },
-        }
+        let key = match transport {
+            Transport::Adb => "adb",
+            Transport::Hdc => "hdc",
+        };
+        crate::config::default_transports()
+            .remove(key)
+            .unwrap_or_else(|| panic!("bundled {key} transport must exist"))
     }
 }
 
@@ -113,13 +99,6 @@ impl From<&TransportConfig> for TransportConfig {
     fn from(config: &TransportConfig) -> Self {
         config.clone()
     }
-}
-
-pub fn default_transports() -> std::collections::BTreeMap<String, TransportConfig> {
-    std::collections::BTreeMap::from([
-        ("adb".into(), Transport::Adb.into()),
-        ("hdc".into(), Transport::Hdc.into()),
-    ])
 }
 
 /// A command shipped in the legacy command dropdown, tagged with its preset
@@ -1803,6 +1782,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn transport_config_requires_execution_fields() {
+        let required = [
+            r#"bin = "adb""#,
+            r#"list_args = ["devices"]"#,
+            r#"device_flag = "-s""#,
+            r#"list_format = "table""#,
+        ];
+        for missing in required {
+            let source = required
+                .iter()
+                .filter(|field| **field != missing)
+                .copied()
+                .collect::<Vec<_>>()
+                .join("\n");
+            let error = toml::from_str::<TransportConfig>(&source)
+                .expect_err("required transport field must not be silently defaulted")
+                .to_string();
+            let field = missing.split('=').next().unwrap().trim();
+            assert!(
+                error.contains(&format!("missing field `{field}`")),
+                "{error}"
+            );
+        }
+    }
+
     fn record_device_helper_pid() {
         let Ok(path) = std::env::var(DEVICE_LIST_HELPER_PID_ENV) else {
             return;
@@ -2238,7 +2243,9 @@ mod tests {
         // hdc exits 0 even when the daemon reports a protocol failure; the
         // error text arrives on stdout. Use system binaries rather than a
         // generated script so parallel test runs cannot race executable writes.
-        let mut config = TransportConfig::from(Transport::Hdc);
+        let mut config = crate::config::default_transports()
+            .remove("hdc")
+            .expect("bundled hdc transport");
         config.bin = "/bin/echo".into();
         config.args.clear();
         config.list_args = vec!["[Fail]Not match target founded".into()];
@@ -2425,7 +2432,9 @@ mod tests {
                    DEF456\toffline\n\
                    GHI789\tno permissions\n\
                    * daemon started successfully *\n";
-        let config = TransportConfig::from(Transport::Adb);
+        let config = crate::config::default_transports()
+            .remove("adb")
+            .expect("bundled adb transport");
         let devices = parse_device_lines(out, &config.list_ignore_prefixes);
         assert_eq!(
             devices,

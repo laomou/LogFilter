@@ -2,7 +2,8 @@ use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -19,6 +20,29 @@ pub struct Config {
     pub platforms: std::collections::BTreeMap<String, crate::platform::PlatformConfig>,
     #[serde(default, rename = "transport")]
     pub transports: std::collections::BTreeMap<String, crate::transport::TransportConfig>,
+}
+
+/// The bundled TOML is the single runtime source for platform and transport
+/// defaults. Keeping one parsed value also gives legacy parsing helpers the
+/// exact same rules as the configurable parser.
+pub(crate) fn bundled_config() -> &'static Config {
+    static BUNDLED: OnceLock<Config> = OnceLock::new();
+    BUNDLED.get_or_init(|| {
+        let cfg: Config = toml::from_str(include_str!("../config.default.toml"))
+            .expect("bundled configuration must parse");
+        if let Err(error) = validate(&cfg) {
+            panic!("bundled configuration must be valid: {error}");
+        }
+        cfg
+    })
+}
+
+pub(crate) fn default_platforms() -> BTreeMap<String, crate::platform::PlatformConfig> {
+    bundled_config().platforms.clone()
+}
+
+pub(crate) fn default_transports() -> BTreeMap<String, crate::transport::TransportConfig> {
+    bundled_config().transports.clone()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -274,7 +298,7 @@ impl Config {
     pub fn commands_for(&self, platform: &str) -> Vec<String> {
         let mut commands = Vec::new();
         if let Some(platform) = self.platforms.get(platform) {
-            for command in &platform.commands {
+            for command in platform.commands.iter().filter(|command| command.enabled) {
                 if !commands.contains(&command.cmd) {
                     commands.push(command.cmd.clone());
                 }
@@ -310,12 +334,12 @@ pub fn ensure_transports(cfg: &mut Config) {
     // Migrate legacy path fields into *defaults*, then let an explicitly
     // configured [transport.NAME] win. Applying them to cfg.transports after
     // inserting defaults (the old order) overwrote a user's new bin setting.
-    let mut defaults = crate::transport::default_transports();
+    let mut defaults = default_transports();
     if let Some(path) = cfg.device.adb_path.take() {
-        defaults.entry("adb".into()).or_default().bin = path;
+        defaults.get_mut("adb").expect("bundled adb transport").bin = path;
     }
     if let Some(path) = cfg.device.hdc_path.take() {
-        defaults.entry("hdc".into()).or_default().bin = path;
+        defaults.get_mut("hdc").expect("bundled hdc transport").bin = path;
     }
     for (name, transport) in defaults {
         cfg.transports.entry(name).or_insert(transport);
@@ -323,7 +347,7 @@ pub fn ensure_transports(cfg: &mut Config) {
 }
 
 pub fn ensure_platforms(cfg: &mut Config) {
-    for (name, mut defaults) in crate::parser::default_platforms() {
+    for (name, mut defaults) in default_platforms() {
         match cfg.platforms.entry(name) {
             std::collections::btree_map::Entry::Vacant(entry) => {
                 entry.insert(defaults);
@@ -441,19 +465,25 @@ pub fn load() -> ConfigLoad {
         if let Ok(cwd) = std::env::current_dir() {
             if let Some(cfg) = import_from_ini(&cwd) {
                 let _ = save(&cfg);
-                return normalize_load(ConfigLoad::new(cfg));
+                return normalize_load_at(ConfigLoad::new(cfg), Some(&path));
             }
         }
     }
-    normalize_load(ConfigLoad {
-        config: cfg,
-        save_allowed: unreadable.is_none(),
-        unreadable,
-    })
+    normalize_load_at(
+        ConfigLoad {
+            config: cfg,
+            save_allowed: unreadable.is_none(),
+            unreadable,
+        },
+        Some(&path),
+    )
 }
 
-fn normalize_load(mut loaded: ConfigLoad) -> ConfigLoad {
-    let cfg = &mut loaded.config;
+fn normalize_load(loaded: ConfigLoad) -> ConfigLoad {
+    normalize_load_at(loaded, None)
+}
+
+fn normalize_config(cfg: &mut Config) {
     ensure_transports(cfg);
     // Install the bundled command order first; legacy custom commands append to it.
     ensure_platforms(cfg);
@@ -463,6 +493,57 @@ fn normalize_load(mut loaded: ConfigLoad) -> ConfigLoad {
     let command = cfg.device.selected_cmd.clone();
     cfg.view.migrate_legacy_columns(&platform, &command);
     sanitize_view(&mut cfg.view);
+}
+
+fn validate(cfg: &Config) -> Result<(), String> {
+    for (platform_name, platform) in &cfg.platforms {
+        if !cfg.transports.contains_key(&platform.transport) {
+            return Err(format!(
+                "platform.{platform_name}.transport references unknown transport {:?}",
+                platform.transport
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        for (command_index, command) in platform.commands.iter().enumerate() {
+            if !seen.insert(&command.cmd) {
+                return Err(format!(
+                    "platform.{platform_name}.commands[{command_index}].cmd duplicates command {:?}",
+                    command.cmd
+                ));
+            }
+            if !command.enabled {
+                continue;
+            }
+            for (pattern_index, pattern) in command.patterns.iter().enumerate() {
+                regex::Regex::new(pattern).map_err(|error| {
+                    format!(
+                        "platform.{platform_name}.commands[{command_index}].patterns[{pattern_index}] invalid regex {pattern:?}: {error}"
+                    )
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn normalize_load_at(mut loaded: ConfigLoad, path: Option<&Path>) -> ConfigLoad {
+    normalize_config(&mut loaded.config);
+    if let Err(error) = validate(&loaded.config) {
+        let path = path
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("<memory>"));
+        eprintln!(
+            "logfilter: invalid config at {} ({error}); using defaults for this run",
+            path.display()
+        );
+        loaded.config = Config::default();
+        normalize_config(&mut loaded.config);
+        if let Err(default_error) = validate(&loaded.config) {
+            panic!("bundled default configuration must be valid: {default_error}");
+        }
+        loaded.save_allowed = false;
+        loaded.unreadable = Some(UnreadableConfig { path, error });
+    }
     loaded
 }
 
@@ -706,7 +787,7 @@ fn sanitize_view(view: &mut ViewConfig) {
 /// Migrate legacy per-backend command lists into platform-owned commands.
 /// Missing built-ins are merged later by ensure_platforms.
 fn ensure_builtin_commands(cfg: &mut Config) {
-    let defaults = crate::parser::default_platforms();
+    let defaults = default_platforms();
     let android = defaults.get("android").expect("bundled android platform");
     let harmony = defaults
         .get("harmonyos")
@@ -829,8 +910,8 @@ mod platform_tests {
     #[test]
     fn bundled_defaults_are_directly_usable_as_user_configuration() {
         let cfg: Config = toml::from_str(include_str!("../config.default.toml")).unwrap();
-        assert_eq!(cfg.platforms, crate::parser::default_platforms());
-        assert_eq!(cfg.transports, crate::transport::default_transports());
+        assert_eq!(cfg.platforms, default_platforms());
+        assert_eq!(cfg.transports, default_transports());
         assert_eq!(cfg.platforms["android"].commands.len(), 8);
         assert_eq!(cfg.platforms["harmonyos"].commands.len(), 5);
         assert!(!cfg.platforms.contains_key("kernel"));
@@ -877,8 +958,164 @@ mod platform_tests {
         ensure_transports(&mut cfg);
         ensure_platforms(&mut cfg);
         ensure_builtin_commands(&mut cfg);
-        assert_eq!(cfg.platforms, crate::parser::default_platforms());
-        assert_eq!(cfg.transports, crate::transport::default_transports());
+        assert_eq!(cfg.platforms, default_platforms());
+        assert_eq!(cfg.transports, default_transports());
+    }
+
+    #[test]
+    fn disabled_builtin_command_stays_disabled_and_selection_uses_next_enabled() {
+        let mut cfg = parse_config(
+            r#"
+            [platform.android]
+            name = "Android"
+            transport = "adb"
+            [[platform.android.commands]]
+            cmd = "logcat -v threadtime"
+            enabled = false
+            columns = []
+            patterns = []
+            "#,
+        )
+        .unwrap();
+        normalize_config(&mut cfg);
+        let android = &cfg.platforms["android"];
+        assert!(android.command("logcat -v threadtime").is_none());
+        assert!(
+            !android
+                .commands
+                .iter()
+                .find(|command| command.cmd == "logcat -v threadtime")
+                .expect("disabled builtin remains in config")
+                .enabled
+        );
+        assert!(!cfg
+            .commands_for("android")
+            .iter()
+            .any(|command| command == "logcat -v threadtime"));
+        assert_eq!(cfg.device.selected_cmd, "logcat -v long");
+        assert!(crate::platform::Parser::compile(
+            &cfg.platforms,
+            "android",
+            "logcat -v threadtime"
+        )
+        .is_err());
+
+        let encoded = toml::to_string_pretty(&cfg).unwrap();
+        assert!(encoded.contains("enabled = false"));
+        let restored: Config = toml::from_str(&encoded).unwrap();
+        assert!(restored.platforms["android"]
+            .command("logcat -v threadtime")
+            .is_none());
+    }
+
+    #[test]
+    fn command_enabled_defaults_to_true_and_is_omitted_when_serializing() {
+        let command: crate::platform::CommandConfig = toml::from_str("cmd = \"read\"").unwrap();
+        assert!(command.enabled);
+        assert!(!toml::to_string(&command).unwrap().contains("enabled"));
+
+        let disabled = crate::platform::CommandConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        assert!(toml::to_string(&disabled)
+            .unwrap()
+            .contains("enabled = false"));
+    }
+
+    #[test]
+    fn validation_rejects_duplicate_commands_with_the_config_path() {
+        let mut cfg = bundled_config().clone();
+        let command = cfg.platforms["android"].commands[0].clone();
+        cfg.platforms
+            .get_mut("android")
+            .expect("bundled android")
+            .commands
+            .push(command);
+        let error = validate(&cfg).expect_err("duplicate command must be rejected");
+        assert!(
+            error.contains("platform.android.commands[8].cmd"),
+            "{error}"
+        );
+        assert!(error.contains("duplicates command"), "{error}");
+    }
+
+    #[test]
+    fn validation_rejects_unknown_transport_references_with_the_config_path() {
+        let mut cfg = bundled_config().clone();
+        cfg.platforms
+            .get_mut("android")
+            .expect("bundled android")
+            .transport = "missing".into();
+        let error = validate(&cfg).expect_err("unknown transport must be rejected");
+        assert_eq!(
+            error,
+            "platform.android.transport references unknown transport \"missing\""
+        );
+    }
+
+    #[test]
+    fn validation_rejects_invalid_enabled_regexes_with_the_config_path() {
+        let mut cfg = bundled_config().clone();
+        cfg.platforms.insert(
+            "server".into(),
+            crate::platform::PlatformConfig {
+                name: "Server".into(),
+                transport: "adb".into(),
+                commands: vec![crate::platform::CommandConfig {
+                    cmd: "read-server".into(),
+                    enabled: true,
+                    columns: vec!["message".into()],
+                    patterns: vec!["(".into()],
+                }],
+            },
+        );
+        let error = validate(&cfg).expect_err("invalid regex must be rejected");
+        assert!(
+            error.contains("platform.server.commands[0].patterns[0] invalid regex"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn validation_ignores_disabled_command_regexes() {
+        let mut cfg = bundled_config().clone();
+        cfg.platforms.insert(
+            "server".into(),
+            crate::platform::PlatformConfig {
+                name: "Server".into(),
+                transport: "adb".into(),
+                commands: vec![crate::platform::CommandConfig {
+                    cmd: "read-server".into(),
+                    enabled: false,
+                    columns: vec!["message".into()],
+                    patterns: vec!["(".into()],
+                }],
+            },
+        );
+        assert!(validate(&cfg).is_ok());
+    }
+
+    #[test]
+    fn invalid_config_becomes_unreadable_and_uses_defaults_for_the_run() {
+        let mut cfg = bundled_config().clone();
+        cfg.platforms
+            .get_mut("android")
+            .expect("bundled android")
+            .commands[0]
+            .patterns
+            .push("(".into());
+        let path = PathBuf::from("config.toml");
+        let loaded = normalize_load_at(ConfigLoad::new(cfg), Some(&path));
+        assert!(!loaded.save_allowed);
+        let unreadable = loaded.unreadable.expect("invalid config is unreadable");
+        assert_eq!(unreadable.path, path);
+        assert!(unreadable
+            .error
+            .contains("platform.android.commands[0].patterns[1] invalid regex"));
+        assert_eq!(loaded.config.platforms, default_platforms());
+        assert_eq!(loaded.config.transports, default_transports());
+        assert!(validate(&loaded.config).is_ok());
     }
 
     #[test]

@@ -1005,23 +1005,10 @@ mod parse_hint_independence {
     }
 }
 
-/// The bundled, human-editable configuration is the single source of default rules.
-pub fn default_platforms() -> std::collections::BTreeMap<String, crate::platform::PlatformConfig> {
-    static DEFAULTS: OnceLock<std::collections::BTreeMap<String, crate::platform::PlatformConfig>> =
-        OnceLock::new();
-    DEFAULTS
-        .get_or_init(|| {
-            toml::from_str::<crate::config::Config>(include_str!("../config.default.toml"))
-                .expect("bundled platform configuration must be valid")
-                .platforms
-        })
-        .clone()
-}
-
 // The legacy parser's capture names remain internal; its patterns come from the
 // same bundled file as the configurable parser rather than duplicate literals.
 fn legacy_pattern(platform: &str, index: usize) -> String {
-    let defaults = default_platforms();
+    let defaults = crate::config::bundled_config();
     let command = match platform {
         "android" => [
             "logcat -v threadtime",
@@ -1039,12 +1026,12 @@ fn legacy_pattern(platform: &str, index: usize) -> String {
     } else {
         platform
     };
-    defaults[platform]
+    defaults.platforms[platform]
         .command(command)
         .unwrap_or_else(|| {
             panic!(
                 "bundled legacy command {command:?} must exist in {platform:?}; commands: {:?}",
-                defaults[platform].commands
+                defaults.platforms[platform].commands
             )
         })
         .patterns[0]

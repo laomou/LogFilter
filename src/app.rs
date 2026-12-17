@@ -5939,6 +5939,7 @@ mod ui_tests {
                 transport: "adb".into(),
                 commands: vec![crate::platform::CommandConfig {
                     cmd: "logcat".into(),
+                    enabled: true,
                     columns: vec![
                         "message".into(),
                         "host".into(),

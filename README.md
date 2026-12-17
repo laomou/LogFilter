@@ -250,6 +250,10 @@ patterns = [
   key. A command string is split into argv using shell quoting rules but is not run
   through a shell, so it must not repeat the transport executable. The default HDC
   commands include `shell` explicitly because they execute on the device.
+- `enabled` defaults to `true`. Set `enabled = false` on a bundled command to disable it
+  without deleting its definition; disabled commands remain in the configuration but cannot be
+  selected or executed. Empty `columns` or `patterns` inherit the bundled defaults for a matching
+  builtin command; custom commands must provide both.
 - `columns` specifies names and display order. Named captures such as `(?P<host>...)`
   populate the corresponding column; missing captures stay blank. Standard names
   are `date`, `time`, `pid`, `tid`, `uid`, `level`, `tag`, and `message`;
@@ -271,8 +275,12 @@ patterns = [
 - Switching platform or command reloads the local file or replays the recording
   preview, resetting row selection, bookmarks and column-value filters. It does not
   restart device capture or modify the recording. Paged and recording exports retain
-  their parsing-rule snapshot. Invalid rules or columns are reported in the toolbar
-  and kept in the configuration rather than silently discarded.
+  their parsing-rule snapshot. Invalid columns are reported in the toolbar and kept in the
+  configuration rather than silently discarded.
+- On load, duplicate command strings within a platform, unknown transport references, and invalid
+  regexes in enabled commands make the configuration unreadable. The app runs with bundled defaults
+  for that run and blocks autosave until the user explicitly replaces the file with a backup; the
+  original configuration is preserved.
 - Older top-level platform tables are no longer migrated; move them under
   `[platform.NAME]`. Legacy `device.adb_commands`/`device.hdc_commands` and
   `adb_path`/`hdc_path` are still migrated on load and rewritten in the new shape.
