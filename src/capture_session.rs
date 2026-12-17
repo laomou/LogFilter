@@ -174,7 +174,9 @@ impl CaptureSession {
         // All fallible initialization precedes the source handover.
         self.retire(view);
         let epoch =
-            view.replace_source(None, Some(detect_format_from_cmd(options.command)), |_| {});
+            // Configured parser rules identify known lines; unmatched lines use a full
+            // format scan rather than a command-name-specific hint.
+            view.replace_source(None, Some(LogFormat::Unknown), |_| {});
         self.state.preview_rx = Some(prepared.activate(epoch, view.source_epoch()));
         self.parser = view.parser();
         self.state.session = Some(session);
@@ -541,71 +543,21 @@ fn next_stderr_notice(err: &str, notified: &mut String) -> Option<String> {
     Some(notice)
 }
 
-/// The log format a command produces. Built-in commands carry it explicitly;
-/// for anything else, fall back to the `-v <fmt>` flag (`/kmsg` → kernel).
-fn detect_format_from_cmd(cmd: &str) -> LogFormat {
-    if let Some(b) = transport::builtin_command(cmd) {
-        return b.format;
-    }
-    if cmd.contains("/kmsg") {
-        return LogFormat::Kernel;
-    }
-    let parts: Vec<&str> = cmd.split_whitespace().collect();
-    for w in parts.windows(2) {
-        if w[0] == "-v" {
-            return match w[1] {
-                // `usec`/`year` only change the timestamp shape, and `epoch`
-                // replaces it entirely; all still use the threadtime field order.
-                "threadtime" | "long" | "usec" | "year" | "epoch" => LogFormat::ThreadTime,
-                "time" => LogFormat::Time,
-                "brief" | "process" | "tag" => LogFormat::Brief,
-                _ => LogFormat::Unknown,
-            };
-        }
-    }
-    LogFormat::Unknown
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn detect_format_from_cmd_variants() {
-        assert_eq!(
-            detect_format_from_cmd("logcat -v threadtime"),
-            LogFormat::ThreadTime
-        );
-        assert_eq!(
-            detect_format_from_cmd("logcat -v long"),
-            LogFormat::ThreadTime
-        );
-        assert_eq!(detect_format_from_cmd("logcat -v time"), LogFormat::Time);
-        assert_eq!(detect_format_from_cmd("logcat -v brief"), LogFormat::Brief);
-        assert_eq!(
-            detect_format_from_cmd("logcat -v process"),
-            LogFormat::Brief
-        );
-        assert_eq!(detect_format_from_cmd("logcat -v tag"), LogFormat::Brief);
-        assert_eq!(
-            detect_format_from_cmd("shell cat /proc/kmsg"),
-            LogFormat::Kernel
-        );
-        assert_eq!(detect_format_from_cmd("logcat"), LogFormat::Unknown);
-        assert_eq!(
-            detect_format_from_cmd("logcat -v nonsense"),
-            LogFormat::Unknown
-        );
-        // Real (built-in) hilog commands resolve to HiLog via the command table.
-        assert_eq!(detect_format_from_cmd("hilog"), LogFormat::HiLog);
-        assert_eq!(detect_format_from_cmd("hilog -v time"), LogFormat::HiLog);
-        assert_eq!(
-            detect_format_from_cmd("hilog -D 0x2F00 -v time"),
-            LogFormat::HiLog
-        );
-        // A bare, non-shipped string isn't in the table and has no -v flag → Unknown.
-        assert_eq!(detect_format_from_cmd("hilog -x"), LogFormat::Unknown);
-    }
 
+    fn test_transport() -> TransportConfig {
+        TransportConfig {
+            bin: "/bin/sh".into(),
+            args: Vec::new(),
+            list_args: Vec::new(),
+            device_flag: "-s".into(),
+            list_format: crate::transport::ListFormat::Lines,
+            stdout_error_prefixes: Vec::new(),
+            list_ignore_prefixes: Vec::new(),
+        }
+    }
     #[cfg(unix)]
     #[test]
     fn platform_switch_replays_recording_without_changing_disk_or_export_snapshot() {
@@ -658,7 +610,7 @@ mod tests {
                 command,
                 TransportConfig {
                     bin: "/bin/sh".into(),
-                    ..Default::default()
+                    ..test_transport()
                 },
             )
         }
@@ -725,7 +677,7 @@ mod tests {
             StartOptions {
                 transport: TransportConfig {
                     bin: "/definitely/missing/connector".into(),
-                    ..Default::default()
+                    ..test_transport()
                 },
                 device: None,
                 command: "logcat",
@@ -758,7 +710,7 @@ mod tests {
             StartOptions {
                 transport: TransportConfig {
                     bin: "/bin/sh".into(),
-                    ..Default::default()
+                    ..test_transport()
                 },
                 device: None,
                 command: "-c 'printf started; exec sleep 30'",
@@ -1093,7 +1045,7 @@ mod tests {
                 TransportConfig {
                     bin: "/bin/sh".into(),
                     stdout_error_prefixes: vec!["[Fail]".into()],
-                    ..Default::default()
+                    ..test_transport()
                 },
             )
             .is_ok());
@@ -1139,7 +1091,7 @@ mod tests {
                 TransportConfig {
                     bin: "/bin/sh".into(),
                     stdout_error_prefixes: vec!["[Fail]".into()],
-                    ..Default::default()
+                    ..test_transport()
                 },
             )
             .is_ok());

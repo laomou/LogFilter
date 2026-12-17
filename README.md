@@ -158,12 +158,12 @@ rendering, indexing, and bounded I/O buffers also use memory.
 
 ## Device streaming
 
-LogFilter executes the selected platform command through its configured transport.
-Bundled defaults include Android logcat presets (threadtime, time, radio, events,
-brief, and kernel) and HarmonyOS hilog presets. If an executable is not on
-`PATH`, set `bin` in the matching `[transport.NAME]` table. On Windows, the app
-also checks the default Android Studio SDK location for the bundled adb connector
-(`bin = "adb"`).
+LogFilter executes the selected platform command exactly as configured through
+its configured transport. Bundled defaults include Android logcat presets and
+HarmonyOS hilog presets, but any connector executable and command can be defined
+in configuration. A bare `bin` name is resolved through `PATH` on every platform; set
+an absolute path to use a specific executable. At runtime, there is no
+connector-specific discovery, command rewriting, or fallback.
 
 ## HarmonyOS log compatibility
 
@@ -175,8 +175,8 @@ rewriting. The two domain presets filter by subsystem: `0x2F00` (Security) and
 
 The default streaming presets deliberately do not use `-r`: per the official
 hilog source, `-r` clears the device log buffer and exits, which would wipe the
-very log being captured. Configs saved before the fix are migrated to safe
-equivalents on load.
+very log being captured. Old configurations are not rewritten on load; replace
+any saved `-r` preset manually with its safe equivalent.
 
 The bundled hdc transport treats `[Fail] …` lines on *stdout* as protocol
 failures, records nothing, and reports the failure instead of an ordinary
@@ -216,29 +216,29 @@ requires only configuration changes: a `[transport.NAME]` table describes how to
 and launch devices, and a `[platform.NAME]` table owns one or more commands. Each command
 has its own `cmd`, `columns`, and ordered `patterns`.
 
-This abbreviated example adds an AOS connector and log format; do not declare an
-existing section twice:
+This abbreviated example streams iOS system logs with the real third-party
+[`tidevice`](https://github.com/alibaba/tidevice) command. Install and pair the tool first;
+its upstream project is currently paused and notes that it does not support iOS 17.
+Do not declare an existing section twice:
 
 ```toml
-[transport.aos]
-bin = "aos"
+[transport.tidevice]
+bin = "tidevice"
 args = []
-list_args = ["devices"]
-device_flag = "-s"
-list_format = "table"
+list_args = ["list", "--one"]
+device_flag = "-u"
+list_format = "lines"
 stdout_error_prefixes = []
 list_ignore_prefixes = []
 
-[platform.aos]
-name = "AOS"
-transport = "aos"
+[platform.ios]
+name = "iOS"
+transport = "tidevice"
 
-[[platform.aos.commands]]
-cmd = "log --format=json"
-columns = ["host", "level", "message"]
-patterns = [
-    '^(?P<host>\S+) (?P<level>INFO|WARN|ERROR) (?P<message>.*)$',
-]
+[[platform.ios.commands]]
+cmd = "syslog"
+columns = ["message"]
+patterns = ['^(?P<message>.*)$']
 ```
 
 - `transport.bin` is the executable. Fixed `transport.args` are inserted before the device
@@ -250,6 +250,10 @@ patterns = [
   key. A command string is split into argv using shell quoting rules but is not run
   through a shell, so it must not repeat the transport executable. The default HDC
   commands include `shell` explicitly because they execute on the device.
+- `enabled` defaults to `true`. Set `enabled = false` on a bundled command to disable it
+  without deleting its definition; disabled commands remain in the configuration but cannot be
+  selected or executed. Empty `columns` or `patterns` inherit the bundled defaults for a matching
+  builtin command; custom commands must provide both.
 - `columns` specifies names and display order. Named captures such as `(?P<host>...)`
   populate the corresponding column; missing captures stay blank. Standard names
   are `date`, `time`, `pid`, `tid`, `uid`, `level`, `tag`, and `message`;
@@ -271,12 +275,18 @@ patterns = [
 - Switching platform or command reloads the local file or replays the recording
   preview, resetting row selection, bookmarks and column-value filters. It does not
   restart device capture or modify the recording. Paged and recording exports retain
-  their parsing-rule snapshot. Invalid rules or columns are reported in the toolbar
-  and kept in the configuration rather than silently discarded.
-- Older top-level platform tables are no longer migrated; move them under
-  `[platform.NAME]`. Legacy `device.adb_commands`/`device.hdc_commands` and
-  `adb_path`/`hdc_path` are still migrated on load and rewritten in the new shape.
-  Missing built-ins are added without overwriting edited commands or patterns.
+  their parsing-rule snapshot. Invalid columns are reported in the toolbar and kept in the
+  configuration rather than silently discarded.
+- On load, duplicate command strings within a platform, unknown transport references, and invalid
+  regexes in enabled commands make the configuration unreadable. The app runs with bundled defaults
+  for that run and blocks autosave until the user explicitly replaces the file with a backup; the
+  original configuration is preserved.
+- Legacy `LogFilter*.ini` files are not imported. Removed fields such as
+  `device.adb_commands`, `device.hdc_commands`, `device.adb_path`,
+  `device.hdc_path`, and `view.columns_visible` are ignored. Older top-level
+  platform tables are also ignored; move them under `[platform.NAME]`. Delete the
+  old configuration and restart to regenerate current defaults. Missing built-ins
+  are added without overwriting edited commands or patterns.
 
 ## Development
 

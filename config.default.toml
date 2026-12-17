@@ -5,6 +5,12 @@
 # 程序编译时嵌入本文件作为默认规则；不会自动读取工作目录中的配置。
 # 每个平台定义 transport 和一组 commands。columns 决定列名与顺序，
 # 命名捕获组填充同名列；patterns 按顺序匹配，每条正则保持一行。
+# commands 的 enabled 可省略（默认 true）；设为 false 可禁用内置命令。
+# enabled defaults to true; set it to false to disable a builtin command.
+# 内置命令的 columns/patterns 留空时继承默认值；自定义命令需自行填写。
+# Empty columns/patterns inherit bundled defaults for builtin commands.
+# 重复 cmd、未知 transport 引用、启用命令的正则错误会导致配置不可读。
+# Duplicate cmd, unknown transport refs, or invalid enabled regexes are rejected.
 # 退出程序后修改用户配置，重启生效。
 # transport 定义连接器：设备列表与采集命令都只由配置决定。
 # Connectors are data too: listing and capture use only these settings.

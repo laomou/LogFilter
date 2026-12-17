@@ -136,10 +136,10 @@ cargo run -- 路径/到/日志.txt
 
 ## 设备流式日志
 
-LogFilter 通过所选平台配置的传输方式执行命令。内置默认值包含 Android logcat
-预设（threadtime、time、radio、events、brief、内核）和 HarmonyOS hilog 预设。
-如果可执行文件不在 `PATH` 中，可在对应的 `[transport.NAME]` 表中设置 `bin`。
-在 Windows 上，应用还会为内置 adb 连接器（`bin = "adb"`）检查默认 Android Studio SDK 路径。
+LogFilter 严格按所选平台配置的命令和传输方式执行。内置默认值包含 Android
+logcat 预设和 HarmonyOS hilog 预设，但配置中可以定义任意连接器可执行文件和
+命令。`bin` 使用裸名称时，在所有平台上都通过 `PATH` 查找；需要指定
+可执行文件时请填写绝对路径。运行时不会按连接器类型自动发现路径、改写命令或回退。
 
 ## HarmonyOS 日志兼容性
 
@@ -149,7 +149,8 @@ LogFilter 通过所选平台配置的传输方式执行命令。内置默认值�
 `0x2D00`（DFX，调测框架），名称取自 OpenHarmony hilog 官方域表。
 
 默认流式预设刻意不带 `-r`：按官方 hilog 源码，`-r` 会清空设备日志缓冲区并退出，
-等于把正在采集的日志删掉。修复前保存的配置会在加载时自动迁移到安全等价命令。
+等于把正在采集的日志删掉。旧配置不会在加载时自动改写；请手动将保存的 `-r`
+预设替换为安全等价命令。
 
 内置 hdc 传输会将 **stdout** 中的 `[Fail] …` 行识别为协议错误：不写入任何数据，
 并报告失败，而不是当成普通的“会话结束”。
@@ -182,28 +183,28 @@ LogFilter 通过所选平台配置的传输方式执行命令。内置默认值�
 
 平台与连接器都由配置描述。新增设备生态通常只需修改配置：`[transport.NAME]` 说明如何枚举设备和
 启动命令，`[platform.NAME]` 拥有一个或多个命令。每个命令独立配置 `cmd`、`columns` 和有序
-`patterns`。以下缩减示例新增 AOS 连接器和日志格式（不要重复声明已有段）：
+`patterns`。以下缩减示例使用真实的第三方命令
+[`tidevice`](https://github.com/alibaba/tidevice) 流式读取 iOS 系统日志。请先安装并配对工具；
+其上游项目目前已暂停维护，并注明不支持 iOS 17。不要重复声明已有段：
 
 ```toml
-[transport.aos]
-bin = "aos"
+[transport.tidevice]
+bin = "tidevice"
 args = []
-list_args = ["devices"]
-device_flag = "-s"
-list_format = "table"
+list_args = ["list", "--one"]
+device_flag = "-u"
+list_format = "lines"
 stdout_error_prefixes = []
 list_ignore_prefixes = []
 
-[platform.aos]
-name = "AOS"
-transport = "aos"
+[platform.ios]
+name = "iOS"
+transport = "tidevice"
 
-[[platform.aos.commands]]
-cmd = "log --format=json"
-columns = ["host", "level", "message"]
-patterns = [
-    '^(?P<host>\S+) (?P<level>INFO|WARN|ERROR) (?P<message>.*)$',
-]
+[[platform.ios.commands]]
+cmd = "syslog"
+columns = ["message"]
+patterns = ['^(?P<message>.*)$']
 ```
 
 - `transport.bin` 是可执行文件。固定参数 `transport.args` 放在设备选择器之前；`list_args`
@@ -213,6 +214,9 @@ patterns = [
 - `platform.name` 是显示名称，`platform.transport` 引用一个传输键。命令字符串按 shell 引号
   规则拆成参数，但不通过 shell 执行，因此不要重复写传输可执行文件。默认 HDC 命令显式包含
   `shell`，因为它们要在设备上执行。
+- `enabled` 默认为 `true`。在内置命令上设置 `enabled = false` 可禁用它而不删除定义；
+  禁用项仍保留在配置中，但不能被选择或执行。内置命令的 `columns` 或 `patterns` 留空时会继承
+  对应默认值；自定义命令必须自行填写。
 - `columns` 指定列名和显示顺序。`(?P<host>...)` 等命名捕获填入同名列；未捕获的列留空。
   标准名称是 `date`、`time`、`pid`、`tid`、`uid`、`level`、`tag`、`message`；
   也接受旧名 `lv`/`msg`。列名使用 ASCII 字母、数字和下划线，不能以数字开头，不能重复；
@@ -227,10 +231,14 @@ patterns = [
   不执行命令，也不连接设备。
 - 切换平台或命令会重新读取本地文件或重新播放录制预览，重置行选择、书签和列值过滤；
   不会重启设备采集，也不会修改录制文件。分页和录制导出保留本次解析规则快照。
-- 正则或列配置错误会在工具栏显示具体平台和原因，不会静默删除配置中的规则。
-- 旧版顶层平台表不再迁移，请改用 `[platform.NAME]`。`device.adb_commands`/
-  `device.hdc_commands` 与 `adb_path`/`hdc_path` 仍会在加载时迁移，保存时改写为新结构。
-  缺失的内置项会自动补齐，不覆盖已编辑的命令或正则。
+- 列配置错误会在工具栏显示具体平台和原因，不会静默删除配置中的规则。
+- 加载时，同一平台内重复的 `cmd`、未知的传输引用，以及启用命令中的无效正则会使配置不可读。
+  本次运行改用内置默认值，并在用户显式替换文件前阻止自动保存；替换时会先备份原配置。
+- 不再导入旧版 `LogFilter*.ini` 文件。已移除的 `device.adb_commands`、
+  `device.hdc_commands`、`device.adb_path`、`device.hdc_path` 和
+  `view.columns_visible` 字段会被忽略。旧版顶层平台表也会被忽略，请改用
+  `[platform.NAME]`。删除旧配置并重启即可使用当前默认值重新生成配置。缺失的内置项
+  会自动补齐，不覆盖已编辑的命令或正则。
 
 ## 开发
 

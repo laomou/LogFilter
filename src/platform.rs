@@ -15,17 +15,42 @@ pub struct PlatformConfig {
 
 impl PlatformConfig {
     pub fn command(&self, cmd: &str) -> Option<&CommandConfig> {
-        self.commands.iter().find(|command| command.cmd == cmd)
+        self.commands
+            .iter()
+            .find(|command| command.enabled && command.cmd == cmd)
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CommandConfig {
     pub cmd: String,
+    /// Disabled commands stay in the file so bundled defaults do not re-add
+    /// them, but they are hidden from selection and parsing.
+    #[serde(default = "default_enabled", skip_serializing_if = "is_enabled")]
+    pub enabled: bool,
     #[serde(default)]
     pub columns: Vec<String>,
     #[serde(default)]
     pub patterns: Vec<String>,
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+fn is_enabled(enabled: &bool) -> bool {
+    *enabled
+}
+
+impl Default for CommandConfig {
+    fn default() -> Self {
+        Self {
+            cmd: String::new(),
+            enabled: true,
+            columns: Vec::new(),
+            patterns: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -47,8 +72,9 @@ impl Parser {
         selected_platform: &str,
         selected_command: &str,
     ) -> Result<Self, String> {
-        let defaults = crate::parser::default_platforms();
+        let defaults = crate::config::bundled_config();
         let builtin_kernel = defaults
+            .platforms
             .values()
             .flat_map(|platform| platform.commands.iter())
             .find(|command| command.cmd.contains("/kmsg"))
@@ -244,6 +270,7 @@ pub fn test_parser() -> Parser {
                 transport: "adb".into(),
                 commands: vec![CommandConfig {
                     cmd: "server-log".into(),
+                    enabled: true,
                     columns: vec![
                         "host".into(),
                         "level".into(),
@@ -287,6 +314,7 @@ mod tests {
     fn command(cmd: &str, columns: &[&str], patterns: &[&str]) -> CommandConfig {
         CommandConfig {
             cmd: cmd.into(),
+            enabled: true,
             columns: columns.iter().map(|value| (*value).into()).collect(),
             patterns: patterns.iter().map(|value| (*value).into()).collect(),
         }
@@ -460,7 +488,7 @@ mod tests {
 
     #[test]
     fn platform_defaults_preserve_existing_parsed_fields() {
-        let platforms = crate::parser::default_platforms();
+        let platforms = crate::config::default_platforms();
         for (selected_platform, selected_command, text) in [
             (
                 "android",
@@ -532,7 +560,7 @@ mod tests {
     #[test]
     fn platform_harmonyos_columns_split_domain_from_tag() {
         let parser = Parser::compile(
-            &crate::parser::default_platforms(),
+            &crate::config::default_platforms(),
             "harmonyos",
             "shell hilog",
         )
