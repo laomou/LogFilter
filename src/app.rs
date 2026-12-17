@@ -3973,6 +3973,26 @@ impl App {
                                         );
                                     };
 
+                                    // Capture this frame's outer row y-range directly from the
+                                    // cell Ui's max_rect (inner_rect = outer_rect - cell_margin).
+                                    // Do NOT use `row.response().rect`: in egui 0.38 `Ui::response`
+                                    // reads the *previous* pass's rect, which is `Rect::NOTHING`
+                                    // for every newly scrolled-in row during live streaming.
+                                    let mut row_y_range: Option<egui::Rangef> = None;
+                                    macro_rules! row_col {
+                                        (|$ui:ident| $body:expr) => {
+                                            row.col(|$ui| {
+                                                if row_y_range.is_none() {
+                                                    row_y_range = Some(
+                                                        ($ui.max_rect() + table_style.cell_margin)
+                                                            .y_range(),
+                                                    );
+                                                }
+                                                $body
+                                            })
+                                        };
+                                    }
+
                                     for (key, (visible, _, _)) in column_keys.iter().zip(&cols_show)
                                     {
                                         if !visible {
@@ -3980,32 +4000,32 @@ impl App {
                                         }
                                         match key.as_str() {
                                             "date" => {
-                                                row.col(|ui| {
+                                                row_col!(|ui| {
                                                     render(ui, e.date());
                                                 });
                                             }
                                             "time" => {
-                                                row.col(|ui| {
+                                                row_col!(|ui| {
                                                     render(ui, e.time());
                                                 });
                                             }
                                             "level" => {
-                                                row.col(|ui| {
+                                                row_col!(|ui| {
                                                     render(ui, &self.cell_text(e, "level"));
                                                 });
                                             }
                                             "pid" => {
-                                                row.col(|ui| {
+                                                row_col!(|ui| {
                                                     render(ui, e.pid());
                                                 });
                                             }
                                             "tid" => {
-                                                row.col(|ui| {
+                                                row_col!(|ui| {
                                                     render(ui, e.tid());
                                                 });
                                             }
                                             "uid" => {
-                                                row.col(|ui| {
+                                                row_col!(|ui| {
                                                     render(ui, e.uid());
                                                 });
                                             }
@@ -4013,7 +4033,7 @@ impl App {
                                                 // Render a plain (non-interactive) label so the *cell*
                                                 // keeps the pointer hover — an inner Sense::click label
                                                 // would steal it and kill the row-hover highlight.
-                                                let (_, resp) = row.col(|ui| {
+                                                let (_, resp) = row_col!(|ui| {
                                                     if use_highlight {
                                                         let job = build_highlighted(
                                                             e.tag(),
@@ -4039,7 +4059,7 @@ impl App {
                                                 }
                                             }
                                             "bookmark" => {
-                                                row.col(|ui| {
+                                                row_col!(|ui| {
                                                     if is_bookmarked {
                                                         ui.add(egui::Label::new(
                                                             egui::RichText::new("★")
@@ -4052,7 +4072,7 @@ impl App {
                                                 });
                                             }
                                             "message" => {
-                                                let (_, resp) = row.col(|ui| {
+                                                let (_, resp) = row_col!(|ui| {
                                                     if use_highlight {
                                                         let job = build_highlighted(
                                                             e.message(),
@@ -4107,7 +4127,7 @@ impl App {
                                             }
                                             _ => {
                                                 let (_, response) =
-                                                    row.col(|ui| render(ui, e.field(key)));
+                                                    row_col!(|ui| render(ui, e.field(key)));
                                                 response.context_menu(|ui| {
                                                     if ui.button(tr!("copy_cell")).clicked() {
                                                         copy_cell_text =
@@ -4120,12 +4140,14 @@ impl App {
                                     }
 
                                     let response = row.response();
-                                    gutter_rows.push(GutterRow {
-                                        row_idx,
-                                        line_no: e.line_no,
-                                        selected: is_selected,
-                                        y_range: response.rect.y_range(),
-                                    });
+                                    if let Some(y_range) = row_y_range {
+                                        gutter_rows.push(GutterRow {
+                                            row_idx,
+                                            line_no: e.line_no,
+                                            selected: is_selected,
+                                            y_range,
+                                        });
+                                    }
                                     if response.clicked() {
                                         clicked_row = Some(row_idx);
                                     }
@@ -6007,6 +6029,92 @@ mod ui_tests {
             "mouse-wheel scrolling over the gutter should scroll the table (before={before_scroll}, after={})",
             h.state().last_table_scroll_offset_y
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fixed_gutter_paints_line_numbers_on_every_streaming_frame() {
+        fn collect_row_texts(
+            shape: &egui::epaint::Shape,
+            gutter: egui::Rect,
+            gutter_nums: &mut Vec<(u64, f32)>,
+            table_msgs: &mut Vec<(u64, f32)>,
+        ) {
+            match shape {
+                egui::epaint::Shape::Vec(shapes) => {
+                    for child in shapes {
+                        collect_row_texts(child, gutter, gutter_nums, table_msgs);
+                    }
+                }
+                egui::epaint::Shape::Text(text) => {
+                    let s = text.galley.text();
+                    if gutter.contains(text.pos) {
+                        if let Ok(n) = s.parse::<u64>() {
+                            gutter_nums.push((n, text.pos.y));
+                        }
+                    } else if let Some(rest) = s.strip_prefix("msg ") {
+                        if let Ok(n) = rest.parse::<u64>() {
+                            table_msgs.push((n, text.pos.y));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1350.0, 720.0))
+            .with_step_dt(1.0 / 60.0)
+            .with_max_steps(20)
+            .with_accessibility_check(false)
+            .build_eframe(|cc| App::new_for_test(&cc.egui_ctx));
+        h.run();
+
+        h.state_mut().cfg.transports.get_mut("adb").unwrap().bin = "/bin/sh".into();
+        h.state_mut().selected_cmd = r#"-c 'i=1; while [ $i -le 3000 ]; do echo "12-05 10:30:00.123 1234 5678 I MyApp: msg $i"; i=$((i+1)); done'"#.into();
+        h.state_mut().run_session();
+
+        let mut checked_streaming_frames = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            h.step();
+            let Some(gutter) = h.state().last_gutter_rect else {
+                continue;
+            };
+            let mut gutter_nums = Vec::new();
+            let mut table_msgs = Vec::new();
+            for clipped in &h.output().shapes {
+                collect_row_texts(&clipped.shape, gutter, &mut gutter_nums, &mut table_msgs);
+            }
+            if !table_msgs.is_empty() {
+                checked_streaming_frames += 1;
+                assert_eq!(
+                    gutter_nums.len(),
+                    table_msgs.len(),
+                    "every visible table row must have a line number painted on the same frame"
+                );
+                for ((g_no, g_y), (t_no, t_y)) in gutter_nums.iter().zip(&table_msgs) {
+                    assert_eq!(g_no, t_no, "gutter line number must match the table row");
+                    assert!(
+                        (g_y - t_y).abs() <= 4.0,
+                        "gutter y ({g_y}) must stay aligned with table row y ({t_y}) for line {g_no}"
+                    );
+                }
+            }
+            let done = {
+                let m = h.state().model.read_recover();
+                m.entries.len() == 3000 && m.filtered.len() == 3000
+            };
+            if done && checked_streaming_frames >= 3 {
+                break;
+            }
+        }
+        assert!(
+            checked_streaming_frames >= 3,
+            "expected multiple streaming frames, saw {checked_streaming_frames}"
+        );
+        h.state_mut().stop_session();
     }
 
     #[test]
