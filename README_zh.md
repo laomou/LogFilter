@@ -73,7 +73,7 @@ min_free_mib = 1024
 cargo install logfilter
 ```
 
-或从 [releases 页面](https://github.com/laomou/LogFilter/releases) 下载 Windows / Linux / macOS 预编译包。
+或从 [releases 页面](https://github.com/laomou/LogFilter/releases) 下载 Windows / Linux 预编译程序，或包含 `.app` 的 macOS 压缩包。
 
 ## 构建
 

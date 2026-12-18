@@ -16,18 +16,26 @@ jobs:
             os: ubuntu-24.04
             bin: logfilter
             name: logfilter-linux-x64
+            package: binary
+            artifact: logfilter-linux-x64
           - target: x86_64-pc-windows-gnu
             os: ubuntu-24.04
             bin: logfilter.exe
             name: logfilter-windows-x64.exe
+            package: binary
+            artifact: logfilter-windows-x64.exe
           - target: aarch64-apple-darwin
             os: macos-latest
             bin: logfilter
             name: logfilter-macos-arm64
+            package: macos
+            artifact: logfilter-macos-arm64.zip
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-15-intel
             bin: logfilter
             name: logfilter-macos-x64
+            package: macos
+            artifact: logfilter-macos-x64.zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
@@ -45,14 +53,19 @@ jobs:
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
 
+      - name: Package macOS app
+        if: matrix.package == 'macos'
+        run: scripts/package-macos.sh "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${GITHUB_REF_NAME#v}" "${{ matrix.artifact }}"
+
       - name: Rename binary
+        if: matrix.package != 'macos'
         run: mv target/${{ matrix.target }}/release/${{ matrix.bin }} ${{ matrix.name }}
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.name }}
-          path: ${{ matrix.name }}
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}
           if-no-files-found: error
 
   publish-release:
