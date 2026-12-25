@@ -27,6 +27,14 @@ output_dir=$(cd "$(dirname "$output")" && pwd)
 output="$output_dir/$(basename "$output")"
 
 bundle_version=${version%%[-+]*}
+if [[ "$binary" == *aarch64* || "$binary" == *arm64* ]]; then
+    min_macos="11.0"
+elif [[ $(uname -s) == Darwin ]] && lipo -archs "$binary" 2>/dev/null | grep -qw arm64; then
+    min_macos="11.0"
+else
+    min_macos="10.15"
+fi
+
 tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/logfilter-macos.XXXXXX")
 trap 'rm -rf "$tmp_dir"' EXIT
 
@@ -34,10 +42,13 @@ app="$tmp_dir/LogFilter.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 755 "$binary" "$app/Contents/MacOS/logfilter"
 cp "$repo_root/assets/icon.icns" "$app/Contents/Resources/icon.icns"
-sed "s/@VERSION@/$bundle_version/g" \
+sed \
+    -e "s/@VERSION@/$bundle_version/g" \
+    -e "s/@MIN_MACOS@/$min_macos/g" \
     "$repo_root/packaging/macos/Info.plist" > "$app/Contents/Info.plist"
 
 if [[ $(uname -s) == Darwin ]]; then
+    codesign --force --deep --sign - "$app"
     (
         cd "$tmp_dir"
         ditto -c -k --sequesterRsrc --keepParent LogFilter.app "$output"

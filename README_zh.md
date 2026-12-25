@@ -75,6 +75,8 @@ cargo install logfilter
 
 或从 [releases 页面](https://github.com/laomou/LogFilter/releases) 下载 Windows / Linux 预编译程序，或包含 `.app` 的 macOS 压缩包。
 
+> **macOS 提示：** 发布包中的 `.app` 使用本地 ad-hoc 签名，未经过 Apple 公证（Notarization）。首次打开时请右键 `LogFilter.app` → **打开**，或先执行 `xattr -dr com.apple.quarantine /path/to/LogFilter.app`。
+
 ## 构建
 
 安装最新的 Rust 工具链，然后运行：

@@ -2,6 +2,7 @@
 name = "logfilter"
 version = "0.6.0"
 edition = "2021"
+rust-version = "1.95"
 description = "Desktop viewer/filter for Android (logcat) and HarmonyOS (hilog) logs"
 license = "Apache-2.0"
 repository = "https://github.com/laomou/LogFilter"
@@ -9,6 +10,14 @@ homepage = "https://github.com/laomou/LogFilter"
 readme = "README.md"
 keywords = ["logcat", "adb", "hilog", "android", "harmonyos"]
 categories = ["gui", "development-tools::debugging"]
+exclude = [
+    "/.cargo",
+    "/.github",
+    "/GLOSSARY.md",
+    "/assets/icon.icns",
+    "/packaging",
+    "/scripts",
+]
 
 [dependencies]
 eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
@@ -30,7 +39,6 @@ shlex = "1"
 egui-i18n = "0.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-ttf-parser = "0.20"
 image = { version = "0.25", default-features = false, features = ["ico", "png"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 

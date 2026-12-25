@@ -87,6 +87,8 @@ cargo install logfilter
 
 Or download a prebuilt binary for Windows / Linux, or a zipped `.app` bundle for macOS, from the [releases page](https://github.com/laomou/LogFilter/releases).
 
+> **macOS note:** Release `.app` bundles are ad-hoc signed rather than notarized with an Apple Developer ID. On first launch, right-click `LogFilter.app` → **Open**, or run `xattr -dr com.apple.quarantine /path/to/LogFilter.app`.
+
 ## Build
 
 Install a recent Rust toolchain, then run:
