@@ -1,12 +1,12 @@
 use crate::model::EncodingChoice;
-use crossbeam_channel::Sender;
 use encoding_rs::{CoderResult, Decoder, Encoding};
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::SystemTime;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FileIdentity {
@@ -300,7 +300,7 @@ fn is_high_surrogate(enc: &'static Encoding, unit: &[u8]) -> bool {
 /// lines and allocation failures return `Err` so the UI reports a partial load.
 pub fn send_utf8_lines(
     file: File,
-    tx: Sender<(u64, String)>,
+    tx: LineSender,
     epoch: u64,
     source_epoch: Arc<AtomicU64>,
     hold_partial_tail: bool,
@@ -319,7 +319,7 @@ pub fn send_utf8_lines(
 
 pub fn send_decoded_lines(
     mut file: File,
-    tx: Sender<(u64, String)>,
+    tx: LineSender,
     epoch: u64,
     source_epoch: Arc<AtomicU64>,
     choice: EncodingChoice,
@@ -396,7 +396,7 @@ fn sniff_utf8_prefix(file: &mut File) -> std::io::Result<Utf8Prefix> {
 
 fn send_decoded_lines_with_enc(
     file: File,
-    tx: Sender<(u64, String)>,
+    tx: LineSender,
     epoch: u64,
     source_epoch: Arc<AtomicU64>,
     enc: &'static Encoding,
@@ -571,7 +571,7 @@ pub fn read_appended(
     path: &Path,
     offset: u64,
     enc: &'static Encoding,
-    tx: &Sender<(u64, String)>,
+    tx: &LineSender,
     epoch: u64,
 ) -> std::io::Result<Appended> {
     read_appended_checked(
@@ -591,7 +591,7 @@ pub(crate) fn read_appended_checked(
     path: &Path,
     offset: u64,
     enc: &'static Encoding,
-    tx: &Sender<(u64, String)>,
+    tx: &LineSender,
     epoch: u64,
     expected_identity: Option<FileIdentity>,
     anchor: &[u8],
@@ -619,7 +619,7 @@ fn read_appended_with_budget(
     path: &Path,
     offset: u64,
     enc: &'static Encoding,
-    tx: &Sender<(u64, String)>,
+    tx: &LineSender,
     epoch: u64,
     expected_identity: Option<FileIdentity>,
     anchor: &[u8],
@@ -1000,51 +1000,278 @@ pub(crate) fn same_file(a: &File, b: &File) -> std::io::Result<bool> {
 /// their own backpressure instead: a fast disk read must not queue the whole file
 /// as Strings ahead of the slower parse/append step.
 pub(crate) const MAX_QUEUED_LINES: usize = 8192;
-/// Bound queued text to 256 MiB. Tail reads can expand while decoding UTF-16
-/// or legacy encodings, so reserve twice the maximum 64 MiB raw tail-read budget
-/// for each queued line. This conservative count-derived ceiling avoids needing
-/// a separate permit to travel through every existing channel consumer.
+/// Bound queued text to 256 MiB while still allowing up to `MAX_QUEUED_LINES`
+/// ordinary rows to buffer ahead of the ingest thread so 512-line batching stays
+/// full without busy-spinning.
 pub(crate) const MAX_QUEUED_BYTES: usize = 256 * 1024 * 1024;
-const MAX_QUEUED_LINE_BYTES: usize = 2 * MAX_TAIL_READ as usize;
 
-pub(crate) fn max_queued_lines_by_memory() -> usize {
-    MAX_QUEUED_LINES.min((MAX_QUEUED_BYTES / MAX_QUEUED_LINE_BYTES).max(1))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineRecvTimeoutError {
+    Timeout,
+    Disconnected,
 }
 
-/// Hand a line to the ingest side, waiting while it is already too far behind.
-///
-/// The count ceiling is deliberately derived from the maximum permitted line
-/// size, so the queued string payload is bounded by MAX_QUEUED_BYTES regardless
-/// of the mix of short and long rows. The independent line ceiling remains in
-/// place for workloads made of tiny rows.
-///
-/// Returns false when the receiver is gone.
-fn send_throttled(tx: &Sender<(u64, String)>, epoch: u64, line: String) -> bool {
-    // Bounded channels are used by small, synchronous tests; production's local
-    // file channel is unbounded and needs this explicit backpressure.
-    if tx.capacity().is_some() {
-        return tx.send((epoch, line)).is_ok();
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineRecvError {
+    Disconnected,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineTryRecvError {
+    Empty,
+    Disconnected,
+}
+
+struct LineQueue {
+    items: VecDeque<(u64, String)>,
+    queued_bytes: usize,
+    senders: usize,
+    receiver_alive: bool,
+}
+
+struct LineChannelState {
+    queue: Mutex<LineQueue>,
+    not_full: Condvar,
+    not_empty: Condvar,
+    max_lines: usize,
+    max_bytes: usize,
+}
+
+/// Sender half of the local-file line channel bounded by both line count and
+/// queued string bytes. Blocks on a Condvar instead of busy-spinning.
+pub struct LineSender {
+    state: Arc<LineChannelState>,
+}
+
+/// Receiver half of the local-file line channel.
+pub struct LineReceiver {
+    state: Arc<LineChannelState>,
+}
+
+/// Create the production local-file line channel bounded by `MAX_QUEUED_LINES`
+/// and `MAX_QUEUED_BYTES`.
+pub(crate) fn file_line_channel() -> (LineSender, LineReceiver) {
+    line_channel(MAX_QUEUED_LINES, MAX_QUEUED_BYTES)
+}
+
+/// Create a byte- and line-bounded channel with explicit limits.
+pub(crate) fn line_channel(max_lines: usize, max_bytes: usize) -> (LineSender, LineReceiver) {
+    let state = Arc::new(LineChannelState {
+        queue: Mutex::new(LineQueue {
+            items: VecDeque::new(),
+            queued_bytes: 0,
+            senders: 1,
+            receiver_alive: true,
+        }),
+        not_full: Condvar::new(),
+        not_empty: Condvar::new(),
+        max_lines: max_lines.max(1),
+        max_bytes: max_bytes.max(1),
+    });
+    (
+        LineSender {
+            state: Arc::clone(&state),
+        },
+        LineReceiver { state },
+    )
+}
+
+impl Clone for LineSender {
+    fn clone(&self) -> Self {
+        let mut guard = self.state.queue.lock().unwrap_or_else(|e| e.into_inner());
+        guard.senders += 1;
+        drop(guard);
+        Self {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl Drop for LineSender {
+    fn drop(&mut self) {
+        let mut guard = self.state.queue.lock().unwrap_or_else(|e| e.into_inner());
+        guard.senders = guard.senders.saturating_sub(1);
+        if guard.senders == 0 {
+            self.state.not_empty.notify_all();
+        }
+    }
+}
+
+impl LineSender {
+    /// Enqueue a line, blocking until both line-count and byte budgets allow it.
+    /// A single line larger than `max_bytes` is still accepted when the queue is
+    /// empty so forward progress is never wedged. Returns false if the receiver
+    /// has been dropped.
+    pub fn send_line(&self, epoch: u64, line: String) -> bool {
+        let line_bytes = line.len();
+        let mut guard = self.state.queue.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.receiver_alive
+            && (guard.items.len() >= self.state.max_lines
+                || (!guard.items.is_empty()
+                    && guard.queued_bytes.saturating_add(line_bytes) > self.state.max_bytes))
+        {
+            guard = self
+                .state
+                .not_full
+                .wait(guard)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+        if !guard.receiver_alive {
+            return false;
+        }
+        guard.queued_bytes = guard.queued_bytes.saturating_add(line_bytes);
+        guard.items.push_back((epoch, line));
+        self.state.not_empty.notify_one();
+        true
     }
 
-    // Multiple reload workers may overlap briefly. Serialize only the len-check
-    // + send pair so they cannot all observe spare capacity and exceed the
-    // conservative byte-derived ceiling together.
-    static SEND_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let message = (epoch, line);
-    loop {
-        let gate = SEND_GATE.lock().unwrap_or_else(|error| error.into_inner());
-        if tx.len() < max_queued_lines_by_memory() {
-            return tx.send(message).is_ok();
+    #[cfg(test)]
+    pub fn send(&self, item: (u64, String)) -> Result<(), (u64, String)> {
+        if self.send_line(item.0, item.1) {
+            Ok(())
+        } else {
+            Err((0, String::new()))
         }
-        drop(gate);
-        std::thread::yield_now();
     }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.state
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .items
+            .is_empty()
+    }
+}
+
+impl Drop for LineReceiver {
+    fn drop(&mut self) {
+        let mut guard = self.state.queue.lock().unwrap_or_else(|e| e.into_inner());
+        guard.receiver_alive = false;
+        guard.items.clear();
+        guard.queued_bytes = 0;
+        self.state.not_full.notify_all();
+    }
+}
+
+impl LineReceiver {
+    fn pop_locked(&self, guard: &mut LineQueue) -> Option<(u64, String)> {
+        let item = guard.items.pop_front()?;
+        guard.queued_bytes = guard.queued_bytes.saturating_sub(item.1.len());
+        self.state.not_full.notify_all();
+        Some(item)
+    }
+
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<(u64, String), LineRecvTimeoutError> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.state.queue.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(item) = self.pop_locked(&mut guard) {
+                return Ok(item);
+            }
+            if guard.senders == 0 {
+                return Err(LineRecvTimeoutError::Disconnected);
+            }
+            let remain = deadline.saturating_duration_since(Instant::now());
+            if remain.is_zero() {
+                return Err(LineRecvTimeoutError::Timeout);
+            }
+            let (next, _) = self
+                .state
+                .not_empty
+                .wait_timeout(guard, remain)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn recv(&self) -> Result<(u64, String), LineRecvError> {
+        let mut guard = self.state.queue.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(item) = self.pop_locked(&mut guard) {
+                return Ok(item);
+            }
+            if guard.senders == 0 {
+                return Err(LineRecvError::Disconnected);
+            }
+            guard = self
+                .state
+                .not_empty
+                .wait(guard)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.state
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .items
+            .is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn try_recv(&self) -> Result<(u64, String), LineTryRecvError> {
+        let mut guard = self.state.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(item) = self.pop_locked(&mut guard) {
+            Ok(item)
+        } else if guard.senders == 0 {
+            Err(LineTryRecvError::Disconnected)
+        } else {
+            Err(LineTryRecvError::Empty)
+        }
+    }
+
+    #[cfg(test)]
+    pub fn try_iter(&self) -> impl Iterator<Item = (u64, String)> + '_ {
+        std::iter::from_fn(|| self.try_recv().ok())
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.state
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .items
+            .len()
+    }
+
+    #[cfg(test)]
+    pub fn queued_bytes(&self) -> usize {
+        self.state
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queued_bytes
+    }
+}
+
+/// Hand a line to the ingest side, waiting on the channel's Condvar while the
+/// queue is at either its line-count or byte ceiling.
+///
+/// Returns false when the receiver is gone.
+fn send_throttled(tx: &LineSender, epoch: u64, line: String) -> bool {
+    tx.send_line(epoch, line)
 }
 
 pub fn pick_local_encoding(locale: &str) -> &'static Encoding {
-    let low = locale.to_lowercase();
+    let low = locale.to_ascii_lowercase();
     if low.starts_with("zh") {
-        encoding_rs::GBK
+        let is_traditional = low
+            .split(['-', '_', '.', '@'])
+            .any(|part| matches!(part, "tw" | "hk" | "mo" | "hant"));
+        if is_traditional {
+            encoding_rs::BIG5
+        } else {
+            encoding_rs::GBK
+        }
     } else if low.starts_with("ja") {
         encoding_rs::SHIFT_JIS
     } else if low.starts_with("ko") {
@@ -1217,7 +1444,7 @@ mod tests {
             file.set_len(100 * 1024 * 1024).unwrap();
         }
         for local in [false, true] {
-            let (tx, rx) = crossbeam_channel::unbounded();
+            let (tx, rx) = file_line_channel();
             let file = File::open(&path).unwrap();
             let epoch = Arc::new(AtomicU64::new(1));
             let result = if local {
@@ -1239,24 +1466,51 @@ mod tests {
 
     #[test]
     fn throttled_send_returns_when_the_receiver_is_gone() {
-        let (tx, rx) = crossbeam_channel::bounded(1);
+        let (tx, rx) = line_channel(1, MAX_QUEUED_BYTES);
         tx.send((0, String::new())).unwrap();
         drop(rx);
         assert!(!send_throttled(&tx, 1, "line".into()));
     }
 
     #[test]
-    fn queued_line_limit_is_bounded_by_the_byte_budget() {
-        assert_eq!(MAX_QUEUED_BYTES, 256 * 1024 * 1024);
-        assert_eq!(max_queued_lines_by_memory(), 2);
-        assert!(max_queued_lines_by_memory() <= MAX_QUEUED_LINES);
-        assert!(max_queued_lines_by_memory() * MAX_QUEUED_LINE_BYTES <= MAX_QUEUED_BYTES);
+    fn line_channel_enforces_byte_budget_while_allowing_full_batches_of_short_lines() {
+        // Short lines should queue well past a single 512-line ingest batch.
+        let (tx, rx) = file_line_channel();
+        for i in 0..1024 {
+            assert!(tx.send_line(1, format!("short line {i}")));
+        }
+        assert_eq!(rx.len(), 1024);
+        drop(rx);
+
+        // Large lines must park at the byte cap even when max_lines is high,
+        // and dropping the receiver must wake the parked sender promptly.
+        let (tx, rx) = line_channel(MAX_QUEUED_LINES, 1024);
+        assert!(tx.send_line(1, "a".repeat(600)));
+        assert_eq!(rx.queued_bytes(), 600);
+        let parked_tx = tx.clone();
+        let sender = std::thread::spawn(move || parked_tx.send_line(1, "b".repeat(600)));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            rx.len(),
+            1,
+            "second 600-byte line must block while 600 + 600 > 1024"
+        );
+        drop(rx);
+        assert!(
+            !sender.join().unwrap(),
+            "dropping receiver must wake parked sender with false"
+        );
     }
 
     #[test]
     fn pick_local_encoding_maps_locales() {
         assert_eq!(pick_local_encoding("zh-CN").name(), "GBK");
-        assert_eq!(pick_local_encoding("zh_TW.UTF-8").name(), "GBK");
+        assert_eq!(pick_local_encoding("zh_SG.UTF-8").name(), "GBK");
+        assert_eq!(pick_local_encoding("zh-Hans").name(), "GBK");
+        assert_eq!(pick_local_encoding("zh_TW.UTF-8").name(), "Big5");
+        assert_eq!(pick_local_encoding("zh-HK").name(), "Big5");
+        assert_eq!(pick_local_encoding("zh-MO").name(), "Big5");
+        assert_eq!(pick_local_encoding("zh-Hant").name(), "Big5");
         assert_eq!(pick_local_encoding("ja_JP").name(), "Shift_JIS");
         assert_eq!(pick_local_encoding("ko_KR").name(), "EUC-KR");
         assert_eq!(pick_local_encoding("en-US").name(), "windows-1252");
@@ -1276,7 +1530,7 @@ mod tests {
             f.write_all(&bom).unwrap();
             f.write_all(&text).unwrap();
         }
-        let (tx, rx) = crossbeam_channel::bounded(16);
+        let (tx, rx) = line_channel(16, MAX_QUEUED_BYTES);
         let epoch = Arc::new(AtomicU64::new(1));
         let file = std::fs::File::open(&tmp).unwrap();
         // BOM sniffing must retain the buffered prefix so UTF-16 content is
@@ -1308,7 +1562,7 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             std::fs::write(&path, encode("\u{feff}first\n")).unwrap();
-            let (tx, rx) = crossbeam_channel::unbounded();
+            let (tx, rx) = file_line_channel();
             let source_epoch = Arc::new(AtomicU64::new(1));
             let tail = send_decoded_lines(
                 File::open(&path).unwrap(),
@@ -1367,7 +1621,7 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             std::fs::write(&path, encode("\u{feff}first\npartial")).unwrap();
-            let (tx, rx) = crossbeam_channel::unbounded();
+            let (tx, rx) = file_line_channel();
             let tail = send_decoded_lines(
                 File::open(&path).unwrap(),
                 tx.clone(),
@@ -1415,7 +1669,7 @@ mod tests {
                 writeln!(f, "line {i}").unwrap();
             }
         }
-        let (tx, rx) = crossbeam_channel::bounded(2048);
+        let (tx, rx) = line_channel(2048, MAX_QUEUED_BYTES);
         let epoch = Arc::new(AtomicU64::new(1));
         // Immediately bump epoch so the reader sees a mismatch after first line
         epoch.store(2, std::sync::atomic::Ordering::Release);
@@ -1434,7 +1688,7 @@ mod tests {
         std::fs::write(&tmp, b"first\n\r").unwrap();
 
         let read_lines = |decoded: bool| {
-            let (tx, rx) = crossbeam_channel::bounded(16);
+            let (tx, rx) = line_channel(16, MAX_QUEUED_BYTES);
             let epoch = Arc::new(AtomicU64::new(1));
             let file = std::fs::File::open(&tmp).unwrap();
             if decoded {
@@ -1461,7 +1715,7 @@ mod tests {
         let (encoded, _, _) = encoding_rs::GBK.encode(&line);
         std::fs::write(&tmp, encoded.as_ref()).unwrap();
 
-        let (tx, rx) = crossbeam_channel::bounded(4);
+        let (tx, rx) = line_channel(4, MAX_QUEUED_BYTES);
         let epoch = Arc::new(AtomicU64::new(1));
         let file = std::fs::File::open(&tmp).unwrap();
         send_decoded_lines_with_enc(file, tx, 1, epoch, encoding_rs::GBK, false).unwrap();
@@ -1479,7 +1733,7 @@ mod tests {
             bytes.len()
         ));
         std::fs::write(&tmp, bytes).unwrap();
-        let (tx, rx) = crossbeam_channel::bounded(64);
+        let (tx, rx) = line_channel(64, MAX_QUEUED_BYTES);
         let epoch = Arc::new(AtomicU64::new(1));
         let file = std::fs::File::open(&tmp).unwrap();
         send_decoded_lines(file, tx, 1, epoch, EncodingChoice::Local, false).unwrap();
@@ -1572,7 +1826,7 @@ mod tests {
         // the offset does not advance past it, so it's picked up once completed.
         let tmp = unique_tmp("append");
         std::fs::write(&tmp, b"one\ntwo\n").unwrap();
-        let (tx, rx) = crossbeam_channel::bounded(16);
+        let (tx, rx) = line_channel(16, MAX_QUEUED_BYTES);
 
         let a = read_appended(&tmp, 0, encoding_rs::UTF_8, &tx, 1).unwrap();
         assert!(!a.truncated);
@@ -1615,7 +1869,7 @@ mod tests {
         let initial = enc16("one\ntwo\n"); // 16 bytes
         std::fs::write(&tmp, &initial).unwrap();
         let off0 = initial.len() as u64;
-        let (tx, rx) = crossbeam_channel::bounded(16);
+        let (tx, rx) = line_channel(16, MAX_QUEUED_BYTES);
 
         // Append a complete line plus a partial one (no newline yet).
         {
@@ -1650,7 +1904,7 @@ mod tests {
     fn read_appended_reports_truncation() {
         let tmp = unique_tmp("trunc");
         std::fs::write(&tmp, b"aaaa\nbbbb\n").unwrap(); // 10 bytes
-        let (tx, _rx) = crossbeam_channel::bounded(16);
+        let (tx, _rx) = line_channel(16, MAX_QUEUED_BYTES);
         // Pretend we'd already consumed 10 bytes, then the file shrinks.
         std::fs::write(&tmp, b"x\n").unwrap(); // now 2 bytes < 10
         let a = read_appended(&tmp, 10, encoding_rs::UTF_8, &tx, 1).unwrap();
@@ -1664,7 +1918,7 @@ mod tests {
         let tmp = unique_tmp("partial_initial");
         std::fs::write(&tmp, b"partial").unwrap();
 
-        let (tx, rx) = crossbeam_channel::bounded(16);
+        let (tx, rx) = line_channel(16, MAX_QUEUED_BYTES);
         let epoch = Arc::new(AtomicU64::new(1));
         let tail = send_utf8_lines(
             std::fs::File::open(&tmp).unwrap(),
@@ -1696,7 +1950,7 @@ mod tests {
         assert!(file_changed_since(&tmp, loaded_len, modified, identity).unwrap());
 
         // The reload sees the original prefix and appended suffix as one row.
-        let (tx, rx) = crossbeam_channel::bounded(16);
+        let (tx, rx) = line_channel(16, MAX_QUEUED_BYTES);
         let _tail =
             send_utf8_lines(std::fs::File::open(&tmp).unwrap(), tx, 1, epoch, false).unwrap();
         assert_eq!(
@@ -1713,7 +1967,7 @@ mod tests {
         let initial = b"old file contents\n";
         std::fs::write(&tmp, initial).unwrap();
 
-        let (tx, _rx) = crossbeam_channel::bounded(16);
+        let (tx, _rx) = line_channel(16, MAX_QUEUED_BYTES);
         let epoch = Arc::new(AtomicU64::new(1));
         let tail = send_utf8_lines(
             std::fs::File::open(&tmp).unwrap(),
@@ -1759,7 +2013,7 @@ mod tests {
         // and the next appended row would be a mid-line splice.
         let tmp = unique_tmp("anchor_regrow");
         std::fs::write(&tmp, b"one\ntwo\nthree\n").unwrap();
-        let (tx, _rx) = crossbeam_channel::bounded(16);
+        let (tx, _rx) = line_channel(16, MAX_QUEUED_BYTES);
         let first = read_appended(&tmp, 0, encoding_rs::UTF_8, &tx, 1).unwrap();
         assert!(!first.truncated);
         assert_eq!(first.offset, 14);
@@ -1795,7 +2049,7 @@ mod tests {
         // content proves the prefix changed.
         let tmp = unique_tmp("anchor_same_len");
         std::fs::write(&tmp, b"alpha\nbeta\n").unwrap();
-        let (tx, _rx) = crossbeam_channel::bounded(16);
+        let (tx, _rx) = line_channel(16, MAX_QUEUED_BYTES);
         let first = read_appended(&tmp, 0, encoding_rs::UTF_8, &tx, 1).unwrap();
         let anchor = tail_anchor(&tmp, first.offset);
 
@@ -1823,7 +2077,7 @@ mod tests {
     fn appended_data_keeps_the_anchor_check_quiet() {
         let tmp = unique_tmp("anchor_append");
         std::fs::write(&tmp, b"first\n").unwrap();
-        let (tx, _rx) = crossbeam_channel::bounded(16);
+        let (tx, _rx) = line_channel(16, MAX_QUEUED_BYTES);
         let first = read_appended(&tmp, 0, encoding_rs::UTF_8, &tx, 1).unwrap();
         let anchor = tail_anchor(&tmp, first.offset);
 
@@ -1855,7 +2109,7 @@ mod tests {
         // the line's first bytes.
         let tmp = unique_tmp("tail_bom");
         std::fs::write(&tmp, b"start\n").unwrap();
-        let (tx, rx) = crossbeam_channel::bounded(16);
+        let (tx, rx) = line_channel(16, MAX_QUEUED_BYTES);
 
         // windows-1252 (the "Local" fallback): FF FE are ordinary characters here,
         // not a UTF-16LE BOM.
@@ -1887,7 +2141,7 @@ mod tests {
     fn read_appended_no_growth_is_noop() {
         let tmp = unique_tmp("nogrow");
         std::fs::write(&tmp, b"a\nb\n").unwrap();
-        let (tx, rx) = crossbeam_channel::bounded(16);
+        let (tx, rx) = line_channel(16, MAX_QUEUED_BYTES);
         let a = read_appended(&tmp, 4, encoding_rs::UTF_8, &tx, 1).unwrap();
         assert!(!a.truncated);
         assert_eq!(a.offset, 4);
@@ -1900,7 +2154,7 @@ mod tests {
         let tmp = unique_tmp("gbk_tail");
         let (gbk, _, _) = encoding_rs::GBK.encode("日志\n");
         std::fs::write(&tmp, gbk.as_ref()).unwrap();
-        let (tx, rx) = crossbeam_channel::bounded(16);
+        let (tx, rx) = line_channel(16, MAX_QUEUED_BYTES);
         let a = read_appended(&tmp, 0, encoding_rs::GBK, &tx, 9).unwrap();
         assert!(!a.truncated);
         let got: Vec<(u64, String)> = rx.try_iter().collect();
@@ -1912,7 +2166,7 @@ mod tests {
     fn send_utf8_lines_returns_append_tail_with_byte_offset() {
         let tmp = unique_tmp("tail_utf8");
         std::fs::write(&tmp, b"hello\nworld\n").unwrap(); // 12 bytes
-        let (tx, _rx) = crossbeam_channel::bounded(16);
+        let (tx, _rx) = line_channel(16, MAX_QUEUED_BYTES);
         let epoch = Arc::new(AtomicU64::new(1));
         let file = std::fs::File::open(&tmp).unwrap();
         let tail = send_utf8_lines(file, tx, 1, epoch, false).unwrap();
@@ -1959,7 +2213,7 @@ mod tests {
             sniff_utf8_prefix(&mut File::open(&tmp).unwrap()).unwrap(),
             Utf8Prefix::NotUtf8
         ));
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = file_line_channel();
         let tail = send_decoded_lines_with_enc(
             File::open(&tmp).unwrap(),
             tx,
@@ -1984,7 +2238,7 @@ mod tests {
         // the status bar would show the sniffed encoding.
         let tmp = unique_tmp("local_reports");
         std::fs::write(&tmp, "中文 abc\n".as_bytes()).unwrap();
-        let (tx, _rx) = crossbeam_channel::bounded(16);
+        let (tx, _rx) = line_channel(16, MAX_QUEUED_BYTES);
         let epoch = Arc::new(AtomicU64::new(1));
         let file = std::fs::File::open(&tmp).unwrap();
         let tail = send_decoded_lines(file, tx, 1, epoch, EncodingChoice::Local, false).unwrap();
@@ -2001,7 +2255,7 @@ mod tests {
         let tmp = unique_tmp("hold_partial_tail");
         std::fs::write(&tmp, "first\nsecond\npartial".as_bytes()).unwrap();
 
-        let (tx, rx) = crossbeam_channel::bounded(16);
+        let (tx, rx) = line_channel(16, MAX_QUEUED_BYTES);
         let epoch = Arc::new(AtomicU64::new(1));
         let tail = send_utf8_lines(
             File::open(&tmp).unwrap(),
@@ -2048,7 +2302,7 @@ mod tests {
         // and returns ReloadOnChange, not an append tail.
         let tmp = unique_tmp("reload_arming");
         std::fs::write(&tmp, "a\nb".as_bytes()).unwrap();
-        let (tx, rx) = crossbeam_channel::bounded(16);
+        let (tx, rx) = line_channel(16, MAX_QUEUED_BYTES);
         let tail = send_utf8_lines(
             File::open(&tmp).unwrap(),
             tx,
@@ -2077,9 +2331,7 @@ mod tests {
 
     /// Drain `rx` on a helper thread so a bounded channel cannot deadlock the
     /// reader under test; returns the received lines in order.
-    fn collect_lines(
-        rx: crossbeam_channel::Receiver<(u64, String)>,
-    ) -> std::thread::JoinHandle<Vec<String>> {
+    fn collect_lines(rx: LineReceiver) -> std::thread::JoinHandle<Vec<String>> {
         std::thread::spawn(move || {
             let mut got = Vec::new();
             while let Ok((_, line)) = rx.recv() {
@@ -2103,7 +2355,7 @@ mod tests {
 
         // A 64-byte budget over ~2 KiB forces many chunks; the small bounded
         // channel also makes the reader hit backpressure mid-chunk.
-        let (tx, rx) = crossbeam_channel::bounded(4);
+        let (tx, rx) = line_channel(4, MAX_QUEUED_BYTES);
         let collector = collect_lines(rx);
 
         let mut offset = 0u64;
@@ -2152,7 +2404,7 @@ mod tests {
         let original = vec![b'z'; 250];
         std::fs::write(&tmp, &original).unwrap();
 
-        let (tx, rx) = crossbeam_channel::bounded(8);
+        let (tx, rx) = line_channel(8, MAX_QUEUED_BYTES);
         let collector = collect_lines(rx);
 
         // 100-byte budget, 250 bytes with no newline anywhere.
@@ -2228,7 +2480,7 @@ mod tests {
         std::fs::write(&tmp, format!("{text}\n").as_bytes()).unwrap();
         let len = std::fs::metadata(&tmp).unwrap().len();
 
-        let (tx, rx) = crossbeam_channel::bounded(8);
+        let (tx, rx) = line_channel(8, MAX_QUEUED_BYTES);
         let collector = collect_lines(rx);
 
         // A 10-byte budget over 3-byte characters: every force-split would land
@@ -2279,7 +2531,7 @@ mod tests {
         std::fs::write(&tmp, content.as_bytes()).unwrap();
         let len = std::fs::metadata(&tmp).unwrap().len();
 
-        let (tx, rx) = crossbeam_channel::bounded(8);
+        let (tx, rx) = line_channel(8, MAX_QUEUED_BYTES);
         let collector = collect_lines(rx);
 
         // A 1-byte budget can never hold a complete character, so backing off to
@@ -2330,7 +2582,7 @@ mod tests {
         std::fs::write(&tmp, &bytes).unwrap();
         let len = bytes.len() as u64;
 
-        let (tx, rx) = crossbeam_channel::bounded(8);
+        let (tx, rx) = line_channel(8, MAX_QUEUED_BYTES);
         let collector = collect_lines(rx);
 
         // 6 bytes = 3 code units, which always lands between the halves of a
@@ -2396,7 +2648,7 @@ mod tests {
         let content: String = (0..100).map(|i| format!("row-{i:04}\n")).collect();
         std::fs::write(&tmp, &content).unwrap();
 
-        let (tx, rx) = crossbeam_channel::bounded(4);
+        let (tx, rx) = line_channel(4, MAX_QUEUED_BYTES);
         let collector = collect_lines(rx);
         let identity = file_identity(&File::open(&tmp).unwrap()).unwrap();
 
@@ -2483,7 +2735,7 @@ mod tests {
         let count = TARGET / LINE_LEN as u64;
         let len = write_indexed_lines(&tmp, count, LINE_LEN);
 
-        let (tx, rx) = crossbeam_channel::bounded(8192);
+        let (tx, rx) = line_channel(8192, MAX_QUEUED_BYTES);
         let collector = collect_lines(rx);
 
         let mut offset = 0u64;
@@ -2541,7 +2793,7 @@ mod tests {
         let len = std::fs::metadata(&tmp).unwrap().len();
         assert_eq!(len as usize, TOTAL);
 
-        let (tx, rx) = crossbeam_channel::bounded(4);
+        let (tx, rx) = line_channel(4, MAX_QUEUED_BYTES);
         let collector = collect_lines(rx);
 
         // Poll 1: exactly one budget-sized chunk of the un-terminated line.
@@ -2593,7 +2845,7 @@ mod tests {
         let line: String = "A".repeat(64); // + '\n' = 65 bytes total
         std::fs::write(&tmp, format!("{line}\n").as_bytes()).unwrap();
 
-        let (tx, rx) = crossbeam_channel::bounded(4);
+        let (tx, rx) = line_channel(4, MAX_QUEUED_BYTES);
         let collector = collect_lines(rx);
 
         // Read 1: the whole budget is one un-terminated fragment; the newline
@@ -2676,7 +2928,7 @@ mod tests {
         bytes.extend_from_slice(&10u16.to_le_bytes()); // + '\n' => 10 bytes total
         std::fs::write(&tmp, &bytes).unwrap();
 
-        let (tx, rx) = crossbeam_channel::bounded(4);
+        let (tx, rx) = line_channel(4, MAX_QUEUED_BYTES);
         let collector = collect_lines(rx);
         let a =
             read_appended_with_budget(&tmp, 0, encoding_rs::UTF_16LE, &tx, 1, None, &[], 8, false)
@@ -2714,7 +2966,7 @@ mod tests {
         let prefix = budget - 2;
         let expected = format!("{}😀中", "a".repeat(prefix));
 
-        let (tx, rx) = crossbeam_channel::bounded(4);
+        let (tx, rx) = line_channel(4, MAX_QUEUED_BYTES);
         let collector = collect_lines(rx);
         {
             let mut f = std::io::BufWriter::with_capacity(1 << 20, File::create(&tmp).unwrap());
@@ -2772,7 +3024,7 @@ mod tests {
         let len = bytes.len() as u64;
         drop(bytes);
 
-        let (tx, rx) = crossbeam_channel::bounded(4);
+        let (tx, rx) = line_channel(4, MAX_QUEUED_BYTES);
         let collector = collect_lines(rx);
 
         // Poll 1 consumes the newline that sits exactly on the boundary, and not
@@ -2805,7 +3057,7 @@ mod tests {
         std::fs::write(&tmp, b"a\nb\nc\n").unwrap();
 
         // Receiver gone: every `send` fails immediately.
-        let (tx, rx) = crossbeam_channel::bounded::<(u64, String)>(1);
+        let (tx, rx) = line_channel(1, MAX_QUEUED_BYTES);
         drop(rx);
 
         let start = std::time::Instant::now();
@@ -2826,10 +3078,7 @@ mod tests {
 
     #[test]
     fn file_sends_apply_backpressure_instead_of_queueing_the_whole_file() {
-        // The channel is unbounded so the device reader never blocks, which means a
-        // file reader has to limit itself: without this it would queue the entire
-        // file as Strings ahead of the slower parse/append step.
-        let (tx, rx) = crossbeam_channel::unbounded::<(u64, String)>();
+        let (tx, rx) = file_line_channel();
         let sender = std::thread::spawn(move || {
             let mut sent = 0usize;
             while sent < 100_000 && send_throttled(&tx, 1, String::from("line")) {
@@ -2838,11 +3087,17 @@ mod tests {
             sent
         });
 
-        // Nobody consumes: it must park near the byte-derived queue limit.
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        // Nobody consumes: it must park at the line ceiling without queueing
+        // all 100,000 lines.
+        std::thread::sleep(std::time::Duration::from_millis(150));
         assert!(
-            rx.len() <= max_queued_lines_by_memory() + 1,
+            rx.len() <= MAX_QUEUED_LINES,
             "queued {} lines with nobody consuming",
+            rx.len()
+        );
+        assert!(
+            rx.len() >= 512,
+            "short lines must fill at least a full 512-line batch (got {})",
             rx.len()
         );
 

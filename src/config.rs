@@ -644,6 +644,7 @@ pub struct ConfigLoad {
     pub config: Config,
     pub save_allowed: bool,
     pub unreadable: Option<UnreadableConfig>,
+    pub recovered: Option<RecoveredConfig>,
 }
 
 impl ConfigLoad {
@@ -654,6 +655,7 @@ impl ConfigLoad {
             config,
             save_allowed: true,
             unreadable: None,
+            recovered: None,
         }
     }
 }
@@ -664,18 +666,30 @@ pub struct UnreadableConfig {
     pub error: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveredConfig {
+    pub path: std::path::PathBuf,
+    pub backup: Option<std::path::PathBuf>,
+    pub error: String,
+}
+
 pub fn load() -> ConfigLoad {
     let Some(path) = config_path() else {
         return normalize_load(ConfigLoad::new(Config::default()));
     };
-    let (cfg, unreadable) = load_raw_at(&path);
+    load_at(&path)
+}
+
+fn load_at(path: &Path) -> ConfigLoad {
+    let (cfg, unreadable, recovered) = load_raw_at(path);
     normalize_load_at(
         ConfigLoad {
             config: cfg,
             save_allowed: unreadable.is_none(),
             unreadable,
+            recovered,
         },
-        Some(&path),
+        Some(path),
     )
 }
 
@@ -738,6 +752,7 @@ fn normalize_load_at(mut loaded: ConfigLoad, path: Option<&Path>) -> ConfigLoad 
         }
         loaded.save_allowed = false;
         loaded.unreadable = Some(UnreadableConfig { path, error });
+        loaded.recovered = None;
     }
     loaded
 }
@@ -748,7 +763,7 @@ enum ConfigFile {
     Loaded(Config),
     /// Some fields were unusable. The readable sections were kept and the bad
     /// file was backed up.
-    Recovered(Config),
+    Recovered(Config, RecoveredConfig),
     /// No config file yet.
     Missing,
     /// The file exists but could not be read. Keep the path and error so the
@@ -759,16 +774,21 @@ enum ConfigFile {
     },
 }
 
-fn load_raw_at(path: &std::path::Path) -> (Config, Option<UnreadableConfig>) {
+fn load_raw_at(
+    path: &std::path::Path,
+) -> (Config, Option<UnreadableConfig>, Option<RecoveredConfig>) {
     match load_config_file(path) {
-        ConfigFile::Loaded(cfg) | ConfigFile::Recovered(cfg) => (cfg, None),
+        ConfigFile::Loaded(cfg) => (cfg, None, None),
+        ConfigFile::Recovered(cfg, notice) => (cfg, None, Some(notice)),
         // A file that exists but cannot be read (permissions, a sharing
         // violation, a directory in its place) must keep its error and block
         // saves rather than being mistaken for a fresh install.
-        ConfigFile::Unreadable { path, error } => {
-            (Config::default(), Some(UnreadableConfig { path, error }))
-        }
-        ConfigFile::Missing => (Config::default(), None),
+        ConfigFile::Unreadable { path, error } => (
+            Config::default(),
+            Some(UnreadableConfig { path, error }),
+            None,
+        ),
+        ConfigFile::Missing => (Config::default(), None, None),
     }
 }
 
@@ -812,7 +832,12 @@ fn load_config_file(path: &std::path::Path) -> ConfigFile {
                     }
                 }
             );
-            ConfigFile::Recovered(cfg)
+            let notice = RecoveredConfig {
+                path: path.to_path_buf(),
+                backup: kept.ok().map(|()| backup),
+                error: e.to_string(),
+            };
+            ConfigFile::Recovered(cfg, notice)
         }
     }
 }
@@ -1528,7 +1553,7 @@ mod tests {
         )
         .unwrap();
 
-        let ConfigFile::Recovered(cfg) = load_config_file(&path) else {
+        let ConfigFile::Recovered(cfg, _) = load_config_file(&path) else {
             panic!("a partially corrupt config must be recovered, not discarded");
         };
         assert_eq!(cfg.view.font_size, 13.0);
@@ -1549,7 +1574,10 @@ mod tests {
                 format!("view = {{ font_size = \"bad{attempt}\" }}\n"),
             )
             .unwrap();
-            assert!(matches!(load_config_file(&path), ConfigFile::Recovered(_)));
+            assert!(matches!(
+                load_config_file(&path),
+                ConfigFile::Recovered(_, _)
+            ));
         }
         assert_eq!(
             backups(&path).len(),
@@ -1605,7 +1633,7 @@ mod tests {
         let original = b"view = { theme = \"dark\" }\n\xff\xfe";
         std::fs::write(&path, original).unwrap();
 
-        let (cfg, unreadable) = load_raw_at(&path);
+        let (cfg, unreadable, _) = load_raw_at(&path);
         assert_eq!(
             cfg.view.theme,
             Theme::Light,
@@ -1624,7 +1652,7 @@ mod tests {
         assert_eq!(std::fs::read(&backup).unwrap(), original);
         assert_eq!(backups(&path), vec![backup]);
 
-        let (reloaded, unreadable) = load_raw_at(&path);
+        let (reloaded, unreadable, _) = load_raw_at(&path);
         assert!(unreadable.is_none());
         assert_eq!(reloaded.view.theme, Theme::Dark);
 
@@ -1894,7 +1922,10 @@ mod tests {
 
         // Nothing is recoverable from this one, so it becomes defaults — but the
         // original must survive in a timestamped backup.
-        assert!(matches!(load_config_file(&path), ConfigFile::Recovered(_)));
+        assert!(matches!(
+            load_config_file(&path),
+            ConfigFile::Recovered(_, _)
+        ));
         let saved = backups(&path);
         assert_eq!(
             saved.len(),
@@ -1933,7 +1964,7 @@ mod tests {
         .unwrap();
 
         let recovered = match load_config_file(&path) {
-            ConfigFile::Recovered(cfg) => cfg,
+            ConfigFile::Recovered(cfg, _) => cfg,
             other => panic!(
                 "expected Recovered, got {:?}",
                 std::mem::discriminant(&other)

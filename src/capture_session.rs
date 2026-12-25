@@ -598,7 +598,7 @@ mod tests {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             std::fs::create_dir(&root).unwrap();
-            let (_, rx) = crossbeam_channel::unbounded();
+            let (_, rx) = crate::io::file_line_channel();
             Self {
                 capture: CaptureSession::new(Notify::default(), recording::DiskBudget::new(0)),
                 view: LogView::new(FilterSpec::default(), 1024 * 1024, rx, || {}),

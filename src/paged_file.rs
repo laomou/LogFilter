@@ -318,6 +318,10 @@ impl PagedIndex {
         self.page_rows
     }
 
+    pub fn is_export_ready(&self) -> bool {
+        self.snapshot_fingerprint.lock_recover().is_some()
+    }
+
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Release);
     }
@@ -868,10 +872,17 @@ fn load_page_cancellable(
                 // This is the first matching row of the next page; exclude it.
                 break;
             }
-            // Reserve only a bounded chunk, rather than a multi-million-row
-            // vector up front (especially wasteful for sparse filter results).
+            // Grow geometrically so multi-million-row pages stay O(N) instead
+            // of O(N^2), while still starting small for sparse filter results
+            // and never exceeding the page's row cap.
             if entries.len() == entries.capacity() {
-                entries.try_reserve_exact(256).map_err(|_| {
+                let target = entries
+                    .capacity()
+                    .saturating_mul(2)
+                    .max(256)
+                    .min(usize::try_from(index.page_rows).unwrap_or(usize::MAX));
+                let additional = target.saturating_sub(entries.len()).max(1);
+                entries.try_reserve_exact(additional).map_err(|_| {
                     io::Error::new(io::ErrorKind::OutOfMemory, "cannot allocate paged entries")
                 })?;
             }
@@ -940,6 +951,9 @@ pub fn export_with_bookmarks(
     spec: &FilterSpec,
     bookmarked_lines: &HashSet<u64>,
 ) -> io::Result<u64> {
+    if !index.is_export_ready() {
+        return Err(io::Error::other("paged snapshot indexing is not complete"));
+    }
     let file = index.open_snapshot()?;
     // Never write over the file being exported from, through any path or link to
     // it. (The save dialog already asked the user before offering an existing
@@ -972,6 +986,14 @@ fn export_to_bookmarked(
     spec: &FilterSpec,
     bookmarked_lines: &HashSet<u64>,
 ) -> io::Result<u64> {
+    // Fail fast before scanning gigabytes when the base index has not published
+    // its snapshot fingerprint yet.
+    let expected_fingerprint = index
+        .snapshot_fingerprint
+        .lock_recover()
+        .as_ref()
+        .copied()
+        .ok_or_else(|| io::Error::other("paged snapshot indexing is not complete"))?;
     let mut reader = BufReader::with_capacity(1024 * 1024, file.take(index.file_len));
     let bookmarks = HashSet::new();
     let mut disk_spec = spec.clone();
@@ -1016,12 +1038,6 @@ fn export_to_bookmarked(
         }
     }
     let exported_fingerprint = snapshot_hasher.finish();
-    let expected_fingerprint = index
-        .snapshot_fingerprint
-        .lock_recover()
-        .as_ref()
-        .copied()
-        .ok_or_else(|| io::Error::other("paged snapshot indexing is not complete"))?;
     if exported_fingerprint != expected_fingerprint {
         return Err(io::Error::other(FileChangedError));
     }
@@ -1986,5 +2002,41 @@ mod tests {
         assert_eq!(std::fs::read(&destination).unwrap(), b"existing output");
         std::fs::remove_file(path).unwrap();
         std::fs::remove_file(destination).unwrap();
+    }
+
+    #[test]
+    fn export_fails_fast_when_indexing_is_incomplete_without_scanning_file() {
+        let path = file(8);
+        let index = PagedIndex::new(
+            path.clone(),
+            FileStamp::read(&path).unwrap(),
+            CHECKPOINT_ROWS,
+            256 * 1024 * 1024,
+        );
+        assert!(!index.is_export_ready());
+        let destination = path.with_extension("incomplete_export");
+        let err = export_filtered(&index, &destination, &FilterSpec::default()).unwrap_err();
+        assert!(
+            err.to_string().contains("indexing is not complete"),
+            "unexpected error: {err}"
+        );
+        assert!(!destination.exists());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn page_load_grows_entry_capacity_geometrically_within_page_cap() {
+        let path = file(2_000);
+        let index = build_index(&path, 64 * 1024 * 1024, Notify::default()).unwrap();
+        wait(&index);
+        let page = load_page_sync(&index, 0, None).unwrap();
+        assert_eq!(page.entries.len(), 2_000);
+        assert!(
+            page.entries.capacity() <= index.page_rows() as usize,
+            "capacity {} exceeded page_rows {}",
+            page.entries.capacity(),
+            index.page_rows()
+        );
+        std::fs::remove_file(path).unwrap();
     }
 }

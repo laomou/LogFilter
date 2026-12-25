@@ -298,6 +298,11 @@ pub struct Model {
     /// Entries evicted from the front of a live preview. Displayed line numbers
     /// keep advancing while all in-memory indices remain relative to the cache.
     pub first_line: usize,
+    /// Bumped whenever `filtered` changes so UI caches (e.g. indicator buckets)
+    /// invalidate accurately without hashing the index vector.
+    pub filtered_rev: u64,
+    /// Bumped whenever `bookmarks` changes.
+    pub bookmarks_rev: u64,
 
     // Cached distinct-value counts for column picker panels.
     pub pid_counts: HashMap<String, usize>,
@@ -324,6 +329,7 @@ impl Model {
             self.estimated_bytes = self.estimated_bytes.saturating_add(entry.estimated_bytes());
         }
         self.filtered = (0..self.entries.len() as u32).collect();
+        self.filtered_rev = self.filtered_rev.wrapping_add(1);
     }
 
     pub fn clear(&mut self) {
@@ -334,6 +340,8 @@ impl Model {
         self.file_path = None;
         self.estimated_bytes = 0;
         self.source_generation = self.source_generation.wrapping_add(1);
+        self.filtered_rev = self.filtered_rev.wrapping_add(1);
+        self.bookmarks_rev = self.bookmarks_rev.wrapping_add(1);
         self.pid_counts.clear();
         self.tid_counts.clear();
         self.tag_counts.clear();
@@ -408,6 +416,8 @@ impl Model {
             .filter_map(|n| n.checked_sub(shift))
             .collect();
         self.source_generation = self.source_generation.wrapping_add(1);
+        self.filtered_rev = self.filtered_rev.wrapping_add(1);
+        self.bookmarks_rev = self.bookmarks_rev.wrapping_add(1);
         count
     }
 }

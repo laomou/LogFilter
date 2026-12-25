@@ -2,10 +2,10 @@
 //! Writers never expose the model lock: source replacement, cache eviction and
 //! bookmark edits invalidate filtering here. Renderers borrow a short read guard.
 use crate::filter::FilterSpec;
+use crate::io::{LineReceiver, LineRecvTimeoutError};
 use crate::lock::{MutexExt, RwLockExt};
 use crate::model::{LogEntry, LogFormat, Model};
 use crate::platform::Parser;
-use crossbeam_channel::Receiver;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -68,7 +68,7 @@ impl LogView {
     pub fn new(
         filter: FilterSpec,
         budget: u64,
-        input: Receiver<(u64, String)>,
+        input: LineReceiver,
         notify: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         let view = Self {
@@ -102,6 +102,12 @@ impl LogView {
     pub fn parser(&self) -> Parser {
         self.inner.parser.read_recover().clone()
     }
+    /// Replace the active parser without re-parsing currently cached entries.
+    /// Used when a local file is about to be reloaded from disk under the new rules.
+    pub fn set_parser_only(&self, parser: Parser) {
+        let _model = self.inner.model.write_recover();
+        *self.inner.parser.write_recover() = parser;
+    }
     /// Reinterpret cached text atomically; in-flight ingestion acquires this same
     /// lock before using the parser, so results cannot mix rule snapshots.
     pub fn set_parser(&self, parser: Parser) {
@@ -123,6 +129,7 @@ impl LogView {
         model.file_path = path;
         model.first_line = first_line;
         model.bookmarks = bookmarks;
+        model.bookmarks_rev = model.bookmarks_rev.wrapping_add(1);
         model.evict_to(self.inner.log_budget);
         self.refilter();
     }
@@ -179,21 +186,35 @@ impl LogView {
         let mut model = self.inner.model.write_recover();
         model.replace_page(path, entries);
         model.bookmarks = bookmarks;
+        model.bookmarks_rev = model.bookmarks_rev.wrapping_add(1);
         self.refilter();
     }
     pub fn set_bookmarks(&self, bookmarks: HashSet<u32>) {
         let mut model = self.inner.model.write_recover();
         model.bookmarks = bookmarks;
+        model.bookmarks_rev = model.bookmarks_rev.wrapping_add(1);
         self.refilter();
     }
     pub fn toggle_bookmark(&self, row: u32) {
+        self.toggle_bookmarks(&[row]);
+    }
+    pub fn toggle_bookmarks(&self, rows: &[u32]) {
         let mut model = self.inner.model.write_recover();
-        if row as usize >= model.entries.len() {
+        let len = model.entries.len();
+        let mut changed = false;
+        for &row in rows {
+            if (row as usize) >= len {
+                continue;
+            }
+            if !model.bookmarks.remove(&row) {
+                model.bookmarks.insert(row);
+            }
+            changed = true;
+        }
+        if !changed {
             return;
         }
-        if !model.bookmarks.remove(&row) {
-            model.bookmarks.insert(row);
-        }
+        model.bookmarks_rev = model.bookmarks_rev.wrapping_add(1);
         if self.inner.shared_filter.read_recover().bookmarks_only {
             self.refilter();
         }
@@ -253,7 +274,7 @@ impl LogView {
     pub fn write_recover(&self) -> std::sync::RwLockWriteGuard<'_, Model> {
         self.inner.model.write_recover()
     }
-    fn spawn_ingest_thread(&self, notify: Notify, rx: Receiver<(u64, String)>) {
+    fn spawn_ingest_thread(&self, notify: Notify, rx: LineReceiver) {
         let model = self.inner.model.clone();
         let parser = self.inner.parser.clone();
         let wake = self.inner.wake.clone();
@@ -279,8 +300,8 @@ impl LogView {
                         Some(line) => line,
                         None => match rx.recv_timeout(Duration::from_millis(50)) {
                             Ok(first) => first,
-                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
-                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+                            Err(LineRecvTimeoutError::Timeout) => continue,
+                            Err(LineRecvTimeoutError::Disconnected) => return,
                         },
                     };
                     batch.clear();
@@ -451,8 +472,10 @@ impl LogView {
                     }
                     if full {
                         m.filtered = out;
-                    } else {
+                        m.filtered_rev = m.filtered_rev.wrapping_add(1);
+                    } else if !out.is_empty() {
                         m.filtered.extend(out);
+                        m.filtered_rev = m.filtered_rev.wrapping_add(1);
                     }
                     filtered_gen.store(spec_gen, Ordering::Release);
                     drop(m);
@@ -630,8 +653,8 @@ fn write_filtered_rows(
 mod tests {
     use super::*;
     use crate::model::LevelMask;
-    fn view(budget: u64) -> (LogView, crossbeam_channel::Sender<(u64, String)>) {
-        let (tx, rx) = crossbeam_channel::unbounded();
+    fn view(budget: u64) -> (LogView, crate::io::LineSender) {
+        let (tx, rx) = crate::io::file_line_channel();
         (LogView::new(FilterSpec::default(), budget, rx, || {}), tx)
     }
     fn wait(mut ready: impl FnMut() -> bool) {

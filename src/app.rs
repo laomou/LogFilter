@@ -4,6 +4,7 @@ use crate::filter::{FilterSpec, WorkBudget};
 use crate::fonts::{bump_global_text_sizes, install_ui_font, list_user_font_stems};
 #[cfg(test)]
 use crate::io::send_utf8_lines;
+use crate::io::{self, LineSender};
 #[cfg(test)]
 use crate::local_file_source::FailFileLoadSpawnGuard;
 use crate::local_file_source::{LocalFileEvent, LocalFileRequest, LocalFileSource};
@@ -19,7 +20,7 @@ use crate::recording;
 use crate::recording::Recording;
 use crate::transport::{self, TransportConfig};
 use anyhow::{anyhow, Result};
-use crossbeam_channel::{bounded, Receiver, Sender};
+use crossbeam_channel::{bounded, Receiver};
 use egui::text::LayoutJob;
 use egui::{Color32, FontId, TextFormat};
 use egui_extras::{Column, TableBuilder};
@@ -128,11 +129,11 @@ pub struct App {
     last_window_size: Option<egui::Vec2>,
 
     // All font stems found in config/fonts — just metadata, no bytes loaded.
-    // Populated once at startup via list_user_font_stems().
+    // Populated at startup and refreshed on the rising edge of the Font menu.
     pub user_font_stems: Vec<(String, String)>,
 
-    // device session (adb / hdc)
-    pub line_tx: Sender<(u64, String)>,
+    // Local-file loader line channel (byte- and line-bounded).
+    pub line_tx: LineSender,
     capture: CaptureSession,
     closing: bool,
     close_ready: bool,
@@ -140,6 +141,9 @@ pub struct App {
     /// Whether the Recent submenu was open on the previous frame, so the dead-link
     /// prune runs on the rising edge instead of on every repaint.
     recent_menu_open: bool,
+    /// Whether the Format → Font submenu was open on the previous frame, so the
+    /// directory scan runs on the rising edge instead of on every repaint.
+    font_menu_open: bool,
     pub devices: Vec<String>,
     /// Whether a device probe already reported to the status bar. The startup
     /// probe must not replace a message produced while it was in flight.
@@ -211,6 +215,8 @@ pub struct App {
     cached_shortcut_rows: Vec<EmptyShortcutRow>,
     /// Column widths mirrored from the table each frame; persisted to config on exit.
     cached_col_widths: ColumnWidths,
+    /// Cached pixel-row buckets for the right-side bookmark/error indicator bar.
+    indicator_cache: IndicatorCache,
     #[cfg(test)]
     last_gutter_rect: Option<egui::Rect>,
     #[cfg(test)]
@@ -416,6 +422,7 @@ impl App {
             config: mut cfg,
             save_allowed,
             unreadable,
+            recovered,
         } = loaded;
         // Fill missing glyphs (notably CJK) from installed system fonts on demand.
         ctx.add_font_provider(Arc::new(
@@ -449,9 +456,9 @@ impl App {
             (!cfg.transports.contains_key(&transport)).then(|| missing_transport_error(&transport))
         });
         let ui = UiState::from_config(&cfg);
-        // Local-file loaders use this throttled channel. Device output is written
-        // directly to disk and has a separate, single-slot preview channel.
-        let (line_tx, line_rx) = transport::log_channel();
+        // Local-file loaders use this byte- and line-bounded channel. Device
+        // output is written directly to disk and has a separate single-slot preview.
+        let (line_tx, line_rx) = io::file_line_channel();
         // Snapshot of the settings as loaded, so the autosave below only writes
         // when something actually changed.
         let last_saved_config = config::to_toml(&cfg).unwrap_or_default();
@@ -511,6 +518,7 @@ impl App {
             close_ready: false,
             recording_directory_override: None,
             recent_menu_open: false,
+            font_menu_open: false,
             devices: Vec::new(),
             devices_probed: false,
             selected_device,
@@ -549,6 +557,7 @@ impl App {
             cached_picker_entries_len: 0,
             cached_shortcut_rows: empty_shortcut_rows(),
             cached_col_widths: init_col_widths,
+            indicator_cache: IndicatorCache::default(),
             #[cfg(test)]
             last_gutter_rect: None,
             #[cfg(test)]
@@ -564,6 +573,15 @@ impl App {
                 path: &unreadable.path.display().to_string(),
                 e: &unreadable.error
             });
+        } else if let Some(recovered) = &recovered {
+            let path_str = recovered.path.display().to_string();
+            app.status = match &recovered.backup {
+                Some(backup) => tr!("status_config_recovered", {
+                    path: &path_str,
+                    backup: &backup.display().to_string()
+                }),
+                None => tr!("status_config_recovered_no_backup", { path: &path_str }),
+            };
         }
         if let Some(path) = initial_file {
             if let Err(e) = app.open_file(&path) {
@@ -1128,7 +1146,13 @@ impl App {
         let parser = crate::platform::Parser::compile(&self.cfg.platforms, &platform, &command)
             .map_err(|e| anyhow!(e))?;
         let path = self.model.read_recover().file_path.clone();
-        self.capture.reparse(&self.model, parser)?;
+        if path.is_none() {
+            self.capture.reparse(&self.model, parser.clone())?;
+        } else {
+            // Avoid a wasted full-memory re-parse: open_file below reloads from
+            // disk under the new parser.
+            self.model.set_parser_only(parser.clone());
+        }
         // A failed reopen must not later publish pages parsed with the old rules.
         self.paged = None;
         let transport_changed = self.transport != transport;
@@ -1149,7 +1173,13 @@ impl App {
             self.refresh_devices(self.ctx.clone());
         }
         if let Some(path) = path {
-            self.open_file(&path)?;
+            if let Err(e) = self.open_file(&path) {
+                // Keep still-visible in-memory rows aligned with the new parser
+                // and surface the file error in the status bar instead of
+                // attributing it to the platform/rule configuration.
+                self.model.set_parser(parser);
+                self.status = tr!("status_failed_open", { e: &format!("{e}") });
+            }
         }
         self.notify_filter();
         Ok(())
@@ -1319,6 +1349,12 @@ impl App {
             return;
         }
         if let Some(paged) = &self.paged {
+            if !paged.is_export_ready() {
+                self.status = tr!("status_save_failed", {
+                    e: &tr!("status_paged_export_not_ready")
+                });
+                return;
+            }
             let snapshot = paged.export_snapshot(self.ui.to_filter_spec());
             let default_name = format!(
                 "logfilter_filtered_{}.txt",
@@ -1653,15 +1689,41 @@ impl App {
     }
 
     fn toggle_selected_bookmark(&mut self) {
-        let entries: Vec<u32> = {
-            let m = self.model.read_recover();
-            self.selected_rows
-                .iter()
-                .filter_map(|&r| m.filtered.get(r).copied())
-                .collect()
-        };
-        for entry_idx in entries {
-            self.toggle_bookmark(entry_idx);
+        if self.paged.is_some() {
+            let line_nos: Vec<u64> = {
+                let m = self.model.read_recover();
+                self.selected_rows
+                    .iter()
+                    .filter_map(|&r| m.filtered.get(r).copied())
+                    .filter_map(|ei| m.entries.get(ei as usize).map(|e| e.line_no))
+                    .collect()
+            };
+            if line_nos.is_empty() {
+                return;
+            }
+            if let Some(paged) = self.paged.as_mut() {
+                for line_no in line_nos {
+                    paged.toggle_bookmark(line_no);
+                }
+            }
+            self.sync_paged_bookmarks();
+        } else {
+            let entries: Vec<u32> = {
+                let m = self.model.read_recover();
+                self.selected_rows
+                    .iter()
+                    .filter_map(|&r| m.filtered.get(r).copied())
+                    .collect()
+            };
+            if entries.is_empty() {
+                return;
+            }
+            self.model.toggle_bookmarks(&entries);
+        }
+        if self.ui.bookmarks_only {
+            self.selected_rows.clear();
+            self.selection_anchor = None;
+            self.selection_cursor = None;
         }
     }
 
@@ -2381,9 +2443,9 @@ fn adjusted_table_font_size(current: f32, delta: f32) -> f32 {
 
 /// The level filter for a picker selection.
 ///
-/// `None` means "no level filter"; an *empty* mask would intersect no level at
-/// all and hide every row, so an empty selection must map to `None` rather than
-/// to `Some(LevelMask::empty())`.
+/// `None` means "no level filter" (Reset). Clicking Clear yields
+/// `Some(LevelMask::empty())` so all checkboxes stay unchecked (matching the
+/// PID/TID/Tag pickers) until the user picks levels or clicks Reset.
 fn level_mask_from_selection(selected: &HashSet<String>) -> Option<LevelMask> {
     let masks = crate::model::LEVEL_MASKS;
     let mut mask = LevelMask::empty();
@@ -2392,7 +2454,147 @@ fn level_mask_from_selection(selected: &HashSet<String>) -> Option<LevelMask> {
             mask |= masks[i];
         }
     }
-    (!mask.is_empty()).then_some(mask)
+    Some(mask)
+}
+
+/// Cached pixel-row buckets for the right-side bookmark/error indicator bar so
+/// per-frame rendering stays O(height) even with millions of errors.
+#[derive(Default)]
+struct IndicatorCache {
+    valid: bool,
+    source_generation: u64,
+    filtered_rev: u64,
+    filtered_len: usize,
+    bookmarks_rev: u64,
+    bookmarks_len: usize,
+    error_lines_len: usize,
+    buckets: usize,
+    bookmark_buckets: Vec<usize>,
+    error_buckets: Vec<usize>,
+}
+
+impl IndicatorCache {
+    fn refresh(&mut self, model: &Model, buckets: usize) {
+        let key_matches = self.valid
+            && self.source_generation == model.source_generation
+            && self.filtered_rev == model.filtered_rev
+            && self.filtered_len == model.filtered.len()
+            && self.bookmarks_rev == model.bookmarks_rev
+            && self.bookmarks_len == model.bookmarks.len()
+            && self.error_lines_len == model.error_lines.len()
+            && self.buckets == buckets;
+        if key_matches {
+            return;
+        }
+        self.valid = true;
+        self.source_generation = model.source_generation;
+        self.filtered_rev = model.filtered_rev;
+        self.filtered_len = model.filtered.len();
+        self.bookmarks_rev = model.bookmarks_rev;
+        self.bookmarks_len = model.bookmarks.len();
+        self.error_lines_len = model.error_lines.len();
+        self.buckets = buckets;
+        self.bookmark_buckets =
+            compute_bookmark_buckets(&model.bookmarks, &model.filtered, buckets);
+        self.error_buckets = compute_sorted_buckets(&model.error_lines, &model.filtered, buckets);
+    }
+}
+
+fn bucket_for_filtered_index(fi: usize, total: usize, buckets: usize) -> usize {
+    (((fi as u64).saturating_mul(buckets as u64)) / (total as u64)).min((buckets - 1) as u64)
+        as usize
+}
+
+fn compute_bookmark_buckets(
+    bookmarks: &HashSet<u32>,
+    filtered: &[u32],
+    buckets: usize,
+) -> Vec<usize> {
+    let total = filtered.len();
+    if total == 0 || bookmarks.is_empty() || buckets == 0 {
+        return Vec::new();
+    }
+    let mut seen = vec![false; buckets];
+    let mut out = Vec::new();
+    for &ei in bookmarks {
+        if let Ok(fi) = filtered.binary_search(&ei) {
+            let b = bucket_for_filtered_index(fi, total, buckets);
+            if !seen[b] {
+                seen[b] = true;
+                out.push(b);
+            }
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Compute the sorted, deduplicated pixel buckets containing at least one entry
+/// present in both ascending slices `sorted_entries` (e.g. `error_lines`) and
+/// `filtered`.
+fn compute_sorted_buckets(sorted_entries: &[u32], filtered: &[u32], buckets: usize) -> Vec<usize> {
+    let total = filtered.len();
+    if total == 0 || sorted_entries.is_empty() || buckets == 0 {
+        return Vec::new();
+    }
+    // Small sorted_entries: binary-search each entry in filtered.
+    if sorted_entries.len() <= buckets.saturating_mul(2) {
+        let mut out = Vec::new();
+        for &ei in sorted_entries {
+            if let Ok(fi) = filtered.binary_search(&ei) {
+                let b = bucket_for_filtered_index(fi, total, buckets);
+                if out.last().copied() != Some(b) {
+                    out.push(b);
+                }
+            }
+        }
+        return out;
+    }
+    // Small filtered slice: binary-search each visible row in sorted_entries.
+    if total <= buckets.saturating_mul(2) {
+        let mut out = Vec::new();
+        for (fi, &ei) in filtered.iter().enumerate() {
+            if sorted_entries.binary_search(&ei).is_ok() {
+                let b = bucket_for_filtered_index(fi, total, buckets);
+                if out.last().copied() != Some(b) {
+                    out.push(b);
+                }
+            }
+        }
+        return out;
+    }
+    // Both slices are large: check each pixel bucket directly and exit each
+    // bucket on its first matching entry, keeping dense error floods O(buckets * log N).
+    let mut out = Vec::new();
+    let mut err_cursor = 0usize;
+    for b in 0..buckets {
+        let fi_lo = ((b as u64).saturating_mul(total as u64)).div_ceil(buckets as u64) as usize;
+        let fi_hi = ((((b + 1) as u64).saturating_mul(total as u64)).div_ceil(buckets as u64)
+            as usize)
+            .min(total);
+        if fi_lo >= fi_hi {
+            continue;
+        }
+        let f_slice = &filtered[fi_lo..fi_hi];
+        let entry_lo = f_slice[0];
+        let entry_hi = f_slice[f_slice.len() - 1];
+        err_cursor += sorted_entries[err_cursor..].partition_point(|&e| e < entry_lo);
+        let err_end = err_cursor + sorted_entries[err_cursor..].partition_point(|&e| e <= entry_hi);
+        let e_slice = &sorted_entries[err_cursor..err_end];
+        if e_slice.is_empty() {
+            continue;
+        }
+        let hit = if e_slice.len() <= f_slice.len() {
+            e_slice.iter().any(|e| f_slice.binary_search(e).is_ok())
+        } else {
+            f_slice.iter().any(|f| e_slice.binary_search(f).is_ok())
+        };
+        if hit {
+            out.push(b);
+        }
+        err_cursor = err_end;
+    }
+    out
 }
 
 /// Whether a page load failed because the file's content changed under the index.
@@ -2902,8 +3104,8 @@ impl App {
                 ui.heading("LogFilter");
                 ui.label(format!("v{}", env!("CARGO_PKG_VERSION")));
                 ui.hyperlink_to(
-                    "https://github.com/laomou/LogFilter",
                     "github.com/laomou/LogFilter",
+                    "https://github.com/laomou/LogFilter",
                 );
             });
 
@@ -2993,7 +3195,12 @@ impl App {
 
                 ui.menu_button(tr!("m_format"), |ui| {
                     // ── Font submenu: lists imported fonts ────────────────
+                    let mut font_open_now = false;
                     ui.menu_button(tr!("font"), |ui| {
+                        font_open_now = true;
+                        if !self.font_menu_open {
+                            self.user_font_stems = list_user_font_stems();
+                        }
                         ui.set_min_width(220.0);
                         if let Some(dir) = config::fonts_dir() {
                             // Clearly-a-button shortcut to the fonts folder so the
@@ -3043,6 +3250,7 @@ impl App {
                             ui.label(tr!("config_unavailable"));
                         }
                     });
+                    self.font_menu_open = font_open_now;
 
                     // ── Size submenu: preset point sizes ──────────────────
                     ui.menu_button(tr!("size"), |ui| {
@@ -3630,6 +3838,8 @@ impl App {
                 let total = model.filtered.len();
                 if total > 0 {
                     let h = rect.height();
+                    let buckets = (h.ceil() as usize).max(1);
+                    self.indicator_cache.refresh(&model, buckets);
                     let left_col = egui::Rect::from_min_max(
                         rect.min,
                         egui::pos2(rect.min.x + rect.width() * 0.5, rect.max.y),
@@ -3638,8 +3848,8 @@ impl App {
                         egui::pos2(rect.min.x + rect.width() * 0.5, rect.min.y),
                         rect.max,
                     );
-                    let paint_mark = |fi: usize, col: egui::Rect, color: Color32| {
-                        let y = col.min.y + h * (fi as f32) / (total as f32);
+                    let paint_bucket = |bucket: usize, col: egui::Rect, color: Color32| {
+                        let y = col.min.y + h * (bucket as f32) / (buckets as f32);
                         painter.rect_filled(
                             egui::Rect::from_min_size(
                                 egui::pos2(col.min.x, y),
@@ -3649,17 +3859,11 @@ impl App {
                             color,
                         );
                     };
-                    for &ei in &model.bookmarks {
-                        // `filtered` is built by scanning entries in ascending order.
-                        if let Ok(fi) = model.filtered.binary_search(&ei) {
-                            paint_mark(fi, left_col, Color32::from_rgb(80, 140, 255));
-                        }
+                    for &bucket in &self.indicator_cache.bookmark_buckets {
+                        paint_bucket(bucket, left_col, Color32::from_rgb(80, 140, 255));
                     }
-                    for &ei in &model.error_lines {
-                        // `filtered` is built by scanning entries in ascending order.
-                        if let Ok(fi) = model.filtered.binary_search(&ei) {
-                            paint_mark(fi, right_col, Color32::from_rgb(255, 80, 80));
-                        }
+                    for &bucket in &self.indicator_cache.error_buckets {
+                        paint_bucket(bucket, right_col, Color32::from_rgb(255, 80, 80));
                     }
                     // Handle click to jump
                     if let Some(pos) = response.interact_pointer_pos() {
@@ -4250,16 +4454,21 @@ impl App {
             let shift = ctx.input(|i| i.modifiers.shift);
 
             // Persist visible-column widths by field name, keeping only overrides.
+            // Skip the last visible column: it uses Column::remainder() and
+            // stretches to fill the viewport, so saving its rendered width back
+            // would turn the expanded width into a permanent at_least floor.
             if let Some(widths) = new_col_widths {
                 let mut wi = 0usize;
                 for (i, (visible, _, _)) in cols_show.iter().enumerate() {
                     if *visible {
-                        if let Some(&width) = widths.get(wi) {
-                            let key = &column_keys[i];
-                            if width == config::default_column_width(key) {
-                                self.cached_col_widths.remove(key);
-                            } else {
-                                self.cached_col_widths.insert(key.clone(), width);
+                        if Some(i) != last_visible {
+                            if let Some(&width) = widths.get(wi) {
+                                let key = &column_keys[i];
+                                if width == config::default_column_width(key) {
+                                    self.cached_col_widths.remove(key);
+                                } else {
+                                    self.cached_col_widths.insert(key.clone(), width);
+                                }
                             }
                         }
                         wi += 1;
@@ -4481,12 +4690,21 @@ mod tests {
 
         // Clearing a live session must discard the backlog and allow its new
         // epoch through immediately, including the very first post-clear line.
+        let (session_tx, session_rx) = transport::log_channel();
+        let fwd_tx = app.line_tx.clone();
+        std::thread::spawn(move || {
+            while let Ok((ep, line)) = session_rx.recv() {
+                if !fwd_tx.send_line(ep, line) {
+                    break;
+                }
+            }
+        });
         let session = transport::Session::start(
             shell_test_transport(),
             Some("/bin/sh"),
             None,
             &cmd,
-            app.line_tx.clone(),
+            session_tx,
             epoch,
         )
         .expect("shell-backed session should start");
@@ -5242,7 +5460,7 @@ mod tests {
         )
         .unwrap();
 
-        let (tx, rx) = bounded(8);
+        let (tx, rx) = io::line_channel(8, io::MAX_QUEUED_BYTES);
         let source_epoch = Arc::new(AtomicU64::new(42));
         let file = std::fs::File::open(&path).unwrap();
         send_utf8_lines(file, tx, 42, source_epoch, false).expect("clean read should return Ok");
@@ -5916,8 +6134,11 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_level_selection_means_no_level_filter() {
-        assert_eq!(level_mask_from_selection(&HashSet::new()), None);
+    fn level_mask_from_selection_preserves_empty_clear_and_nonempty_masks() {
+        assert_eq!(
+            level_mask_from_selection(&HashSet::new()),
+            Some(LevelMask::empty())
+        );
         let selected: HashSet<String> = ["E".to_string()].into();
         assert_eq!(level_mask_from_selection(&selected), Some(LevelMask::E));
         let both: HashSet<String> = ["E".to_string(), "W".to_string()].into();
@@ -7508,13 +7729,14 @@ mod ui_tests {
             );
             let cmd = format!("-c {}", shlex::try_quote(&script).unwrap());
             let app = h.state_mut();
+            let (session_tx, _session_rx) = transport::log_channel();
             app.capture.test_state_mut().session = Some(
                 transport::Session::start(
                     crate::app::tests::shell_test_transport(),
                     Some("/bin/sh"),
                     None,
                     &cmd,
-                    app.line_tx.clone(),
+                    session_tx,
                     app.model.source_epoch().load(Ordering::Acquire),
                 )
                 .unwrap(),
@@ -8351,5 +8573,196 @@ mod ui_tests {
         h.state_mut().goto_line(5); // exists but nothing is visible
         assert_eq!(h.state().pending_scroll, None);
         assert!(!h.state().status.is_empty());
+    }
+
+    #[test]
+    fn indicator_buckets_match_naive_scan_across_dense_and_sparse_cases() {
+        let naive = |entries: &[u32], filtered: &[u32], buckets: usize| -> Vec<usize> {
+            let mut out = Vec::new();
+            let total = filtered.len();
+            if total == 0 || buckets == 0 {
+                return out;
+            }
+            for &ei in entries {
+                if let Ok(fi) = filtered.binary_search(&ei) {
+                    let b = bucket_for_filtered_index(fi, total, buckets);
+                    if !out.contains(&b) {
+                        out.push(b);
+                    }
+                }
+            }
+            out.sort_unstable();
+            out
+        };
+
+        // Dense error flood with strided filtered view (exercises bucketed path).
+        let filtered: Vec<u32> = (0..5_000u32).map(|i| i * 2).collect();
+        let dense_errors: Vec<u32> = (0..10_000u32).filter(|i| i % 3 == 0).collect();
+        for buckets in [1, 7, 64, 500, 1024] {
+            assert_eq!(
+                compute_sorted_buckets(&dense_errors, &filtered, buckets),
+                naive(&dense_errors, &filtered, buckets),
+                "bucket mismatch for buckets={buckets}"
+            );
+        }
+
+        // Sparse errors & small filtered views (exercises fast paths).
+        let sparse_errors = vec![0, 4, 200, 9998];
+        for buckets in [1, 10, 500] {
+            assert_eq!(
+                compute_sorted_buckets(&sparse_errors, &filtered, buckets),
+                naive(&sparse_errors, &filtered, buckets)
+            );
+            let bm: std::collections::HashSet<u32> = sparse_errors.iter().copied().collect();
+            assert_eq!(
+                compute_bookmark_buckets(&bm, &filtered, buckets),
+                naive(&sparse_errors, &filtered, buckets)
+            );
+        }
+        let tiny_filtered = vec![0, 2, 4, 6];
+        assert_eq!(
+            compute_sorted_buckets(&dense_errors, &tiny_filtered, 100),
+            naive(&dense_errors, &tiny_filtered, 100)
+        );
+    }
+
+    #[test]
+    fn level_picker_clear_hides_rows_and_reset_restores_all() {
+        let mut h = harness();
+        h.run();
+        inject(h.state_mut(), 12);
+        h.run();
+        assert_eq!(h.state().model.read_recover().filtered.len(), 12);
+
+        // Clear produces Some(empty) and keeps every row hidden until the user
+        // picks levels or clicks Reset.
+        h.state_mut().ui.allowed_levels =
+            level_mask_from_selection(&std::collections::HashSet::new());
+        assert_eq!(h.state().ui.allowed_levels, Some(LevelMask::empty()));
+        h.state_mut().notify_filter();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        h.run();
+        assert!(h.state().model.read_recover().filtered.is_empty());
+
+        // Reset sets None and restores all rows.
+        h.state_mut().ui.allowed_levels = None;
+        h.state_mut().notify_filter();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        h.run();
+        assert_eq!(h.state().model.read_recover().filtered.len(), 12);
+    }
+
+    #[test]
+    fn last_remainder_column_width_does_not_ratchet_when_window_widens() {
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1800.0, 720.0))
+            .with_accessibility_check(false)
+            .build_eframe(|cc| {
+                let mut app = App::new_for_test(&cc.egui_ctx);
+                app.config_save_allowed = false;
+                app
+            });
+        h.run();
+        inject(h.state_mut(), 10);
+        h.run();
+        assert!(
+            !h.state().cached_col_widths.contains_key("message"),
+            "remainder column expansion must not be saved back as an at_least override: {:?}",
+            h.state().cached_col_widths
+        );
+    }
+
+    #[test]
+    fn config_recovery_surfaces_backup_notice_in_status() {
+        let ctx = egui::Context::default();
+        let mut loaded = crate::config::ConfigLoad::new(Config::default());
+        let cfg_path = std::path::PathBuf::from("/tmp/logfilter-test/config.toml");
+        let backup_path = std::path::PathBuf::from("/tmp/logfilter-test/config.toml.bak");
+        loaded.recovered = Some(crate::config::RecoveredConfig {
+            path: cfg_path.clone(),
+            backup: Some(backup_path.clone()),
+            error: "syntax error".into(),
+        });
+        let app = App::from_ctx(&ctx, loaded, None);
+        assert!(
+            app.status.contains("config.toml.bak"),
+            "status bar should show backup path: {}",
+            app.status
+        );
+
+        let mut loaded_no_backup = crate::config::ConfigLoad::new(Config::default());
+        loaded_no_backup.recovered = Some(crate::config::RecoveredConfig {
+            path: cfg_path,
+            backup: None,
+            error: "syntax error".into(),
+        });
+        let app_no_backup = App::from_ctx(&ctx, loaded_no_backup, None);
+        assert!(
+            app_no_backup.status.contains("config.toml"),
+            "status bar should still report recovery when backup failed: {}",
+            app_no_backup.status
+        );
+    }
+
+    #[test]
+    fn apply_parser_selection_reports_deleted_file_in_status_not_platform_error() {
+        let mut h = harness();
+        h.run();
+        let path = std::env::temp_dir().join(format!(
+            "lf_parser_reopen_missing_{}.log",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            b"01-01 00:00:00.000 1 1 I Tag: hello
+",
+        )
+        .unwrap();
+        h.state_mut().open_file(&path).unwrap();
+        for _ in 0..50 {
+            if h.state().model.read_recover().entries.len() == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            h.run();
+        }
+        std::fs::remove_file(&path).unwrap();
+
+        let result = h
+            .state_mut()
+            .apply_parser_selection("harmonyos".into(), None);
+        assert!(result.is_ok());
+        assert!(
+            h.state().platform_error.is_none(),
+            "missing local file must not become a red platform_error: {:?}",
+            h.state().platform_error
+        );
+        assert!(
+            !h.state().status.is_empty(),
+            "missing local file reopen failure should be shown in status bar"
+        );
+    }
+
+    #[test]
+    fn toggle_selected_bookmark_updates_all_selected_rows_in_one_batch() {
+        let mut h = harness();
+        h.run();
+        inject(h.state_mut(), 10);
+        h.run();
+
+        h.state_mut().selected_rows.extend([1, 3, 5]);
+        h.state_mut().toggle_selected_bookmark();
+        {
+            let m = h.state().model.read_recover();
+            assert!(m.bookmarks.contains(&1));
+            assert!(m.bookmarks.contains(&3));
+            assert!(m.bookmarks.contains(&5));
+        }
+
+        h.state_mut().toggle_selected_bookmark();
+        {
+            let m = h.state().model.read_recover();
+            assert!(m.bookmarks.is_empty());
+        }
     }
 }

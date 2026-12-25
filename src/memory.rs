@@ -256,7 +256,69 @@ fn platform_available() -> Option<u64> {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+/// Combine macOS VM page counts (free + inactive) with the system page size.
+#[cfg(any(target_os = "macos", test))]
+fn macos_available_from_pages(free_pages: u32, inactive_pages: u32, page_size: u64) -> Option<u64> {
+    if page_size == 0 {
+        return None;
+    }
+    let pages = u64::from(free_pages).saturating_add(u64::from(inactive_pages));
+    let bytes = pages.saturating_mul(page_size);
+    (bytes > 0).then_some(bytes)
+}
+
+#[cfg(target_os = "macos")]
+fn platform_available() -> Option<u64> {
+    use std::mem::MaybeUninit;
+
+    // SAFETY: `sysconf(_SC_PAGESIZE)` has no pointer arguments and is thread-safe.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size > 0 {
+        let mut stats = MaybeUninit::<libc::vm_statistics64>::zeroed();
+        let mut count = libc::HOST_VM_INFO64_COUNT;
+        // SAFETY: `stats` is valid writable storage for `HOST_VM_INFO64_COUNT`
+        // `integer_t` elements, and `count` carries its capacity.
+        let kr = unsafe {
+            #[allow(deprecated)]
+            let host = libc::mach_host_self();
+            libc::host_statistics64(
+                host,
+                libc::HOST_VM_INFO64,
+                stats.as_mut_ptr().cast::<libc::integer_t>(),
+                &mut count,
+            )
+        };
+        if kr == libc::KERN_SUCCESS {
+            // SAFETY: `host_statistics64` succeeded and populated `stats`.
+            let stats = unsafe { stats.assume_init() };
+            if let Some(avail) =
+                macos_available_from_pages(stats.free_count, stats.inactive_count, page_size as u64)
+            {
+                return Some(avail);
+            }
+        }
+    }
+
+    // Fallback to physical memory size via `sysctl([CTL_HW, HW_MEMSIZE])` if
+    // VM statistics are unavailable.
+    let mut mib = [libc::CTL_HW, libc::HW_MEMSIZE];
+    let mut memsize: u64 = 0;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: `mib` has length 2 and `memsize` is valid writable storage of `len` bytes.
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            std::ptr::from_mut(&mut memsize).cast::<libc::c_void>(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && len == std::mem::size_of::<u64>() && memsize > 0).then_some(memsize)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn platform_available() -> Option<u64> {
     // No portable way to ask; `budget_from` falls back to a fixed default.
     None
@@ -371,6 +433,16 @@ mod tests {
         // With even less headroom the floor still guarantees a usable window; at
         // 64 MiB it stays small relative to any real machine or container.
         assert_eq!(budget_from(Some(100 * 1024 * 1024)), MIN_BUDGET);
+    }
+
+    #[test]
+    fn macos_available_combines_free_and_inactive_pages() {
+        assert_eq!(
+            macos_available_from_pages(1_000, 3_000, 16_384),
+            Some(4_000 * 16_384)
+        );
+        assert_eq!(macos_available_from_pages(0, 0, 16_384), None);
+        assert_eq!(macos_available_from_pages(1_000, 1_000, 0), None);
     }
 
     #[cfg(target_os = "linux")]

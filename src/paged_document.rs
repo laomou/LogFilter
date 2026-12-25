@@ -216,6 +216,10 @@ impl PagedDocument {
             .collect()
     }
 
+    pub fn is_export_ready(&self) -> bool {
+        self.source.base.is_export_ready()
+    }
+
     pub fn export_snapshot(&self, filter: FilterSpec) -> ExportSnapshot {
         ExportSnapshot {
             index: self.source.base.clone(),
