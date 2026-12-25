@@ -28,7 +28,7 @@ pub fn list_user_font_stems() -> Vec<(String, String)> {
                 .and_then(|s| s.to_str())
                 .unwrap_or("font")
                 .to_string();
-            // Nicer display name: strip the common CJK size suffix.
+            // Display the full filename so distinct extensions remain clear.
             let name = p
                 .file_name()
                 .and_then(|s| s.to_str())

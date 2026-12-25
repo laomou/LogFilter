@@ -3,6 +3,7 @@ use crate::lock::MutexExt;
 use crate::model::LogFormat;
 use crate::recording;
 use anyhow::{anyhow, Result};
+#[cfg(test)]
 use crossbeam_channel::{Receiver, Sender};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
@@ -1498,11 +1499,13 @@ impl Drop for Session {
 
 /// One streamed device line, tagged with the epoch of the source session that
 /// produced it, so the ingest thread can drop lines from a superseded one.
+#[cfg(test)]
 pub type LogLine = (u64, String);
 
-/// Local-file loader channel, throttled by io::send_throttled. Production device
-/// capture does not use this channel: raw bytes go directly to the recording
-/// file, and preview batches use recording::preview's bounded single-slot queue.
+/// Unbounded line channel used by transport session tests. Production local-file
+/// loading uses [`crate::io::file_line_channel`], and production device capture
+/// writes directly to the recording file with a bounded preview queue.
+#[cfg(test)]
 pub fn log_channel() -> (Sender<LogLine>, Receiver<LogLine>) {
     crossbeam_channel::unbounded()
 }

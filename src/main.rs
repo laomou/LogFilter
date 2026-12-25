@@ -66,15 +66,15 @@ fn main() -> eframe::Result<()> {
 /// implausible values can otherwise create an invisible or unusable window
 /// after a manually edited/corrupted config file.
 fn restored_window_size(cfg: &config::Config) -> [f32; 2] {
-    const DEFAULT: [f32; 2] = [1350.0, 720.0];
     const MIN: f32 = 320.0;
     const MAX: f32 = 10_000.0;
+    let defaults = config::WindowConfig::default();
 
     let valid = |value: f32| value.is_finite() && (MIN..=MAX).contains(&value);
     if valid(cfg.window.width) && valid(cfg.window.height) {
         [cfg.window.width, cfg.window.height]
     } else {
-        DEFAULT
+        [defaults.width, defaults.height]
     }
 }
 
@@ -105,13 +105,15 @@ mod tests {
 
     #[test]
     fn restored_window_size_rejects_invalid_dimensions() {
+        let defaults = config::WindowConfig::default();
+        let expected = [defaults.width, defaults.height];
         let mut cfg = config::Config::default();
         cfg.window.width = f32::NAN;
         cfg.window.height = 900.0;
-        assert_eq!(restored_window_size(&cfg), [1350.0, 720.0]);
+        assert_eq!(restored_window_size(&cfg), expected);
 
         cfg.window.width = 1600.0;
         cfg.window.height = 20_000.0;
-        assert_eq!(restored_window_size(&cfg), [1350.0, 720.0]);
+        assert_eq!(restored_window_size(&cfg), expected);
     }
 }

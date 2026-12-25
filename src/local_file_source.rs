@@ -6,11 +6,10 @@
 //! disturbing the document that is currently on screen.
 
 use crate::io::{
-    file_changed_since, read_appended_checked, send_decoded_lines, send_utf8_lines,
+    file_changed_since, read_appended_checked, send_decoded_lines, send_utf8_lines, LineSender,
     PermanentTailReadError, Tail,
 };
 use crate::model::EncodingChoice;
-use crate::transport::LogLine;
 use crossbeam_channel::{bounded, Receiver, Sender};
 use std::fs::File;
 use std::io;
@@ -50,7 +49,7 @@ pub struct LocalFileRequest {
     pub path: PathBuf,
     pub encoding: EncodingChoice,
     pub hold_partial_tail: bool,
-    pub lines: Sender<LogLine>,
+    pub lines: LineSender,
     pub source_epoch: Arc<AtomicU64>,
     pub notify: Notify,
 }
@@ -196,7 +195,7 @@ fn send_event(
 fn follow_file(
     path: &Path,
     tail: Tail,
-    lines: &Sender<LogLine>,
+    lines: &LineSender,
     epoch: u64,
     source_epoch: &Arc<AtomicU64>,
     events: &Sender<LocalFileEvent>,
@@ -360,7 +359,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossbeam_channel::unbounded;
+    use crate::io::{file_line_channel, LineReceiver};
     use std::fs;
     use std::io::Write;
 
@@ -378,7 +377,7 @@ mod tests {
 
     struct PreparedTestSource {
         prepared: PreparedLocalFileSource,
-        lines: Receiver<LogLine>,
+        lines: LineReceiver,
         cleanup: Cleanup,
     }
 
@@ -394,7 +393,7 @@ mod tests {
 
     struct TestSource {
         source: LocalFileSource,
-        lines: Receiver<LogLine>,
+        lines: LineReceiver,
         cleanup: Cleanup,
     }
 
@@ -407,8 +406,8 @@ mod tests {
         ))
     }
 
-    fn request(path: &Path, source_epoch: Arc<AtomicU64>) -> (LocalFileRequest, Receiver<LogLine>) {
-        let (lines_tx, lines_rx) = unbounded();
+    fn request(path: &Path, source_epoch: Arc<AtomicU64>) -> (LocalFileRequest, LineReceiver) {
+        let (lines_tx, lines_rx) = file_line_channel();
         let request = LocalFileRequest {
             file: File::open(path).unwrap(),
             path: path.to_path_buf(),
@@ -462,7 +461,7 @@ mod tests {
         selected.expect("event wait returned without its event")
     }
 
-    fn wait_for_line(lines: &Receiver<LogLine>) -> LogLine {
+    fn wait_for_line(lines: &LineReceiver) -> (u64, String) {
         let mut selected = None;
         wait_until(|| match lines.try_recv() {
             Ok(line) => {
